@@ -1,8 +1,8 @@
 # AegisFlow 生产化运维脚本
 
-本目录提供备份/恢复、租户级导出/导入与 schema 校验五个 PowerShell 脚本，用于真实生产与演练环境。它们**不进入 CI**：脚本需要真实 PostgreSQL 客户端与真实数据库（甚至生产只读账号），CI 无生产凭据，因此手工或运维流水线执行。
+本目录提供备份/恢复、租户级导出/导入、schema 校验、GB 级负载生成与性能基准七个 PowerShell 脚本，用于真实生产与演练环境。它们**不进入 CI**：脚本需要真实 PostgreSQL 客户端与真实数据库（甚至生产只读账号），CI 无生产凭据，因此手工或运维流水线执行。
 
-与业务代码无关：脚本只调用 `pg_dump` / `pg_restore` / `psql` 和服务已有的运维命令（`cmd/tenant`、`cmd/rekey`），不修改 schema、不写业务表（导入除外，且只写目标租户数据并在单事务内校验）。
+与业务代码无关：脚本只调用 `pg_dump` / `pg_restore` / `psql` 和服务已有的运维命令（`cmd/tenant`、`cmd/rekey`），不修改 schema、不写业务表（导入、负载生成与基准的 `ANALYZE` 除外；负载生成只写它自己创建的、带 `load-` 标记的合成行，且只写一次性库）。
 
 ## 脚本清单
 
@@ -13,6 +13,8 @@
 | `export-tenant.ps1` | 导出一个租户到 CSV + manifest + README | `-TenantSlug`（必填）、`-Database`（必填）、`-Host`、`-Port`、`-User`、`-OutputDir` | 0 成功；非 0 失败 |
 | `import-tenant.ps1` | 单事务导入一个租户导出包 | `-TenantDir`（必填）、`-Database`（必填）、`-Host`、`-Port`、`-User`、`-Force`、`-AllowNewerSchema` | 0 成功；非 0 失败 |
 | `verify-schema.ps1` | 只读校验 schema 版本（**仅 v19+**）、租户隔离列/外键/索引与行数摘要 | `-Database`（必填）、`-Host`、`-Port`、`-User`、`-ExpectedVersion` | 0 全部通过；1 有失败项；2 跳过（schema < v19，不是失败） |
+| `generate-load.ps1` | 在一次性空业务库生成 GB 级合成负载数据（项目/构建/日志/审计/审查/扫描） | `-Database`（必填）、`-Host`、`-Port`、`-User`、`-Projects`、`-BuildsPerProject`、`-LogEventsPerBuild`、`-AuditEvents`、`-MessageBytes`、`-SkipAnalyze`、`-Force`、`-PsqlPath` | 0 成功；非 0 失败 |
+| `benchmark.ps1` | 实测库/表/索引体积、备份、恢复+verify-schema、ANALYZE、代表性查询 EXPLAIN 基准、租户导出耗时与可选 API 延迟，输出 JSON + Markdown | `-Database`（必填）、`-OutputDir`、`-RunLabel`、`-SkipBackupRestore`、`-SkipTenantExport`、`-SkipQueryBench`、`-SkipServerBench`、`-SkipRestoreCleanup`、`-RestoreDatabase`、`-ServerExecutable`、`-ServerDatabaseUrl`、`-AdminUsername`、`-AdminPassword`、`-ServerPort`、`-ApiRequestCount` | 0 成功；非 0 失败 |
 
 `ops-common.ps1` 为以上脚本共享的辅助函数（工具解析、psql 调用、租户表清单/清理语句、序列修复 SQL），不单独执行。`tenant-export-readme.md` 是导出包内 `README.md` 的模板（导出时复制，中文说明密钥绑定与恢复方式）。
 
@@ -34,6 +36,7 @@
   生产建议由密钥注入工具临时设置 `PGPASSWORD`，不要写进脚本、命令历史或工单。
 - **主机/端口/用户**：默认 `-Host 127.0.0.1 -Port 5433 -User postgres`（本仓库本地演练环境）。生产显式传 `-Host`/`-Port`/`-User`。可用 `-SslMode require|verify-ca|verify-full` 开启 TLS（不传时沿用环境里的 `PGSSLMODE`）。
 - **数据库权限**：备份账号至少对所有表有 `SELECT`（建议独立只读账号）；恢复/创建库需要 `CREATEDB`；租户导入需要目标库写权限与建临时表权限。`cmd/tenant`/`cmd/rekey` 复用 `AEGIS_DATABASE_URL`。
+- **负载/基准数据库**：`generate-load.ps1` 只接受已完成迁移（schema >= 19，当前 v20）且已有 bootstrap 管理员的**一次性空业务库**（推荐 `aegis_load`）；`benchmark.ps1` 对该库做只读查询与 `ANALYZE`，并需要 `CREATEDB` 创建/删除 `aegis_bench_restore`。GB 级演练至少预留“数据库体积（约 1.5–2 GB）+ dump（约 0.6–1 GB）+ 恢复副本（与数据库同量级）+ 租户导出 CSV（与日志体积同量级）”的磁盘空间，并确认没有其他进程在写该库。
 - **schema 版本**：租户导出/导入与多租户校验要求 schema v19（阶段 F2）；`verify-schema.ps1` 的 48 项检查只描述 v19+ 结构，v18 基线会打印 `[SKIP]` 并以退出码 2 结束（见第 5 节）。目标库必须**先由 server 启动完成迁移**；导入脚本不会执行迁移。
 - **密钥**：`secrets.ciphertext` 与 `deployment_targets.secret_cipher` 由 `AEGIS_SECRET_KEY` 密封（轮换期还可能需要 `AEGIS_SECRET_KEY_PREVIOUS`）。备份/导出前确认密钥已单独备份，恢复/导入后使用同一密钥。
 
@@ -196,6 +199,97 @@ $psql = 'D:\AegisFlow-tools\pgsql\pgsql\bin\psql.exe'   # 或 PATH/安装位置�
 
 升级到 v19 后，第三条查询应返回 14 行，且可用 psql 复核 14 张表的 `tenant_id` 全部非空并回填到默认租户（例如 `SELECT count(*) FROM projects WHERE tenant_id IS NULL` 应为 0）。恢复 v18 备份（回滚）后同样用本节 psql 基线检查，`verify-schema` 会 `[SKIP]`/exit 2，属预期。
 
+## 负载生成与性能基准（批次 G4）
+
+这两节面向“上线前用接近生产规模的数据演练容量/RTO/查询延迟”。脚本只操作**一次性演练库**：`generate-load.ps1` 写入合成业务数据，`benchmark.ps1` 只读目标库（`ANALYZE` 与可选 API 登录会写统计/会话/审计），并在测量完成后自行清理 dump、导出目录与恢复库。
+
+### 6. GB 级负载数据生成（generate-load.ps1）
+
+**目标库要求（脚本会拒绝不满足的库）**：
+
+1. 先由**同版本 server** 启动一次完成迁移（当前 schema v20），并创建 bootstrap 管理员（`AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD`，见 [backend/README.md](../../backend/README.md)）；生成的数据用该管理员的 `id`/`tenant_id` 作为 owner 与租户。
+2. 业务表必须为空（projects/builds/build_log_events/auth_audit/deployments/approvals/reviews/scans/... 共 16 张表，脚本逐表计数）；非空默认拒绝。
+3. 库名：`postgres`/`template0`/`template1`/`aegis_test`/`aegis_e2e`/`aegisflow` 一律拒绝；其他名称必须带 `aegis_load` 前缀，否则需要显式 `-Force`。
+
+**安全语义**：`-Force` 不是“清空目标库”，它只删除带本脚本标记的行（`load-project-*`、`load-build-*`、`load-audit-*`、`load-review-*`、`load-scan-*`），删除后若仍有其他业务行会再次失败并提示换干净库，因此不会清空一个不在预期内的数据库。**不要**对任何生产库或共享测试库执行本脚本。
+
+**参数**（默认值按“GB 级、约 1.5–2 GB 目标”校准）：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-Database` | 必填 | 一次性目标库名（推荐 `aegis_load`） |
+| `-Host` / `-Port` / `-User` | `127.0.0.1` / `5433` / `postgres` | 连接参数；口令仍走 PGPASSWORD/pgpass/trust，无口令参数 |
+| `-Projects` | 20 | 项目数（名称/ID 为 `load-project-NNNN`） |
+| `-BuildsPerProject` | 500 | 每项目构建数（状态/时间按最近约 90 天分布，**不生成 queued 构建**：server 启动会真的执行 queued 构建的命令） |
+| `-LogEventsPerBuild` | 200 | 每构建日志事件数（identity id，消息以 `load-<n>` 开头、定长 `-MessageBytes` 字节的 md5 伪随机文本） |
+| `-AuditEvents` | 200000 | 审计行数（混合动作/操作人、最近约 139 天；上限 100 万） |
+| `-MessageBytes` | 1024 | 单条日志字节数，**体积主开关**；本次 1.5–2 GB 实测用 560 |
+| `-ReviewsPerProject` / `-ScansPerProject` | 20 / 20 | 让全局审查/扫描列表基准有数据（数据量很小） |
+| `-SkipAnalyze` | 关 | 跳过最后的全库 `ANALYZE` |
+| `-Force` | 关 | 允许先删除本脚本上一次生成的带标记数据再重建 |
+
+**体积校准（2026-11-29 本机实测）**：默认 20 项目 × 500 构建 × 200 事件 × 560 B + 20 万审计 = 2,000,000 条日志 ≈ **1558 MB / 221 万业务行**；生成总耗时 **77.2 s**（日志阶段 69.5 s、28,777 行/s；审计 3.5 s；`ANALYZE` 3.5 s）。按 200 MB 试跑（4 项目 × 500 构建 × 100 事件，265 MB，生成 9.3 s）的单行开销外推，`-MessageBytes 1024` 的同一形状约 2.4–2.6 GB（未全量实测）。**先小后大**：先跑一次 ~200 MB 确认脚本与目标库正常，再按目标体积选择 `-MessageBytes`/计数。
+
+**行为**：全部通过 psql `generate_series` 批量插入，每个事务最多 5 万行、逐块提交；会话内 `SET synchronous_commit = off` 并在结束前恢复；最后 `ANALYZE`（除非 `-SkipAnalyze`）；打印各业务表行数、表/索引大小、`pg_database_size` 与各阶段耗时。
+
+```powershell
+# 1) 一次性库 + 一次 server 启动完成迁移与 bootstrap admin（略，见上文）
+# 2) 生成 1.5-2 GB 负载数据
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/generate-load.ps1 `
+  -Database aegis_load -Projects 20 -BuildsPerProject 500 -LogEventsPerBuild 200 `
+  -AuditEvents 200000 -MessageBytes 560
+# 3) 复用/重建同一个一次性库：-Force 只清理本脚本标记的行
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/generate-load.ps1 -Database aegis_load -Force
+```
+
+> **server 与负载库的交互**：不要用 server 长期指向负载库。API 基准会短暂启动 server，它在启动时会把遗留 `running` 构建标记 `interrupted`（正常重启恢复、无命令执行），并可能领取 queued 构建；脚本不生成 queued 构建正是为了避免执行任何真实命令。
+
+### 7. 性能基准（benchmark.ps1）
+
+对目标库测量并输出 **JSON + Markdown** 结构化结果（控制台同时打印摘要）：
+
+| 阶段 | 测量内容 |
+| --- | --- |
+| a | `pg_database_size`、全部用户表 `pg_total_relation_size`（heap/index 拆分）、Top 表；PostgreSQL 版本/关键参数、OS/CPU/内存/磁盘、pg 工具版本 |
+| b | 调用 `backup-postgres.ps1` 做全库备份：总耗时、dump 体积、SHA-256、`pg_restore --list` 归档校验（表数/TOC） |
+| c | 调用 `restore-postgres.ps1` 恢复到 `aegis_bench_restore` 并计时，随后单独计时 `verify-schema.ps1`（默认删除恢复库） |
+| d | 全库 `ANALYZE` 耗时 |
+| e | 17 项代表性查询，每项重复 5 次，记录 min/median/max 与规划耗时；每项输出 `EXPLAIN (ANALYZE, BUFFERS)` 全文到 `explain/<query>.txt`。SQL 与后端一致（项目列表计数/分页、构建列表计数/分页/按项目/详情/按状态/状态计数、构建日志游标页/尾页/日志计数、审计动作+操作人+日期筛选计数/分页、全局审查/扫描列表） |
+| f | 调用 `export-tenant.ps1` 导出默认租户：总耗时、目录体积、文件数、manifest 行数/逐表体积（默认删除导出目录） |
+| g | 可选：用 `-ServerExecutable` 启动 server（默认端口 18090）对负载库，登录 bootstrap 管理员，对 `GET /api/v1/projects`、`/builds`、`/audit` 各发 `-ApiRequestCount`（默认 20）次，记录 min/median/p50/p95/max 与启动/登录耗时 |
+
+**参数**：`-Database`（必填）、`-Host`/`-Port`/`-User`、`-OutputDir`（默认 `D:\AegisFlow-tools\logs`）、`-RunLabel`（默认 `g4`，运行目录为 `<OutputDir>\<RunLabel>-<Database>-<时间戳>`）、`-RestoreDatabase`（默认 `aegis_bench_restore`）、`-TenantSlug`（默认 `default`）、`-QueryRepetitions`（默认 5）、`-SkipBackupRestore`/`-SkipTenantExport`/`-SkipQueryBench`/`-SkipServerBench`（分阶段跳过）、`-SkipRestoreCleanup`/`-SkipBackupCleanup`/`-SkipTenantExportCleanup`（保留产物）、`-ServerExecutable`/`-ServerDatabaseUrl`/`-RedisURL`/`-AdminUsername`/`-AdminPassword`/`-ServerPort`/`-ApiRequestCount`（API 阶段）。调试时可以组合 `-SkipBackupRestore -SkipTenantExport -SkipQueryBench` 只跑 API 阶段。
+
+```powershell
+$env:PGPASSWORD = Get-Content C:\secrets\pg.txt
+# 2) 跑全流程（含可选 API 延迟；-AdminPassword 传一次性负载库的 bootstrap 管理员口令）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/benchmark.ps1 `
+  -Database aegis_load -OutputDir D:\AegisFlow-tools\logs -RunLabel g4 `
+  -ServerExecutable D:\AegisFlow-tools\run\aegisflow-server.exe `
+  -AdminUsername loadadmin -AdminPassword '<一次性口令>'
+# 3) 结果
+#    D:\AegisFlow-tools\logs\g4-aegis_load-<时间戳>\benchmark-results.json
+#    D:\AegisFlow-tools\logs\g4-aegis_load-<时间戳>\benchmark-results.md
+#    ...\explain\*.txt  ...\logs\*.log
+```
+
+**本机实测参考（2026-11-29，1.52 GB 库）**：全流程 **85.4 s**；备份 40.4 s（dump 623.63 MiB、SHA-256 已记录、归档 24 表/165 TOC）、恢复 23.24 s + verify-schema 48/48 PASS 2.03 s、`ANALYZE` 2.90 s、租户导出 9.10 s（1.17 GiB、22 文件、221 万行）、查询中位耗时 0.02–5.3 ms、API p50 `/projects` 1.53 ms、`/builds` 3.52 ms、`/audit` 39.78 ms（默认无筛选的审计列表，被全量 `COUNT(*)` 主导）。逐项数字、EXPLAIN 观察与容量建议见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」。
+
+**安全与清理**：
+
+- 基准只应指向**一次性负载库**：它会创建/删除 `aegis_bench_restore`、对目标库 `ANALYZE`、导出默认租户、启动 server 并登录写会话/审计；**不要**对生产库运行。
+- 口令不打印、不进结果 JSON；`-AdminPassword` 只用于一次性库的 bootstrap 管理员。服务端/子脚本日志只写库名、耗时、体积与哈希。
+- 默认清理：恢复库验证后 DROP、dump 与租户导出目录测量后删除；结果 JSON/Markdown、`explain/`、`logs/` 保留。需要留存 dump 或导出包时加 `-SkipBackupCleanup` / `-SkipTenantExportCleanup` / `-SkipRestoreCleanup`，并注意 dump 与导出包按敏感数据管理（含密码哈希、审计与密文凭据）。
+- 收尾：`DROP DATABASE aegis_load;`（及任何 `aegis_bench_restore` 残留），删除临时备份/导出目录，确认演练库集合恢复原状、没有残留 server 进程占用 18090。
+
+### 负载/基准演练顺序（建议）
+
+1. 建一次性库并启动一次当前版本 server：确认 `schema_migrations` 到 v20、bootstrap 管理员存在，然后停止进程。
+2. 小规模试跑（约 200 MB）验证脚本、磁盘与清理逻辑；`-Force` 复用同一库。
+3. 按目标体积生成（本批 20×500×200×560 B ≈ 1.52 GB，77 s）。
+4. 跑 `benchmark.ps1` 全流程（本机 85 s），检查 `benchmark-results.md/json`、`explain/` 与日志。
+5. 记录数字到内部报告（`reports/` 不入库），清理一次性库/备份/导出目录。
+
 ## 演练执行顺序（建议，与 v18→v19 全停窗口流程一致）
 
 > **v18→v19 必须是全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列，迁移完成后仍运行的旧副本写入会失败；旧二进制看到 schema 19 会拒绝启动（`unsupported schema migration version 19`，exit 1）。因此升级与回滚演练都按“全停”设计，不要演练“先起新副本/逐副本滚动”。
@@ -242,10 +336,15 @@ tenant-*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]
 | `target database ... already contains tenant ...` | 目标库已有同 slug/同 id 租户；确认要替换时用 `-Force`，否则先清理目标或换库。**全新迁移库的 seed 默认租户是常见情况**：首次导入默认租户必须 `-Force`（只替换该租户），见第 4 节。 |
 | `[SKIP] verify-schema supports schema >= 19; ...`（退出码 2） | 数据库或 `-ExpectedVersion` 低于 v19（例如升级前 v18 基线）；这不是失败。用第 5 节 psql 基线检查；升级到 v19 后再运行 `verify-schema -ExpectedVersion 19`。 |
 | `SHA-256 mismatch` | 备份/导出包损坏或被修改；不要继续恢复/导入，回到备份源重新获取。 |
+| `generate-load.ps1` 报 `already contains business rows (...)` | 目标库不是空业务库；换一个全新迁移库；确认该库可丢弃后加 `-Force`（只删除本脚本 `load-` 标记的行，仍有其他业务行会再次失败）。 |
+| `generate-load.ps1` 报 `no administrator account exists` | 先启动一次同版本 server 完成迁移与 bootstrap 管理员（`AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD`），再重试。 |
+| `benchmark.ps1` 报 `backup-postgres.ps1 exited with code ...` / `restore-postgres.ps1 exited ...` | 查看本次运行目录 `logs\backup.log`、`logs\restore.log`（及同名 `.stderr`）；默认会删除 dump/导出目录，排障可加 `-SkipBackupCleanup`/`-SkipTenantExportCleanup` 保留。 |
+| `benchmark.ps1` 报 `server did not answer /readyz` | 端口（默认 18090）被占用，或 `-ServerExecutable`/数据库 URL/Redis URL 不正确；换 `-ServerPort` 并检查 `logs\server.log`。 |
+| `benchmark.ps1` 报 `admin login failed` | `-AdminPassword`（或 `AEGIS_BENCH_ADMIN_PASSWORD`）与该库 bootstrap 管理员不符，或用错了 `-AdminUsername`；脚本已按服务端 CSRF 规则自动带允许的 `Origin`，不要手工替换。 |
 | `tenant import row count mismatch` | 导出包与 manifest 不一致或列映射不兼容；事务已回滚，检查 psql 报错与 schema 版本。 |
 | `restored database ... failed structural verification` | 归档不是 AegisFlow schema，或 `schema_migrations` 不完整/不连续；检查是否选错 dump。恢复更旧版本的 dump 不会因此失败（脚本按 dump 版本打印摘要并提示）。 |
 | 恢复后凭据不可解密 | 未使用与备份时点对应的 `AEGIS_SECRET_KEY`（轮换期还需旧钥）。**不要**用 `cmd/rekey` 单钥运行校验：它需要 `AEGIS_SECRET_KEY_PREVIOUS` 且必须不同。按第 2 节做轮换模拟 dry run（`failed=0`）或走登录/部署目标探测路径核对；确认前不要删除旧钥。 |
 
 ## 与升级/回滚的关系
 
-`deploy/README.md` 的「生产化运维（升级/回滚/备份/租户级迁移）」是这些脚本的流程上下文：schema v19 起迁移只向前、不提供 down migration，**回滚 = 恢复升级前备份 + 旧二进制**。并且 v18→v19（以及任何新增 NOT NULL 列并回填收紧的迁移）要求**全停窗口**：旧代码写入不兼容，旧二进制看到 schema 19 会拒绝启动，**不能滚动升级**。升级前必须先用本目录的 `backup-postgres.ps1` 备份，并记录当前 schema 版本与结构基线：v19+ 用 `verify-schema.ps1`，v18 基线用第 5 节 psql 检查（`verify-schema` 对 v18 会 `[SKIP]`/exit 2）。恢复演练与租户迁移演练都应在隔离库中进行，不接触生产凭据。
+`deploy/README.md` 的「生产化运维（升级/回滚/备份/租户级迁移）」是这些脚本的流程上下文：schema v19 起迁移只向前、不提供 down migration，**回滚 = 恢复升级前备份 + 旧二进制**。并且 v18→v19（以及任何新增 NOT NULL 列并回填收紧的迁移）要求**全停窗口**：旧代码写入不兼容，旧二进制看到 schema 19 会拒绝启动，**不能滚动升级**。升级前必须先用本目录的 `backup-postgres.ps1` 备份，并记录当前 schema 版本与结构基线：v19+ 用 `verify-schema.ps1`，v18 基线用第 5 节 psql 检查（`verify-schema` 对 v18 会 `[SKIP]`/exit 2）。恢复演练与租户迁移演练都应在隔离库中进行，不接触生产凭据。GB 级容量/性能基线（数据规模、备份/恢复/导出耗时、查询延迟、RTO 与保留建议）见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」；上线前应按该基线规划维护窗口、备份存储与审计/日志保留策略，而不是沿用 O2 小数据量演练的秒级数字。

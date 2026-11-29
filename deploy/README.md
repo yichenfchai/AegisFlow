@@ -369,6 +369,98 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 - **耗时（小数据量，dump 61.9 KiB）**：迁移随启动完成 0.44s、备份 0.1s、恢复 0.81s、租户导入 0.92s（导出 0.63s）。**这些数字只验证流程，不代表生产 RTO**：v19 的全表 `UPDATE` 回填 + `SET NOT NULL` 会随数据量放大，GB 级/大表必须用接近生产规模的数据重新演练，并测量维护窗口、锁等待、WAL 与磁盘余量。
 - **本次未覆盖（生产前待验证）**：大库 RTO、`/metrics` 监控与告警、备份调度/保留/校验自动化、多副本摘流顺序、含排队或运行中构建/部署的完整升级窗口。详见报告 §7。
 
+## 容量与性能基线（2026-11-29 实测）
+
+批次 G4 用一次性负载库在真实 PostgreSQL 17.6 上实测了 GB 级容量、备份/恢复/导出耗时、代表性查询计划与可选 API 延迟，脚本为 [scripts/ops/generate-load.ps1](../scripts/ops/generate-load.ps1) 与 [scripts/ops/benchmark.ps1](../scripts/ops/benchmark.ps1)（参数、用法与演练顺序见 [scripts/ops/README.md](../scripts/ops/README.md)）。数据是**合成数据**，只用于容量规划、RTO 估算与后续回归对比，不代表生产的真实写入/查询分布。
+
+### 实测环境
+
+| 项 | 值 |
+| --- | --- |
+| 主机 | Windows 11（NT 10.0.28000），Intel Core Ultra 5 250K Plus，18 逻辑处理器，15.4 GiB 内存 |
+| 磁盘 | D: 盘（PostgreSQL 数据目录 `D:/AegisFlow-tools/pgdata`），测量时剩余约 139 GiB |
+| PostgreSQL | 17.6（x86_64-windows），`shared_buffers=128MB`、`work_mem=4MB`、`maintenance_work_mem=64MB`、`effective_cache_size=4GB`、`max_wal_size=1GB`、`wal_level=replica`、autovacuum 开启 |
+| 客户端工具 | psql / pg_dump / pg_restore 17.6；Redis 8.10.3（API 调用栈的 DB 9） |
+| 服务端 | 由 main `507f07d` 编译的 `backend/cmd/server`（schema v20），仅用于可选 API 延迟测量 |
+| 测量时间 | 2026-11-29 11:16–11:18（Asia/Shanghai），生成 11:15–11:16 |
+
+### 数据规模（1.52 GB）
+
+生成参数：`-Projects 20 -BuildsPerProject 500 -LogEventsPerBuild 200 -AuditEvents 200000 -ReviewsPerProject 20 -ScansPerProject 20 -MessageBytes 560`。日志消息为定长 560 B 的 md5 伪随机文本（以 `load-<n>` 开头），刻意保持高熵，避免重复文本让 dump 压缩率虚高。
+
+| 表 | 行数 | 合计 | heap | indexes |
+| --- | --- | --- | --- | --- |
+| build_log_events | 2,000,000 | 1.41 GiB | 1.27 GiB | 137.34 MiB |
+| auth_audit | 200,000 | 102.36 MiB | 45.43 MiB | 56.89 MiB |
+| builds | 10,000 | 5.63 MiB | 2.24 MiB | 3.34 MiB |
+| reviews / scans | 400 / 400 | 各 344 KiB | 约 100 KiB | 约 210 KiB |
+| projects / tenants / auth_users | 20 / 1 / 1 | 合计 < 200 KiB | - | - |
+| **pg_database_size** | 2,210,820 业务行 | **1558 MB（1,633,242,259 bytes）** | - | - |
+
+- 生成总耗时 **77.2 s**：项目 0.08 s、构建 10,000 行 0.27 s、日志 2,000,000 行 **69.5 s（28,777 行/s）**、审计 200,000 行 3.52 s、审查/扫描 0.2 s/0.07 s、`ANALYZE` 3.5 s。
+- 校准参照：200 MB 级试跑（4 项目 × 500 构建 × 100 事件 + 2 万审计 = 265 MB）生成 9.3 s、基准 29.4 s。脚本默认 `-MessageBytes 1024` 的同一形状按单行开销外推约 2.4–2.6 GB（未全量实测）；为落在 1.5–2 GB 目标本次使用 560 B。
+- 日志表占库体积的 **93%**（1.41 GiB / 1.52 GiB）；构建/审计/项目数据相对很小。每条日志事件约 0.7 KiB（560 B payload + 行与索引开销），即每 100 万条日志约 0.7 GB。
+
+### 备份 / 恢复 / 导出 / ANALYZE 实测
+
+| 阶段 | 实测耗时 | 实测结果 |
+| --- | --- | --- |
+| 全库备份（`pg_dump -Fc --compress=9` + SHA-256 + `pg_restore --list` 校验） | **40.40 s**（其中 pg_dump 38.2 s，其余为哈希与归档校验） | dump **623.63 MiB**、24 表定义/24 表数据/165 TOC、sha256 `978ab529…c2bde`；压缩比约 2.5:1（合成高熵文本偏难压缩，真实日志通常更高，故 dump 体积估计偏保守） |
+| 恢复到新库（`restore-postgres.ps1` → `aegis_bench_restore`，`pg_restore --single-transaction`） | **23.24 s** | 恢复后 schema v20、24/24 表齐全、行摘要与源库一致（tenants=1 auth_users=1 projects=20 builds=10000 build_log_events=2000000） |
+| 恢复后结构校验（`verify-schema.ps1 -ExpectedVersion 20`） | **2.03 s** | **48/48 PASS**；验证后 DROP 恢复库 0.35 s |
+| 全库 `ANALYZE` | **2.90 s** | - |
+| 租户导出（`export-tenant.ps1`，默认租户 CSV+manifest+SHA-256） | **9.10 s** | 目录 **1.17 GiB**、22 个文件、manifest 2,210,822 行；其中 `build_log_events.csv` 1.13 GiB |
+| API 延迟（可选，server 监听 18090，单客户端顺序） | 启动到 `/readyz` 200 **319.7 ms**；管理员登录 **77 ms**；每端点 20 次 | `GET /api/v1/projects` p50 **1.53 ms** / p95 2.92 ms；`GET /api/v1/builds` p50 **3.52 ms** / p95 4.05 ms；`GET /api/v1/audit`（无筛选）p50 **39.78 ms** / p95 **146.31 ms** |
+
+`benchmark.ps1` 全流程（a–g）总耗时 **85.4 s**。加上生成 77.2 s，本机完成一次 1.5 GB 级完整演练约 **3 分钟**（不含建库/迁移）。
+
+### 查询基线（EXPLAIN ANALYZE，每项 5 次）
+
+| 查询（与后端 SQL 语义一致） | 最小 / 中位 / 最大 | 关键计划观察 |
+| --- | --- | --- |
+| `projects.list.count`（状态空） | 0.009 / 0.016 / 0.197 ms | 20 个项目，Seq Scan + 过滤，无压力 |
+| `projects.list.page`（ORDER BY lower(name),id，LIMIT 20） | 0.022 / 0.025 / 0.127 ms | Seq Scan + Sort（小表比走索引便宜） |
+| `builds.list.count`（全量可见） | 1.748 / 1.966 / 2.609 ms | `builds` 10k 行 **Seq Scan + Hash Join**；精确计数与构建总量线性（估算 100 万行 ≈ 200 ms） |
+| `builds.list.page`（全量，LIMIT 20） | 0.054 / 0.081 / 0.421 ms | `builds_created_idx` 索引扫描 + Memoize 项目探测 |
+| `builds.list.project.page`（按项目） | 0.036 / 0.037 / 0.251 ms | 项目过滤后 `builds_created_idx`/唯一索引路径，亚毫秒 |
+| `builds.get`（单构建 join 项目可见性） | 0.021 / 0.026 / 0.103 ms | 主键索引 + 项目 PK 索引 |
+| `builds.status.page`（status='failed' 按时间倒序，LIMIT 20） | 0.021 / 0.029 / 0.807 ms | **v9 的 `builds_status_created_idx` 生效**（Index Scan Backward + Memoize） |
+| `builds.status.counts`（`GROUP BY status`，metrics 源） | 1.087 / 1.683 / 2.916 ms | 10k 行 Seq Scan + HashAggregate；随构建总量线性 |
+| `builds.logs.page`（游标页，ORDER BY id LIMIT 200） | 0.103 / 0.126 / 0.541 ms | `build_log_events_build_idx` 索引扫描 + 项目可见性 join |
+| `builds.logs.tail`（尾页，ORDER BY id DESC LIMIT 200） | 0.095 / 0.099 / 0.238 ms | 同一索引反向扫描，无额外排序 |
+| `builds.logs.count`（单构建日志计数） | 0.032 / 0.037 / 0.201 ms | `build_log_events_build_idx` **Index Only Scan**（Heap Fetches 0） |
+| `audit.list.count`（action+actor+from 筛选） | 4.772 / 5.285 / 25.034 ms | `auth_audit_action_idx` Bitmap Index Scan（17,279 索引行/1,240 heap blocks，4,319 行命中，首次冷缓存 25 ms） |
+| `audit.list.page`（同样筛选，ORDER BY created_at DESC LIMIT 20） | 0.037 / 0.044 / 0.650 ms | `auth_audit_time_idx` 反向扫描，扫约 200 行后即取满 20 行 |
+| `reviews.list.count` / `reviews.list.page`（全局可见） | 0.078/0.079/0.185 ms；0.333/0.358/0.575 ms | 400 行 Seq Scan/Hash Join + top-N heapsort，随审查量线性 |
+| `scans.list.count` / `scans.list.page`（全局可见） | 0.077/0.080/0.183 ms；0.150/0.229/0.297 ms | 400 行，同上 |
+
+### 实测发现的问题（需转为后续工作项）
+
+1. **审计列表默认无筛选的精确 `COUNT(*)` 是审计页延迟主因。** `GET /api/v1/audit` 无筛选时后端先对租户**全量**审计行精确计数：20 万行实测 26.5 ms（2 worker 并行 Seq Scan），因此 API p50 39.78 ms、p95 146.31 ms（p95 抖动来自并行扫描的冷块 I/O）。该计数随历史线性增长，估算 100 万行约 130 ms、1000 万行约 1.3 s。**AEGIS_AUDIT_RETENTION 默认 0（永久保留）**，GB 级生产必须显式设置保留窗口（24h–8760h），否则审计页会逐年变慢。
+2. **构建列表/状态计数的精确 `COUNT(*)` 同样全表扫描**（10k 行 1.97 ms/1.68 ms），与构建总量线性（100 万行约 200 ms）。前端分页需要 total，但生产建议改为 keyset 分页 + “是否有下一页”，或缓存/近似计数，避免每页全表计数。
+3. **构建日志没有保留/清理策略**：代码只有审计保留（`AEGIS_AUDIT_RETENTION`），`build_log_events` 既无 TTL 也不随构建删除（构建不删除），日志表已占库 93%。GB 级生产需要按月分区、归档到对象存储或新增保留任务（本批只做压测，不改业务代码）。
+4. **运维产物与库同量级**：1.52 GB 库导出 dump 623.63 MiB、租户 CSV 1.17 GiB；恢复还需要一份全库空间。GB 级库的备份/恢复/导出必须按“库体积 + dump + 恢复副本 + 导出包”规划磁盘（实测本机 D: 余量 139 GiB 可支撑单轮演练）。
+5. **未发现缺失索引导致的顺序扫描**：项目/构建/日志/审计的列表、尾页、按状态筛选都命中了 v9 已建的索引；唯一“扫全表”的查询就是上述全量精确计数本身，属于查询设计而不是索引缺失。低基数的 `builds.status.counts` 与审计全量计数可考虑物化/近似方案。
+6. **本机 shared_buffers 128 MB 相对 1.5 GB 库偏小**，审计计数的并行扫表在冷块上出现 25→5 ms 的波动；更大库/更高并发需按内存调参并观察 `pg_stat_statements` 与慢查询日志。
+
+### 生产容量与保留建议
+
+- **存储估算**：按“每条日志事件 0.7 KiB（560 B payload；1 KB payload 时约 1.2 KiB）+ 少量构建/审计/审查数据”估算，每 100 万条日志约 0.7–1.2 GB；再加 WAL、临时文件、恢复副本与备份，主机至少预留 3–4 倍数据库体积的可用空间。
+- **RTO/RPO**：1.5 GB 库单机同盘实测备份 40 s、恢复 23 s、结构校验 2 s，加上停写、dump 跨机传输、密钥可解性冒烟、实例启动与冒烟后，建议 GB 级维护窗口按 **30–60 分钟**规划（而不是 O2 小数据量演练的秒级数字）；RPO 由备份频率决定，逻辑备份建议至少每日全备并异地加密保存，重要变更前额外备份。
+- **备份存储/保留**：dump 约为库体积的 0.4–0.6 倍（`--compress=9`，本次 2.5:1 偏保守）；按“保留 N 天 × 每日备份 + 恢复副本”估算异地容量，并定期做恢复演练（`restore-postgres.ps1` + `verify-schema.ps1` 已可脚本化）。备份与租户导出包含密码哈希、审计与 `AEGIS_SECRET_KEY` 密封的密文，必须加密、限制访问、与密钥分开存放。
+- **保留策略**：审计建议 `AEGIS_AUDIT_RETENTION` 90–365 天（GB 级生产不要永久保留）；构建日志需要新增按构建/按月归档与清理任务（本批未实现，属后续功能）；知识库/审查/扫描按业务策略留档。
+- **分区/归档**：`build_log_events` 建议按月分区或把历史构建日志导出到对象存储后删除；至少避免单表无界增长，并让 autovacuum 只处理热分区。
+- **参数/维护**：生产按内存配置 `shared_buffers`（约 25%）、`effective_cache_size`；对超大日志表调高 autovacuum 阈值或按分区；启用 `log_min_duration_statement` 与 `pg_stat_statements` 做慢查询回归，并监控表/索引大小、死元组与 autovacuum 延迟。
+- **租户级导出限制**：默认租户 1.5 GB 数据导出 9.1 s/1.17 GiB（单机），导出会占满磁盘与 I/O 且 CSV 无分片/续传；GB 级租户迁移应安排停写窗口、限速并预留导出目录空间。
+- **监控指标**：`/readyz`、`pg_database_size` 与增长速率、Top 表/索引大小、autovacuum 延迟与死元组、慢查询（审计页计数、构建/日志全量计数）、备份成功率/耗时/大小/SHA-256、恢复演练 RTO、审计与日志表行数增长、磁盘余量。
+
+### 未覆盖与局限
+
+- 单机 Windows、单 PostgreSQL 实例、本地磁盘（未测 IOPS/RAID/云盘），未覆盖并发连接池压力、WAL 高写入、流复制/HA 切换、跨网络 dump 传输、容器/多副本环境。
+- 合成数据：日志为高熵伪随机文本而非真实构建输出；查询以单租户、全局 admin 视图为主；未生成 deployments/approvals/deployment_events 数据（相关列表未基准）、未覆盖 SSE 长连接与日志大响应压力。
+- API 基准为单客户端顺序请求，不是并发压测；`benchmark.ps1` 的 API 阶段在完整流程末端运行（紧跟 1.5 GB 恢复与导出），p95 受本机 I/O 回写影响，静置后复测 audit p50 25 ms/p95 132 ms 仍是同一数量级，结论不变。
+- 完整逐项数字、EXPLAIN 全文与运行目录见本机报告 `reports/gb-load-test-2026-11-29.md` 与 `D:\AegisFlow-tools\logs\g4-aegis_load-<时间戳>\`（`reports/` 不入库）。
+
 ## 监控与健康检查
 
 - `/healthz` 是进程存活（不查依赖），供编排系统做 liveness；`/readyz` 检查 PostgreSQL 与 Redis（2s 超时），依赖不可用时返回 503，供 readiness 与入口摘流。
