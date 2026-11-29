@@ -2,12 +2,18 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yichenfchai/AegisFlow/backend/internal/tlstest"
+	"github.com/yichenfchai/AegisFlow/backend/internal/tlsutil"
 )
 
 // unsetEnv makes a variable genuinely absent, which is distinct from an
@@ -29,7 +35,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -923,5 +929,113 @@ func TestDefaultTenantSlugConfig(t *testing.T) {
 				t.Fatalf("DefaultTenantSlug = %q, want %q", c.DefaultTenantSlug, tc.want)
 			}
 		})
+	}
+}
+
+// TestOutboundTLSDefaults pins the unconfigured behavior: system roots,
+// certificate verification and TLS 1.2 as the floor, so an upgrade without any
+// AEGIS_TLS_* variable changes no outbound request.
+func TestOutboundTLSDefaults(t *testing.T) {
+	setup(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TLS.CAFile != "" || c.TLS.InsecureSkipVerify || c.TLS.MinVersion != "1.2" {
+		t.Fatalf("outbound TLS defaults = %+v", c.TLS)
+	}
+	if c.TLS.ClientConfig == nil {
+		t.Fatal("ClientConfig is nil")
+	}
+	if c.TLS.ClientConfig.MinVersion != tls.VersionTLS12 || c.TLS.ClientConfig.InsecureSkipVerify || c.TLS.ClientConfig.RootCAs != nil {
+		t.Fatalf("ClientConfig defaults = %+v", c.TLS.ClientConfig)
+	}
+}
+
+// TestOutboundTLSCustomCA loads a real PEM CA bundle through AEGIS_TLS_CA_FILE:
+// the built client config must trust it, and a bad file must fail startup.
+func TestOutboundTLSCustomCA(t *testing.T) {
+	ca := tlstest.NewCA(t)
+	setup(t)
+	t.Setenv("AEGIS_TLS_CA_FILE", ca.File())
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TLS.CAFile != ca.File() || c.TLS.ClientConfig.RootCAs == nil {
+		t.Fatalf("custom CA not applied: %+v", c.TLS)
+	}
+	leaf := tlstest.Leaf(t, ca.ServerCertificate(t, "idp.internal"))
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: c.TLS.ClientConfig.RootCAs, DNSName: "idp.internal"}); err != nil {
+		t.Fatalf("configured CA does not verify the test certificate: %v", err)
+	}
+}
+
+// TestOutboundTLSInvalidValues fails closed for every malformed AEGIS_TLS_*
+// value: an unreadable/empty/non-PEM/oversized CA file, a bad boolean and an
+// unsupported minimum version.
+func TestOutboundTLSInvalidValues(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct{ name, key, value string }{
+		{"missing CA file", "AEGIS_TLS_CA_FILE", filepath.Join(dir, "missing.pem")},
+		{"empty CA file", "AEGIS_TLS_CA_FILE", write("empty.pem", "")},
+		{"non-PEM CA file", "AEGIS_TLS_CA_FILE", write("garbage.pem", "not a pem bundle")},
+		{"oversized CA file", "AEGIS_TLS_CA_FILE", write("oversized.pem", strings.Repeat("x", tlsutil.MaxCAFileBytes+1))},
+		{"bad insecure flag", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "yes"},
+		{"insecure flag with spaces", "AEGIS_TLS_INSECURE_SKIP_VERIFY", " true"},
+		{"unsupported min version", "AEGIS_TLS_MIN_VERSION", "1.1"},
+		{"unsupported min version 1.0", "AEGIS_TLS_MIN_VERSION", "1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+// TestOutboundTLSInsecureAndMinVersion covers the explicitly enabled values on
+// top of the secure defaults.
+func TestOutboundTLSInsecureAndMinVersion(t *testing.T) {
+	setup(t)
+	t.Setenv("AEGIS_TLS_INSECURE_SKIP_VERIFY", "true")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.TLS.InsecureSkipVerify || !c.TLS.ClientConfig.InsecureSkipVerify {
+		t.Fatalf("insecure flag not applied: %+v", c.TLS)
+	}
+
+	setup(t)
+	t.Setenv("AEGIS_TLS_MIN_VERSION", "1.3")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TLS.MinVersion != "1.3" || c.TLS.ClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("min version not applied: %+v", c.TLS)
+	}
+
+	for _, value := range []string{"true", "false"} {
+		setup(t)
+		t.Setenv("AEGIS_TLS_INSECURE_SKIP_VERIFY", value)
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("boolean %q rejected: %v", value, err)
+		}
+		if c.TLS.InsecureSkipVerify != (value == "true") {
+			t.Fatalf("boolean %q parsed as %v", value, c.TLS.InsecureSkipVerify)
+		}
 	}
 }

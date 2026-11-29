@@ -10,6 +10,7 @@ package deployments
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -121,6 +122,13 @@ type Options struct {
 	// *http.Transport; a fully custom RoundTripper dials on its own and must
 	// provide an equivalent guard itself.
 	HTTPClient *http.Client
+	// TLSConfig is the deployment-wide outbound TLS configuration (custom CA
+	// bundle, minimum protocol version and the explicit insecure override)
+	// shared by the probe/deploy and approval-webhook clients. Nil keeps Go's
+	// defaults (system roots, verification on, TLS 1.2 floor). cmd/server passes
+	// the configuration built once at startup from AEGIS_TLS_*; a caller-supplied
+	// HTTPClient keeps its own TLS settings.
+	TLSConfig *tls.Config
 }
 
 // Target is the public view of a deployment target. Secret material is never
@@ -235,7 +243,7 @@ func New(db *sql.DB, opts Options) *Service {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = defaultHTTPClient()
+		client = defaultHTTPClient(opts.TLSConfig)
 	} else {
 		client = withTargetDialGuard(client)
 	}
@@ -270,7 +278,7 @@ func New(db *sql.DB, opts Options) *Service {
 	}
 	webhookClient := &http.Client{
 		Timeout:   webhookTimeout,
-		Transport: guardedTransport(),
+		Transport: guardedTransport(opts.TLSConfig),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			// A webhook redirect could send the signed body to an unintended
 			// host; treat it as a delivery failure instead of following it.
@@ -317,10 +325,11 @@ func (s *Service) wake() {
 }
 
 // defaultHTTPClient is the probe/deploy client: cross-host redirects are
-// refused and every connection goes through the network guard.
-func defaultHTTPClient() *http.Client {
+// refused, every connection goes through the network guard and the shared
+// outbound TLS configuration (when provided) applies to each TLS connection.
+func defaultHTTPClient(tlsConfig *tls.Config) *http.Client {
 	return &http.Client{
-		Transport: guardedTransport(),
+		Transport: guardedTransport(tlsConfig),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return errors.New("stopped after 3 redirects")

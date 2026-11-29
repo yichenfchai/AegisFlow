@@ -34,12 +34,25 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 - **证书**：可用 ACME webroot（样例保留了 `/.well-known/acme-challenge/`），续期后 `nginx -s reload`。证书私钥与 `AEGIS_JWT_SECRET` 一样属于需要备份的机密。
 - **数据库与 Redis**：样例 compose 中 `sslmode=disable` 且 Redis 无密码，仅适用于隔离本地网络。生产必须启用 PostgreSQL TLS、Redis 认证/TLS 与网络隔离；应用侧只改连接 URL，不改代码。
 
+## 出站 TLS 与私有 CA
+
+批次 G3 增加**统一的出站 TLS 配置**：服务作为客户端发起的全部 TLS 连接共用一份在启动时构建、之后只读的配置——部署目标探测与部署请求、审批/审查 Webhook、OIDC discovery/JWKS/token、LDAP LDAPS/StartTLS。入站 HTTPS 仍由入口代理终止（见上节），本配置不改变服务端 TLS；构建 `git clone` 由 git 二进制自身的配置决定，也不在本范围。
+
+- **`AEGIS_TLS_CA_FILE`（可选，PEM CA bundle 路径）**：文件被读取并解析后**追加**到操作系统根证书池，而不是替换它，因此公共 CA 与私有 CA 可同时使用。约束：不超过 1 MiB、至少一张证书；文件不存在、为空、非 PEM、含非法证书或超限都会**拒绝启动**，错误信息只含配置项与原因，不含文件内容。私有层级建议把**根 CA 与所有签发中间 CA** 一起放入（Go 用服务端返回的链 + 池中证书构链）；文件内证书顺序不影响结果。
+- **容器部署**：把 PEM 挂载进容器并配置容器内路径，例如 `volumes: ['/etc/aegisflow/private-ca.pem:/etc/aegisflow/private-ca.pem:ro']` 与 `AEGIS_TLS_CA_FILE=/etc/aegisflow/private-ca.pem`（compose.yaml 已透传该变量并给出注释示例）。文件在**启动时读取一次**，替换文件后需滚动重启，应用不会热加载。
+- **证书轮换建议**：新旧 CA 交叉期先发布**同时包含新旧 CA** 的 bundle 并滚动重启所有副本，再逐步换发服务端证书，最后从 bundle 移除旧 CA 再重启一次；不要在服务端证书未全部换发前删除旧 CA。bundle 可作为配置制品纳入配置管理/部署仓库，但私钥绝不可入库或挂载给应用。
+- **覆盖范围与不覆盖**：覆盖部署目标健康探测与部署 POST、审批 `approval.*` 与审查 `review.*` 通知、OIDC 三个客户端（discovery/JWKS/token）、LDAP `ldaps://` 与 StartTLS。不覆盖入站 HTTPS（反向代理职责）、构建 `git clone`（git 自身 `http.sslCAInfo` 等配置）以及 PostgreSQL/Redis 连接（由连接 URL 参数控制）。
+- **`AEGIS_TLS_INSECURE_SKIP_VERIFY`（可选，默认 `false`，仅接受 true/false）**：`true` 时跳过所有出站 TLS 证书校验，启动日志打印 WARN（不含敏感信息）。**强烈不建议生产使用**：跳过校验可被内网 MITM 或错误主机冒充，并掩盖证书过期与主机名错误；只用于临时调试或无法获取 CA 的自签内网兜底，用后立即关闭并改用 `AEGIS_TLS_CA_FILE`。
+- **`AEGIS_TLS_MIN_VERSION`（可选，默认 `1.2`）**：只允许 `1.2`/`1.3`；`1.0`/`1.1` 及非法值启动失败，不能通过配置降低下限。
+- **系统信任库差异**：未配置 `AEGIS_TLS_CA_FILE` 时使用运行环境的系统根证书（Linux 通常来自 `ca-certificates` 包，Windows 是系统证书存储，容器以镜像内证书为准）；不同镜像/宿主信任集合可能不同。生产建议显式配置私有 CA，不要依赖"把 CA 装进宿主"的隐式行为——容器内看不到宿主根证书。
+- **未支持/未验证**：mTLS（客户端证书）未支持；部署探测与审批 Webhook 客户端刻意禁用 HTTP 代理（网络守卫需要看到真实目标地址，见 `internal/deployments/netguard.go`），OIDC/审查 Webhook 使用默认 transport 的代理环境变量；多级中间 CA、交叉签名、CRL/OCSP 与真实企业私有 CA 层级需在目标环境验证。
+
 ## LDAP 目录认证部署与 TLS
 
 可选能力，未配置 `AEGIS_LDAP_URL` 时功能完全关闭（登录页与密码登录无变化、探针 `enabled=false`、登录 503），不需要任何目录侧准备。启用时：
 
 - **最小配置**：`AEGIS_LDAP_URL`（`ldaps://directory.example.com` 或 `ldap://...`）、`AEGIS_LDAP_BASE_DN`；其他变量按需设置，默认值见 [backend/.env.example](../backend/.env.example) 与 [后端文档](../backend/README.md)。只设置 URL 之外的任一 `AEGIS_LDAP_*` 会启动失败（fail closed）。
-- **传输加密是硬性要求**：生产必须使用 `ldaps://`（636）或 `ldap://` + `AEGIS_LDAP_STARTTLS=true`；明文 `ldap://` 仅允许 loopback（本地测试），远端明文会在启动时被拒绝。应用使用系统根证书做证书校验并强制 TLS 1.2+，没有跳过校验的配置项；企业私有 CA 需把 CA 证书装进运行镜像/宿主信任库（当前不支持在应用配置里单独指定 CA 文件），并在目标环境验证 StartTLS 证书链与主机名。
+- **传输加密是硬性要求**：生产必须使用 `ldaps://`（636）或 `ldap://` + `AEGIS_LDAP_STARTTLS=true`；明文 `ldap://` 仅允许 loopback（本地测试），远端明文会在启动时被拒绝。应用使用系统根证书或 `AEGIS_TLS_CA_FILE` 配置的私有 CA 做证书校验，并强制执行 `AEGIS_TLS_MIN_VERSION`（默认 TLS 1.2）；企业私有 CA 不再需要改装信任库，直接按上文「出站 TLS 与私有 CA」挂载 PEM 即可（跨域主机名/SAN 仍需与目录地址一致）。
 - **服务账号**：`AEGIS_LDAP_BIND_DN`/`AEGIS_LDAP_BIND_PASSWORD` 成对配置（搜索需要 bind 时）；留空表示匿名搜索。凭据应由密钥注入工具/环境变量提供，不要写进镜像或提交到仓库；服务账号只需搜索权限。
 - **网络与高可用**：应用副本需要能访问目录的 389/636 端口（经防火墙白名单），目录不可达时登录返回 503 而不是拖垮进程；`AEGIS_LDAP_TIMEOUT`（默认 5s，最大 30s）限制单次认证，目录故障时注意与入口代理超时的关系。目录本身的高可用由目录侧负责。
 - **账号策略**：默认不自动开通（目录身份必须已关联本地账号）；`AEGIS_LDAP_AUTO_PROVISION=true` 时首登可创建 **member**（永不 admin），并写入请求的租户或 `AEGIS_DEFAULT_TENANT_SLUG` 默认租户，目录必须返回合法 `mail`。目录口令不落本地密码；已有账号的本地密码不受影响。自动开通不放宽角色：即使目录组映射为 admin/viewer，创建当次登录恒为 member，租户管理员必须事先存在于本地（bootstrap、管理员或租户 CLI 创建）。

@@ -50,6 +50,17 @@ x-api: &api
     # webhooks (POST /api/v1/projects/{id}/scans, POST /api/v1/security-events).
     # Empty keeps both closed (503); independent of the review webhook key.
     AEGIS_INGEST_WEBHOOK_SECRET: ${AEGIS_INGEST_WEBHOOK_SECRET:-}
+    # Outbound TLS for probes/deploys, approval/review webhooks, OIDC and LDAP
+    # (private CA). AEGIS_TLS_CA_FILE must be a path INSIDE the container: mount
+    # the PEM bundle read-only, for example add
+    #   volumes: ['/etc/aegisflow/private-ca.pem:/etc/aegisflow/private-ca.pem:ro']
+    # to the api services and set AEGIS_TLS_CA_FILE=/etc/aegisflow/private-ca.pem.
+    # Empty keeps the system roots. The file is read once at startup, so rotating
+    # it requires a restart. AEGIS_TLS_INSECURE_SKIP_VERIFY is debug-only and
+    # must stay false in production; AEGIS_TLS_MIN_VERSION defaults to 1.2.
+    AEGIS_TLS_CA_FILE: ${AEGIS_TLS_CA_FILE:-}
+    AEGIS_TLS_INSECURE_SKIP_VERIFY: ${AEGIS_TLS_INSECURE_SKIP_VERIFY:-false}
+    AEGIS_TLS_MIN_VERSION: ${AEGIS_TLS_MIN_VERSION:-1.2}
     # Build execution. none is for local acceptance only (runs as the service
     # account); container needs the host Docker socket, see the override snippet.
     AEGIS_BUILD_SANDBOX: ${AEGIS_BUILD_SANDBOX:-none}

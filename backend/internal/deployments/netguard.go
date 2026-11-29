@@ -1,6 +1,7 @@
 package deployments
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -114,11 +115,16 @@ func newTargetDialer() *net.Dialer {
 // proxy lookup: with an HTTP proxy the TCP peer would be the proxy, so the
 // guard would never see the target address and SSRF-style redirects through a
 // proxy could reach metadata. A configured proxy is therefore not used for
-// these clients.
-func guardedTransport() *http.Transport {
+// these clients. tlsConfig, when non-nil, is the deployment-wide outbound TLS
+// configuration (custom CA/min version/insecure override); it is shared
+// read-only and never mutated here.
+func guardedTransport(tlsConfig *tls.Config) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = newTargetDialer().DialContext
+	if tlsConfig != nil {
+		transport.TLSClientConfig = tlsConfig
+	}
 	return transport
 }
 
@@ -131,7 +137,9 @@ func withTargetDialGuard(client *http.Client) *http.Client {
 	guarded := *client
 	switch transport := client.Transport.(type) {
 	case nil:
-		guarded.Transport = guardedTransport()
+		// A caller-supplied client keeps its own TLS settings (Options.HTTPClient
+		// is a test seam); only the network guard is added.
+		guarded.Transport = guardedTransport(nil)
 	case *http.Transport:
 		clone := transport.Clone()
 		clone.Proxy = nil

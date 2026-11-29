@@ -148,7 +148,7 @@ func TestTargetDialControl(t *testing.T) {
 // exercised directly instead of by dialing a real metadata address: a test must
 // never send traffic there, not even if the guard regresses.
 func TestGuardedTransportConfiguration(t *testing.T) {
-	transport := guardedTransport()
+	transport := guardedTransport(nil)
 	if transport.Proxy != nil {
 		t.Fatal("guarded transport must not use a proxy: the dial guard needs the target IP")
 	}
@@ -175,7 +175,7 @@ func TestGuardedTransportAllowsLoopback(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	client := &http.Client{Transport: guardedTransport(), Timeout: 2 * time.Second}
+	client := &http.Client{Transport: guardedTransport(nil), Timeout: 2 * time.Second}
 	response, err := client.Get(upstream.URL)
 	if err != nil {
 		t.Fatalf("loopback request = %v, want success", err)

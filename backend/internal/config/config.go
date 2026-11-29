@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/tenants"
+	"github.com/yichenfchai/AegisFlow/backend/internal/tlsutil"
 )
 
 type Config struct {
@@ -103,6 +105,13 @@ type Config struct {
 	// AEGIS_LDAP_URL is the master switch: the zero value keeps the feature
 	// completely disabled, so an upgrade without the variable changes nothing.
 	LDAP LDAPConfig
+	// TLS is the deployment-wide outbound TLS configuration (phase G3). Every
+	// outbound TLS client built by cmd/server (deployment probe/deploy,
+	// approval/review webhooks, OIDC discovery/JWKS/token and LDAP
+	// LDAPS/StartTLS) shares TLS.ClientConfig, which Load builds once. The zero
+	// value of the AEGIS_TLS_* variables keeps the previous behavior: system
+	// roots, certificate verification and the TLS 1.2 floor.
+	TLS OutboundTLS
 	// RequireReviewEnvironments lists target environments whose deployments
 	// must reference an approved review. Empty (the default, including an
 	// explicitly empty value or only commas/whitespace) disables the gate: the
@@ -219,6 +228,29 @@ func (c LDAPConfig) Enabled() bool { return c.URL != "" }
 // in the directory entry.
 func (c LDAPConfig) RoleSyncEnabled() bool {
 	return c.SyncRoles && (len(c.AdminGroups) > 0 || len(c.ViewerGroups) > 0)
+}
+
+// OutboundTLS is the validated deployment-wide outbound TLS configuration
+// (phase G3). It is parsed once by Load: a bad CA file, an invalid minimum
+// version or a non-boolean insecure flag fails startup instead of surfacing on
+// the first outbound request. ClientConfig is immutable after Load and is
+// shared read-only by every outbound TLS client; callers that need a
+// per-connection server name clone it before setting ServerName.
+type OutboundTLS struct {
+	// CAFile is the PEM CA bundle path (AEGIS_TLS_CA_FILE). Empty keeps the
+	// operating system root pool.
+	CAFile string
+	// InsecureSkipVerify disables certificate verification when explicitly
+	// enabled (AEGIS_TLS_INSECURE_SKIP_VERIFY=true). It is a debugging fallback
+	// for a private self-signed endpoint, never a production default: cmd/server
+	// logs a warning at startup when it is on.
+	InsecureSkipVerify bool
+	// MinVersion is the normalized minimum protocol version: "1.2" (default)
+	// or "1.3". TLS 1.0/1.1 can never be selected.
+	MinVersion string
+	// ClientConfig is the reusable *tls.Config built by Load. It is never nil
+	// after a successful Load, even when no AEGIS_TLS_* variable is set.
+	ClientConfig *tls.Config
 }
 
 // BuildSandbox is how build commands are executed. It mirrors the options in
@@ -537,6 +569,12 @@ func Load() (Config, error) {
 	if err = loadLDAP(&c); err != nil {
 		return c, err
 	}
+	// Outbound TLS (phase G3) applies to every outbound client, so it is built
+	// once here: a private CA bundle, an invalid minimum version or a malformed
+	// insecure flag refuses startup before the listener opens.
+	if err = loadTLS(&c); err != nil {
+		return c, err
+	}
 	for _, origin := range strings.Split(env("AEGIS_ALLOWED_ORIGINS", "http://localhost:5173"), ",") {
 		origin = strings.TrimSpace(origin)
 		u, e := url.Parse(origin)
@@ -801,6 +839,43 @@ func loadOIDC(c *Config) error {
 	}
 	if c.OIDC.DiscoveryTimeout > 30*time.Second {
 		return errors.New("AEGIS_OIDC_DISCOVERY_TIMEOUT must be at most 30s")
+	}
+	return nil
+}
+
+// loadTLS parses and builds the outbound TLS configuration (phase G3). It reads
+// the CA bundle during startup so a missing, empty, oversized or invalid file
+// fails the process before any listener or worker exists; the error never
+// contains file contents. The built *tls.Config is stored for injection into
+// every outbound client and is not mutated afterwards.
+func loadTLS(c *Config) error {
+	caFile := strings.TrimSpace(os.Getenv("AEGIS_TLS_CA_FILE"))
+	if caFile != "" && (len(caFile) > 4096 || !utf8.ValidString(caFile) || strings.ContainsFunc(caFile, unicode.IsControl)) {
+		return errors.New("AEGIS_TLS_CA_FILE must be a file path of at most 4096 UTF-8 bytes without control characters")
+	}
+	insecure, err := parseBool("AEGIS_TLS_INSECURE_SKIP_VERIFY", false)
+	if err != nil {
+		return err
+	}
+	minVersion := strings.TrimSpace(os.Getenv("AEGIS_TLS_MIN_VERSION"))
+	switch minVersion {
+	case "":
+		minVersion = tlsutil.Version12
+	case tlsutil.Version12, tlsutil.Version13:
+	default:
+		return errors.New("AEGIS_TLS_MIN_VERSION must be 1.2 or 1.3")
+	}
+	clientConfig, err := tlsutil.Build(caFile, insecure, minVersion)
+	if err != nil {
+		// All other inputs are validated above, so this is the CA bundle. The
+		// wrapped error names the variable, never the file contents.
+		return fmt.Errorf("AEGIS_TLS_CA_FILE: %w", err)
+	}
+	c.TLS = OutboundTLS{
+		CAFile:             caFile,
+		InsecureSkipVerify: insecure,
+		MinVersion:         minVersion,
+		ClientConfig:       clientConfig,
 	}
 	return nil
 }
