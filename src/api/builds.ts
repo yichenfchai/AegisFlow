@@ -1,5 +1,5 @@
 /** Real build pipeline API. */
-import { apiRequest } from '@/stores/session'
+import { apiBlobRequest, apiRequest } from '@/stores/session'
 import type { Page } from '@/api/account'
 
 export type BuildStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
@@ -46,6 +46,45 @@ export interface LogEvent {
   createdAt: number
 }
 
+/**
+ * 构建产物（批次 H3）：成功构建在最后一个阶段成功后、标记 succeeded 之前，
+ * 按项目 artifactPaths 从构建工作区复制到服务端产物存储的文件。`path` 是相对
+ * 工作区的 '/' 分隔路径（clone 时为 repo/ 下），`sha256` 是存储字节的摘要，
+ * `downloadUrl` 是需带 Bearer 的下载路径（token 不放进 URL）。
+ */
+export interface BuildArtifact {
+  id: string
+  name: string
+  path: string
+  size: number
+  sha256: string
+  createdAt: number
+  downloadUrl: string
+}
+
+/** Blob 下载结果：文件名由产物名做安全化处理，供浏览器落盘。 */
+export interface BuildArtifactDownload {
+  blob: Blob
+  filename: string
+}
+
+/**
+ * 下载时使用的本地文件名：去掉路径分隔符与控制字符等文件系统不接受或可能
+ * 造成歧义的字符，空名回退为 artifact，并限制长度。服务端 Content-Disposition
+ * 也做同样的 ASCII 安全化，但浏览器保存以这里的 download 属性为准。
+ */
+export function artifactDownloadFilename(name: string): string {
+  const forbidden = '\\/:*?"<>|'
+  let cleaned = ''
+  for (const char of name) {
+    const code = char.charCodeAt(0)
+    cleaned += forbidden.includes(char) || code < 0x20 || code === 0x7f ? '_' : char
+  }
+  cleaned = cleaned.trim()
+  if (cleaned === '' || cleaned === '.' || cleaned === '..') return 'artifact'
+  return cleaned.slice(0, 100)
+}
+
 export const buildsAPI = {
   builds: (limit = 20, offset = 0, projectId?: string) =>
     apiRequest<Page<Build>>(`/builds?limit=${limit}&offset=${offset}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ''}`),
@@ -62,6 +101,20 @@ export const buildsAPI = {
     apiRequest<Build>(`/builds/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
   logs: (id: string, after = 0, limit = 200) =>
     apiRequest<{ items: LogEvent[] }>(`/builds/${encodeURIComponent(id)}/logs?after=${after}&limit=${limit}`),
+  /** 构建产物列表（成功构建可见；不可见项目/租户 404）。 */
+  artifacts: (id: string) =>
+    apiRequest<{ items: BuildArtifact[] }>(`/builds/${encodeURIComponent(id)}/artifacts`),
+  /**
+   * 带 Authorization 的产物下载：fetch 成 Blob 后再由浏览器保存，token 永不进入
+   * URL（与审计 CSV 导出同一范式）。失败时仍归一为带中文文案的 ApiError。
+   */
+  downloadArtifact: async (buildId: string, artifact: BuildArtifact): Promise<BuildArtifactDownload> => {
+    const { blob } = await apiBlobRequest(
+      `/builds/${encodeURIComponent(buildId)}/artifacts/${encodeURIComponent(artifact.id)}`,
+      { headers: { Accept: 'application/octet-stream' } },
+    )
+    return { blob, filename: artifactDownloadFilename(artifact.name) }
+  },
 }
 
 export const BUILD_STATUS_TEXT: Record<BuildStatus, string> = {

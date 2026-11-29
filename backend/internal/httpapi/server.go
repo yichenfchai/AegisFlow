@@ -303,6 +303,10 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	buildRoutes.GET("/:id", s.getBuild)
 	buildRoutes.GET("/:id/logs", s.getBuildLogs)
 	buildRoutes.GET("/:id/events", s.streamBuildEvents)
+	// Build artifacts (batch H3): the list follows project visibility like the
+	// build detail; the download streams the stored file for the same audience.
+	buildRoutes.GET("/:id/artifacts", s.listBuildArtifacts)
+	buildRoutes.GET("/:id/artifacts/:artifactId", s.downloadBuildArtifact)
 	buildRoutes.POST("/:id/cancel", s.requireRole("admin", "member"), s.cancelBuild)
 	buildRoutes.POST("/:id/retry", s.requireRole("admin", "member"), s.retryBuild)
 	// Deployment targets and approvals are global administrative objects; the
@@ -740,8 +744,12 @@ func auditBoundary(value string, endOfDay bool) (int64, error) {
 // projectError maps registry errors to the shared error envelope.
 func (s *Server) projectError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, projects.ErrArtifactPathsDisabled):
+		// The deployment has no artifact storage; the message names the switch so
+		// a client can explain the remedy instead of reporting a generic field error.
+		s.fail(c, 400, "artifact_paths_disabled", "build artifact storage is not configured on this server; clear artifactPaths or set AEGIS_ARTIFACT_DIR")
 	case errors.Is(err, projects.ErrValidation):
-		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl http(s)://, git@, file:/// URL or absolute path; defaultBranch a plain git ref; stages at most 20 with unique 1-64 byte single-line names and 1-4096 byte non-empty commands")
+		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl http(s)://, git@, file:/// URL or absolute path; defaultBranch a plain git ref; stages at most 20 with unique 1-64 byte single-line names and 1-4096 byte non-empty commands; artifactPaths at most 10 relative glob patterns of 1-256 bytes without '..', backslashes or control characters")
 	case errors.Is(err, projects.ErrConflict):
 		s.fail(c, 409, "conflict", "project name already exists or the project is archived")
 	case errors.Is(err, projects.ErrForbidden):
@@ -803,11 +811,12 @@ func (s *Server) createProject(c *gin.Context) {
 		BuildCommand  string         `json:"buildCommand"`
 		Visibility    string         `json:"visibility"`
 		Stages        []stageRequest `json:"stages"`
+		ArtifactPaths []string       `json:"artifactPaths"`
 	}
 	if !s.decode(c, &input) {
 		return
 	}
-	project, err := s.projects.Create(c.Request.Context(), actorFrom(c), projects.Input{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Stages: projectStages(input.Stages)})
+	project, err := s.projects.Create(c.Request.Context(), actorFrom(c), projects.Input{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Stages: projectStages(input.Stages), ArtifactPaths: input.ArtifactPaths})
 	if err != nil {
 		s.projectError(c, err)
 		return
@@ -842,15 +851,16 @@ func (s *Server) updateProject(c *gin.Context) {
 		Visibility    *string         `json:"visibility"`
 		Archived      *bool           `json:"archived"`
 		Stages        *[]stageRequest `json:"stages"`
+		ArtifactPaths *[]string       `json:"artifactPaths"`
 	}
 	if !s.decode(c, &input) {
 		return
 	}
-	if input.Name == nil && input.Description == nil && input.RepoURL == nil && input.DefaultBranch == nil && input.BuildCommand == nil && input.Visibility == nil && input.Archived == nil && input.Stages == nil {
+	if input.Name == nil && input.Description == nil && input.RepoURL == nil && input.DefaultBranch == nil && input.BuildCommand == nil && input.Visibility == nil && input.Archived == nil && input.Stages == nil && input.ArtifactPaths == nil {
 		s.fail(c, 400, "invalid_request", "at least one project field is required")
 		return
 	}
-	patch := projects.Patch{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Archived: input.Archived}
+	patch := projects.Patch{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Archived: input.Archived, ArtifactPaths: input.ArtifactPaths}
 	if input.Stages != nil {
 		stages := projectStages(*input.Stages)
 		patch.Stages = &stages

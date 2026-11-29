@@ -12,6 +12,8 @@ const emptyForm: ProjectFormValues = {
   defaultBranch: 'main',
   buildCommand: '',
   stages: [],
+  // 创建向导保持最小：构建产物路径在项目编辑页配置（批次 H3）。
+  artifactPaths: [],
   visibility: 'public',
 }
 

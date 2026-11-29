@@ -25,6 +25,13 @@ export interface Project {
   buildCommand: string
   /** 多阶段构建配置，按 position 排序；空数组表示单条 buildCommand 模式 */
   stages: ProjectStage[]
+  /**
+   * 构建产物 glob 列表（批次 H3），按 position 排序；空数组表示构建不收集产物。
+   * 仅当服务端配置了 AEGIS_ARTIFACT_DIR 时才能保存非空列表（否则 400
+   * artifact_paths_disabled）。匹配构建工作目录内的文件，构建成功后复制到服务端
+   * 产物存储。
+   */
+  artifactPaths: string[]
   status: 'active' | 'archived'
   /** public 对所有角色可见；private 仅 admin、创建者与项目成员可见 */
   visibility: ProjectVisibility
@@ -52,12 +59,14 @@ export type ProjectInput = {
   buildCommand?: string
   /** 可选多阶段配置（最多 20 条）；非空时触发构建以 stages 为准，buildCommand 可为空 */
   stages?: ProjectStage[]
+  /** 可选构建产物 glob（最多 10 条）；服务端未配置产物目录时非空列表会被拒绝 */
+  artifactPaths?: string[]
   /** 省略时后端按 public 处理 */
   visibility?: ProjectVisibility
 }
 
 export type ProjectPatch = Partial<
-  Pick<Project, 'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'stages' | 'visibility'>
+  Pick<Project, 'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'stages' | 'artifactPaths' | 'visibility'>
 > & {
   archived?: boolean
 }

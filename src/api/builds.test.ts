@@ -1,20 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  artifactDownloadFilename,
   buildsAPI,
   BUILD_STAGE_STATUS_TEXT,
   BUILD_STAGE_STATUS_TONE,
   BUILD_STATUS_TEXT,
   type Build,
+  type BuildArtifact,
   type BuildStage,
 } from './builds'
-import { apiRequest } from '@/stores/session'
+import { apiBlobRequest, apiRequest } from '@/stores/session'
 
-vi.mock('@/stores/session', () => ({ apiRequest: vi.fn() }))
+vi.mock('@/stores/session', () => ({ apiRequest: vi.fn(), apiBlobRequest: vi.fn() }))
 
 const apiRequestMock = vi.mocked(apiRequest)
+const apiBlobMock = vi.mocked(apiBlobRequest)
 
 beforeEach(() => {
   apiRequestMock.mockReset()
+  apiBlobMock.mockReset()
 })
 
 afterEach(() => {
@@ -105,5 +109,56 @@ describe('buildsAPI stage-compatible routes', () => {
     const retried = await buildsAPI.retry('build-1')
     expect(apiRequestMock).toHaveBeenCalledWith('/builds/build-1/retry', { method: 'POST', body: '{}' })
     expect(retried.buildNumber).toBe(2)
+  })
+})
+
+const artifact: BuildArtifact = {
+  id: 'artifact-00000000000001',
+  name: 'report.txt',
+  path: 'out/report.txt',
+  size: 15,
+  sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  createdAt: 100,
+  downloadUrl: '/api/v1/builds/build-1/artifacts/artifact-00000000000001',
+}
+
+describe('buildsAPI build artifacts (batch H3)', () => {
+  it('lists artifacts through the encoded build path', async () => {
+    apiRequestMock.mockResolvedValueOnce({ items: [artifact] })
+    const result = await buildsAPI.artifacts('build/1')
+    expect(apiRequestMock).toHaveBeenCalledWith('/builds/build%2F1/artifacts')
+    expect(result.items).toHaveLength(1)
+    expect(result.items[0].path).toBe('out/report.txt')
+  })
+
+  it('downloads with the bearer-injected blob helper and an octet-stream Accept', async () => {
+    const blob = new Blob(['hello-artifact'], { type: 'application/octet-stream' })
+    apiBlobMock.mockResolvedValueOnce({ blob, headers: new Headers() })
+    const result = await buildsAPI.downloadArtifact('build/1', artifact)
+    expect(apiBlobMock).toHaveBeenCalledWith(
+      '/builds/build%2F1/artifacts/artifact-00000000000001',
+      { headers: { Accept: 'application/octet-stream' } },
+    )
+    expect(result.blob).toBe(blob)
+    // The download filename comes from the artifact name, never from the URL.
+    expect(result.filename).toBe('report.txt')
+  })
+})
+
+describe('artifactDownloadFilename', () => {
+  it('keeps ordinary names', () => {
+    expect(artifactDownloadFilename('report.txt')).toBe('report.txt')
+  })
+
+  it('strips path separators, control characters and header-breaking symbols', () => {
+    expect(artifactDownloadFilename('a/b\\c.txt')).toBe('a_b_c.txt')
+    expect(artifactDownloadFilename('a\nb.txt')).toBe('a_b.txt')
+    expect(artifactDownloadFilename('a"b.txt')).toBe('a_b.txt')
+  })
+
+  it('falls back for empty or traversal-only names and caps the length', () => {
+    expect(artifactDownloadFilename('')).toBe('artifact')
+    expect(artifactDownloadFilename('..')).toBe('artifact')
+    expect(artifactDownloadFilename('x'.repeat(300))).toHaveLength(100)
   })
 })

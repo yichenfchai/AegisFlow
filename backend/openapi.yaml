@@ -1448,6 +1448,111 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /api/v1/builds/{buildId}/artifacts:
+    get:
+      tags: [Builds]
+      operationId: listBuildArtifacts
+      summary: List a build's collected artifacts (all roles that can see the build)
+      description: |
+        Artifacts are the files a successful build copied out of its workspace:
+        the project `artifactPaths` globs are matched after the last stage
+        succeeds and before the build is marked succeeded, so a succeeded build
+        never hides a collection failure (which fails the build instead, leaving
+        no partial rows). Ordered by createdAt then id, capped at 100 items. An
+        invisible project or a build of another tenant answers 404. Artifact
+        storage is opt-in (`AEGIS_ARTIFACT_DIR` is unset by default): with no
+        storage configured builds collect nothing and this list is empty.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: buildId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+      responses:
+        '200':
+          description: Artifacts, oldest first (at most 100)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        maxItems: 100
+                        items: { $ref: '#/components/schemas/BuildArtifact' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: Build pipeline or artifact storage is unavailable; error.code is dependencies_unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /api/v1/builds/{buildId}/artifacts/{artifactId}:
+    get:
+      tags: [Builds]
+      operationId: downloadBuildArtifact
+      summary: Download one stored artifact (all roles that can see the build)
+      description: |
+        Streams the stored bytes with `Content-Type: application/octet-stream`.
+        The bearer token stays in the `Authorization` header; the URL never
+        carries it. `Content-Disposition` uses an ASCII-safe base file name and
+        `ETag` is the content SHA-256. A row whose file was removed from the
+        storage directory answers 404. If the file length disagrees with the
+        database row the actual length is served and a path-free warning is
+        logged. The whole artifact is streamed from disk (no compression, no
+        range requests are advertised by this contract).
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: buildId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+      responses:
+        '200':
+          description: Stored artifact bytes
+          headers:
+            Content-Disposition:
+              description: attachment; filename="<ASCII-safe base name>"
+              schema: { type: string }
+            ETag:
+              description: '"<sha256>" of the stored bytes'
+              schema: { type: string }
+            Cache-Control:
+              description: private, no-store
+              schema: { type: string }
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+                description: Raw file bytes; the length is the stored file's actual size
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: Build pipeline or artifact storage is unavailable; error.code is dependencies_unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /api/v1/builds/{buildId}/cancel:
     post:
       tags: [Builds]
@@ -3973,7 +4078,7 @@ components:
     Project:
       type: object
       additionalProperties: false
-      required: [id, name, description, repoUrl, defaultBranch, buildCommand, stages, status, visibility, createdBy, createdAt, updatedAt]
+      required: [id, name, description, repoUrl, defaultBranch, buildCommand, stages, artifactPaths, status, visibility, createdBy, createdAt, updatedAt]
       properties:
         id: { type: string }
         name:
@@ -3995,6 +4100,10 @@ components:
           type: array
           description: Ordered multi-stage build configuration (position order). Empty means the legacy single buildCommand mode
           items: { $ref: '#/components/schemas/ProjectStage' }
+        artifactPaths:
+          type: array
+          description: Ordered build-artifact globs matched against the build workspace after the last stage succeeds. Empty means the build collects nothing. Non-empty lists are only accepted when the deployment configured artifact storage (AEGIS_ARTIFACT_DIR); otherwise saving answers 400 artifact_paths_disabled
+          items: { $ref: '#/components/schemas/ArtifactPath' }
         status: { type: string, enum: [active, archived] }
         visibility:
           type: string
@@ -4018,6 +4127,11 @@ components:
         command:
           type: string
           description: 1-4096 UTF-8 bytes, non-empty after trimming; may contain newlines (a multi-line shell script is allowed)
+    ArtifactPath:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: Relative glob matched against the build workspace (repo/ after a clone). Supports * , ? and ** with '/' separators; must not be absolute, contain '.'/'..'/empty segments, backslashes or control characters. Lists at most 10 patterns.
     ProjectInput:
       type: object
       additionalProperties: false
@@ -4034,6 +4148,11 @@ components:
           maxItems: 20
           description: Ordered build stages; omitted/empty means the legacy single buildCommand mode. When non-empty, buildCommand may be empty and the stages are what a build runs
           items: { $ref: '#/components/schemas/ProjectStage' }
+        artifactPaths:
+          type: array
+          maxItems: 10
+          description: Ordered artifact globs; omitted/empty means the build collects nothing. Non-empty lists require artifact storage configured on the server, otherwise the request fails with 400 artifact_paths_disabled
+          items: { $ref: '#/components/schemas/ArtifactPath' }
     ProjectPatch:
       type: object
       additionalProperties: false
@@ -4050,6 +4169,11 @@ components:
           maxItems: 20
           description: Replaces the whole ordered stage list when provided; [] clears the configuration and restores the legacy single-command mode; omit to leave stages untouched
           items: { $ref: '#/components/schemas/ProjectStage' }
+        artifactPaths:
+          type: array
+          maxItems: 10
+          description: Replaces the whole ordered artifact glob list when provided; [] stops collecting artifacts; omit to leave the list untouched
+          items: { $ref: '#/components/schemas/ArtifactPath' }
         archived:
           type: boolean
           description: true archives (idempotent); false restores an archived project
@@ -4121,6 +4245,23 @@ components:
         startedAt: { type: integer, format: int64, description: Unix seconds; omitted until the stage starts }
         finishedAt: { type: integer, format: int64, description: Unix seconds; omitted while the stage has no terminal state }
         exitCode: { type: integer, description: Process exit code; omitted when no process exit status exists (not started, skipped, killed by cancel/timeout) }
+    BuildArtifact:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, size, sha256, createdAt, downloadUrl]
+      description: One file a successful build copied out of its workspace. Storage is opt-in (AEGIS_ARTIFACT_DIR); the server-side storage key is never exposed and the API downloads by id.
+      properties:
+        id: { type: string, description: Artifact id, unique within the build }
+        name: { type: string, description: Base file name copied from the build workspace }
+        path:
+          type: string
+          description: "Slash-separated path relative to the build workspace root (or repo/ after a clone); the project artifactPaths globs matched it"
+        size: { type: integer, format: int64, minimum: 0, description: Byte length of the stored file; 0-byte files are valid artifacts }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Hex SHA-256 of the stored bytes; also the download ETag }
+        createdAt: { type: integer, format: int64, description: Unix seconds when the row was recorded }
+        downloadUrl:
+          type: string
+          description: Authenticated download path, for example /api/v1/builds/{buildId}/artifacts/{artifactId}; the Bearer token is never part of the URL
     LogEvent:
       type: object
       additionalProperties: false

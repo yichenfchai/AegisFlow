@@ -74,6 +74,16 @@ x-api: &api
     # Local-path clone is a development escape hatch; never enable it in
     # production. It also requires AEGIS_BUILD_CLONE=true.
     AEGIS_BUILD_ALLOW_LOCAL_REPO: ${AEGIS_BUILD_ALLOW_LOCAL_REPO:-false}
+    # Build artifacts (batch H3). The default enables real collection into the
+    # shared named volume declared below; set AEGIS_ARTIFACT_DIR to an empty
+    # value explicitly (`AEGIS_ARTIFACT_DIR= docker compose ...`) to disable the
+    # feature like a plain non-compose deployment. Both replicas mount the same
+    # volume because only the lease-holding worker collects but any replica may
+    # answer a download; for a multi-host deployment use NFS/S3-style shared
+    # storage instead (see deploy/README.md "构建产物存储"). Per-build caps:
+    AEGIS_ARTIFACT_DIR: ${AEGIS_ARTIFACT_DIR-/var/lib/aegisflow/artifacts}
+    AEGIS_ARTIFACT_MAX_BYTES: ${AEGIS_ARTIFACT_MAX_BYTES:-512m}
+    AEGIS_ARTIFACT_MAX_FILES: ${AEGIS_ARTIFACT_MAX_FILES:-1000}
     # Per-address login quota (1-1000). The production default is 10; raise it
     # only for test environments that drive several accounts from one address.
     AEGIS_LOGIN_RATE_LIMIT: ${AEGIS_LOGIN_RATE_LIMIT:-10}
@@ -138,6 +148,11 @@ x-api: &api
   networks: [aegis]
   restart: unless-stopped
   stop_grace_period: 15s
+  # Build-artifact storage shared by both replicas (single-node sample). The
+  # image pre-creates this directory owned by the unprivileged aegis user, so the
+  # empty named volume inherits writable ownership on first use.
+  volumes:
+    - artifacts-data:/var/lib/aegisflow/artifacts
 services:
   postgres:
     image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -187,6 +202,9 @@ networks:
 volumes:
   postgres-data:
   redis-data:
+  # Build artifacts (batch H3) for the single-node sample. No retention/GC in
+  # this batch: monitor its size and archive/clean it as an operator task.
+  artifacts-data:
 
 # ---------------------------------------------------------------------------
 # Optional container sandbox (NOT enabled by default)

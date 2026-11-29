@@ -329,6 +329,69 @@ func envWith(overrides map[string]string) []string {
 	return env
 }
 
+// TestArtifactStorageStartupWiring proves the cmd/server wiring of the batch H3
+// artifact storage: with AEGIS_ARTIFACT_DIR unset the process logs the feature as
+// disabled and keeps the previous behavior; a configured directory is created and
+// the feature reported enabled; a path that is not a usable directory fails
+// startup without echoing the configured value. The process is then expected to
+// exit for the deliberately unreachable database, which is why the test only
+// inspects the startup log lines written before the connection attempt.
+func TestArtifactStorageStartupWiring(t *testing.T) {
+	bin := buildServer(t)
+	dummy := func(overrides map[string]string) []string {
+		base := map[string]string{
+			"AEGIS_DATABASE_URL": "postgres://user:pass@127.0.0.1:1/aegis?sslmode=disable",
+			"AEGIS_REDIS_URL":    "redis://127.0.0.1:1/0",
+			"AEGIS_JWT_SECRET":   strings.Repeat("s", 32),
+		}
+		for key, value := range overrides {
+			base[key] = value
+		}
+		return envWith(base)
+	}
+	run := func(env []string) string {
+		cmd := exec.Command(bin)
+		cmd.Env = env
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		if err := cmd.Run(); err == nil {
+			t.Fatal("server started against an unreachable database")
+		}
+		return output.String()
+	}
+
+	// Unset: artifacts are disabled (the pre-H3 behavior).
+	out := run(dummy(map[string]string{"AEGIS_ARTIFACT_DIR": ""}))
+	if !strings.Contains(out, "build artifact storage disabled") {
+		t.Fatalf("startup output does not report disabled artifact storage: %s", out)
+	}
+
+	// Configured: a missing directory is created and the feature is enabled.
+	root := filepath.Join(t.TempDir(), "artifacts-nested")
+	out = run(dummy(map[string]string{"AEGIS_ARTIFACT_DIR": root}))
+	if !strings.Contains(out, "build artifact storage enabled") {
+		t.Fatalf("startup output does not report enabled artifact storage: %s", out)
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		t.Fatalf("configured artifact root was not created: %v", err)
+	}
+
+	// Invalid: a regular file fails startup, names the switch and never echoes
+	// the configured path.
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out = run(dummy(map[string]string{"AEGIS_ARTIFACT_DIR": file}))
+	if !strings.Contains(out, "AEGIS_ARTIFACT_DIR") {
+		t.Fatalf("invalid artifact root output does not name the switch: %s", out)
+	}
+	if strings.Contains(out, file) {
+		t.Fatalf("invalid artifact root output echoes the configured path: %s", out)
+	}
+}
+
 // TestUnsupportedBuildSandboxFailsClosed proves the process refuses to start
 // when an isolation mode that is not implemented is requested. Accepting it
 // would let an operator believe builds are isolated when they are not.

@@ -27,10 +27,13 @@ import { errorText } from '@/api/errors'
 import { fmtRel } from '@/api/format'
 import { useSession } from '@/stores/session'
 import {
+  MAX_ARTIFACT_PATHS,
   MAX_PROJECT_STAGES,
   projectFormError,
   projectWriteError,
+  serializeArtifactPaths,
   serializeStages,
+  artifactPathsEqual,
   stagesEqual,
   type ProjectFormValues,
   type ProjectStageValue,
@@ -44,6 +47,7 @@ function formValues(project: Project): ProjectFormValues {
     defaultBranch: project.defaultBranch,
     buildCommand: project.buildCommand,
     stages: (project.stages ?? []).map((stage) => ({ name: stage.name, command: stage.command })),
+    artifactPaths: [...(project.artifactPaths ?? [])],
     visibility: project.visibility,
   }
 }
@@ -58,6 +62,8 @@ function buildPatch(project: Project, values: ProjectFormValues): ProjectPatch {
   if (values.buildCommand.trim() !== project.buildCommand) patch.buildCommand = values.buildCommand.trim()
   const stages = serializeStages(values.stages)
   if (!stagesEqual(project.stages ?? [], stages)) patch.stages = stages
+  const artifactPaths = serializeArtifactPaths(values.artifactPaths)
+  if (!artifactPathsEqual(project.artifactPaths ?? [], artifactPaths)) patch.artifactPaths = artifactPaths
   if (values.visibility !== project.visibility) patch.visibility = values.visibility
   return patch
 }
@@ -313,6 +319,11 @@ function ProjectEditForm({
           disabled={busy || archived}
           onChange={(stages) => setValues((prev) => ({ ...prev, stages }))}
         />
+        <ArtifactPathsEditor
+          paths={values.artifactPaths}
+          disabled={busy || archived}
+          onChange={(artifactPaths) => setValues((prev) => ({ ...prev, artifactPaths }))}
+        />
         {error && (
           <p role="alert" className="text-body-sm text-error bg-error/10 rounded px-space-lg py-space-md">
             {error}
@@ -463,6 +474,105 @@ function StagesEditor({
       >
         添加阶段
       </Button>
+    </section>
+  )
+}
+
+/**
+ * 构建产物编辑器（批次 H3）：一行一个相对 glob，添加/删除。留空表示构建不收集
+ * 产物；非空列表需要服务端配置产物存储（AEGIS_ARTIFACT_DIR），否则保存返回 400
+ * 并由 projectWriteError 给出中文提示。字段级校验在保存时由 projectFormError
+ * 统一执行，这里只负责编辑。
+ */
+function ArtifactPathsEditor({
+  paths,
+  disabled,
+  onChange,
+}: {
+  paths: string[]
+  disabled: boolean
+  onChange: (paths: string[]) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const add = () => {
+    const value = draft.trim()
+    if (value === '' || paths.length >= MAX_ARTIFACT_PATHS) return
+    onChange([...paths, value])
+    setDraft('')
+  }
+  return (
+    <section aria-labelledby="build-artifacts-heading" className="space-y-space-md">
+      <div>
+        <h2 id="build-artifacts-heading" className="text-title-md font-semibold text-on-surface">
+          构建产物
+        </h2>
+        <p className="mt-space-xs text-label-sm text-outline">
+          匹配构建工作目录内的文件；构建成功后复制到服务端产物存储。最多 {MAX_ARTIFACT_PATHS}{' '}
+          个相对 glob（例如 out/**、dist/*.zip），每个 1-256 字节，不能是绝对路径、不能包含 '..' 段或反斜杠；留空表示不收集产物。
+        </p>
+      </div>
+      {paths.length === 0 ? (
+        <p
+          role="status"
+          className="text-body-sm text-on-surface-variant rounded border border-surface-container-highest bg-surface-container-low px-space-lg py-space-md"
+        >
+          当前不收集构建产物：构建成功后没有可下载的文件。
+        </p>
+      ) : (
+        <ul className="space-y-space-sm">
+          {paths.map((path, index) => (
+            <li
+              key={`${path}-${index}`}
+              data-testid="artifact-path-row"
+              className="flex items-center justify-between gap-space-md rounded border border-surface-container-highest bg-surface-container px-space-lg py-space-sm"
+            >
+              <span className="min-w-0 break-all font-mono text-body-sm text-on-surface">{path}</span>
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                ariaLabel={`删除产物路径 ${index + 1}`}
+                disabled={disabled}
+                onClick={() => onChange(paths.filter((_, i) => i !== index))}
+              >
+                删除
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-wrap items-end gap-space-md">
+        <div className="min-w-[280px] flex-1">
+          <Field
+            label="产物路径（相对 glob）"
+            hint="相对构建工作目录，例如 out/** 或 dist/*.zip；不跟随符号链接，只收集普通文件"
+            htmlFor="artifact-path-input"
+          >
+            <Input
+              id="artifact-path-input"
+              mono
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  add()
+                }
+              }}
+              disabled={disabled || paths.length >= MAX_ARTIFACT_PATHS}
+              placeholder="out/**"
+            />
+          </Field>
+        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={disabled || paths.length >= MAX_ARTIFACT_PATHS || draft.trim() === ''}
+          onClick={add}
+        >
+          添加产物路径
+        </Button>
+      </div>
     </section>
   )
 }

@@ -18,8 +18,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 )
@@ -32,6 +34,11 @@ var (
 	// global role is a ceiling and a private project additionally requires the
 	// caller to be one of its maintainers.
 	ErrForbidden = errors.New("forbidden")
+	// ErrArtifactPathsDisabled means the project tried to configure build
+	// artifact globs while the deployment has no artifact storage
+	// (AEGIS_ARTIFACT_DIR unset). It is separate from ErrValidation so the API
+	// can explain the actual remedy instead of a generic field error.
+	ErrArtifactPathsDisabled = errors.New("artifact storage is not configured")
 )
 
 // archivedProjectError is the shared rejection for every mutation of an
@@ -110,6 +117,16 @@ const (
 	maxStageCommandBytes = 4096
 )
 
+// Build-artifact path limits (batch H3). Patterns are relative globs matched
+// against the build workspace; the worker refuses to leave the workspace, so
+// the project layer rejects absolute or escaping patterns up front.
+const (
+	maxProjectArtifactPaths = 10
+	maxArtifactPathBytes    = 256
+)
+
+// Project is the registry record plus its ordered build stages and artifact
+// globs.
 type Project struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
@@ -120,12 +137,17 @@ type Project struct {
 	// Stages is the configured multi-stage build list in position order. It is
 	// always serialized (an empty array for the legacy single-command mode) so
 	// clients never need to distinguish "missing" from "no stages".
-	Stages     []ProjectStage `json:"stages"`
-	Status     string         `json:"status"`
-	Visibility string         `json:"visibility"`
-	CreatedBy  string         `json:"createdBy"`
-	CreatedAt  int64          `json:"createdAt"`
-	UpdatedAt  int64          `json:"updatedAt"`
+	Stages []ProjectStage `json:"stages"`
+	// ArtifactPaths is the configured build-artifact glob list in position
+	// order. It is always serialized (an empty array means the build collects
+	// nothing) and only accepted when the deployment configured artifact
+	// storage.
+	ArtifactPaths []string `json:"artifactPaths"`
+	Status        string   `json:"status"`
+	Visibility    string   `json:"visibility"`
+	CreatedBy     string   `json:"createdBy"`
+	CreatedAt     int64    `json:"createdAt"`
+	UpdatedAt     int64    `json:"updatedAt"`
 }
 
 // Member is one project membership row. Username is resolved from auth_users
@@ -149,6 +171,9 @@ type Input struct {
 	// Stages is optional on create: nil and an empty slice both mean "no
 	// multi-stage configuration" (legacy single buildCommand mode).
 	Stages []ProjectStage
+	// ArtifactPaths is optional on create: nil and an empty slice mean "collect
+	// no build artifacts".
+	ArtifactPaths []string
 }
 
 type Patch struct {
@@ -162,13 +187,30 @@ type Patch struct {
 	// Stages replaces the whole ordered stage list when non-nil. A pointer to
 	// an empty slice clears the stage configuration; nil leaves it untouched.
 	Stages *[]ProjectStage
+	// ArtifactPaths replaces the whole ordered glob list when non-nil. A
+	// pointer to an empty slice clears the configuration; nil leaves it
+	// untouched.
+	ArtifactPaths *[]string
 }
 
 type Service struct {
 	db *sql.DB
+	// artifactPathsEnabled gates non-empty project artifact globs. The feature
+	// is closed unless the deployment configured AEGIS_ARTIFACT_DIR, so a
+	// project cannot promise artifacts the server never stores; reads still
+	// return whatever the project already has.
+	artifactPathsEnabled bool
 }
 
 func New(db *sql.DB) *Service { return &Service{db: db} }
+
+// WithArtifactPathsEnabled opens project artifact configuration. cmd/server
+// wires it from AEGIS_ARTIFACT_DIR; tests that do not care keep the closed
+// default.
+func (s *Service) WithArtifactPathsEnabled(enabled bool) *Service {
+	s.artifactPathsEnabled = enabled
+	return s
+}
 
 const projectColumns = `p.id,p.name,p.description,p.repo_url,p.default_branch,p.build_command,p.status,p.visibility,p.created_by,p.created_at,p.updated_at`
 
@@ -418,6 +460,54 @@ func normalizeStages(stages []ProjectStage) []ProjectStage {
 	return normalized
 }
 
+// normalizeArtifactPaths trims and validates the project's build-artifact glob
+// list. Patterns are relative, '/'-separated globs matched against the build
+// workspace (repo/ after a clone, the workspace root otherwise); absolute
+// paths, '..', '.' or empty segments, backslashes, control characters and
+// malformed glob syntax are rejected before any write. Entries are trimmed so
+// a pasted line with surrounding whitespace is accepted as its value.
+func normalizeArtifactPaths(paths []string) ([]string, error) {
+	if len(paths) > maxProjectArtifactPaths {
+		return nil, fmt.Errorf("%w: at most %d artifact paths are allowed", ErrValidation, maxProjectArtifactPaths)
+	}
+	normalized := make([]string, 0, len(paths))
+	for index, raw := range paths {
+		position := index + 1
+		value := strings.TrimSpace(raw)
+		if !utf8.ValidString(value) || len(value) < 1 || len(value) > maxArtifactPathBytes {
+			return nil, fmt.Errorf("%w: artifact path %d must be 1-%d UTF-8 bytes", ErrValidation, position, maxArtifactPathBytes)
+		}
+		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("%w: artifact path %d must not contain control characters", ErrValidation, position)
+		}
+		if strings.Contains(value, "\\") {
+			return nil, fmt.Errorf("%w: artifact path %d must use '/' separators, not backslashes", ErrValidation, position)
+		}
+		if strings.HasPrefix(value, "/") || (len(value) >= 2 && value[1] == ':') {
+			return nil, fmt.Errorf("%w: artifact path %d must be a path relative to the build workspace", ErrValidation, position)
+		}
+		for _, segment := range strings.Split(value, "/") {
+			if segment == "" {
+				return nil, fmt.Errorf("%w: artifact path %d must not contain empty segments", ErrValidation, position)
+			}
+			if segment == ".." || segment == "." {
+				return nil, fmt.Errorf("%w: artifact path %d must not contain '.' or '..' segments", ErrValidation, position)
+			}
+		}
+		if !doublestar.ValidatePattern(value) {
+			return nil, fmt.Errorf("%w: artifact path %d is not a valid glob pattern", ErrValidation, position)
+		}
+		normalized = append(normalized, value)
+	}
+	return normalized, nil
+}
+
+// artifactPathsDisabledError is the explicit rejection of artifact globs while
+// the deployment has no artifact storage.
+func artifactPathsDisabledError() error {
+	return fmt.Errorf("%w: build artifact storage is disabled on this server (AEGIS_ARTIFACT_DIR is unset); clear artifactPaths or ask an operator to configure it", ErrArtifactPathsDisabled)
+}
+
 func validateBranch(branch string) error {
 	if err := validateText("defaultBranch", branch, 128); err != nil {
 		return err
@@ -470,6 +560,9 @@ func validateInput(input Input) error {
 	if err := validateStages(input.Stages); err != nil {
 		return err
 	}
+	if _, err := normalizeArtifactPaths(input.ArtifactPaths); err != nil {
+		return err
+	}
 	return validateBranch(input.DefaultBranch)
 }
 
@@ -505,6 +598,7 @@ func scanProject(row rowScanner) (*Project, error) {
 		return nil, err
 	}
 	p.Stages = make([]ProjectStage, 0)
+	p.ArtifactPaths = make([]string, 0)
 	return &p, nil
 }
 
@@ -566,12 +660,98 @@ func replaceStages(ctx context.Context, tx *sql.Tx, projectID string, stages []P
 	return nil
 }
 
+// loadArtifactPaths reads the configured artifact globs of the given projects in
+// one query, keyed by project id and ordered by position. The dynamic IN list is
+// bounded by the project-list page size like loadStages.
+func loadArtifactPaths(ctx context.Context, q stageQuerier, projectIDs []string) (map[string][]string, error) {
+	pathsByProject := make(map[string][]string, len(projectIDs))
+	if len(projectIDs) == 0 {
+		return pathsByProject, nil
+	}
+	placeholders := make([]string, len(projectIDs))
+	args := make([]any, len(projectIDs))
+	for i, id := range projectIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	rows, err := q.QueryContext(ctx, `SELECT project_id,path FROM project_artifact_paths
+	 WHERE project_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY project_id,position`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var projectID, artifactPath string
+		if err := rows.Scan(&projectID, &artifactPath); err != nil {
+			return nil, err
+		}
+		pathsByProject[projectID] = append(pathsByProject[projectID], artifactPath)
+	}
+	return pathsByProject, rows.Err()
+}
+
+// attachArtifactPaths copies the loaded glob lists onto the projects, always
+// leaving a non-nil slice so the JSON contract shows an array.
+func attachArtifactPaths(projects []Project, pathsByProject map[string][]string) {
+	for i := range projects {
+		paths := pathsByProject[projects[i].ID]
+		if paths == nil {
+			paths = make([]string, 0)
+		}
+		projects[i].ArtifactPaths = paths
+	}
+}
+
+// replaceArtifactPaths rewrites the ordered glob list of one project inside the
+// caller's transaction. An empty list deletes every row, so the build collects
+// nothing.
+func replaceArtifactPaths(ctx context.Context, tx *sql.Tx, projectID string, paths []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM project_artifact_paths WHERE project_id=$1`, projectID); err != nil {
+		return err
+	}
+	for position, artifactPath := range paths {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO project_artifact_paths(project_id,position,path) VALUES($1,$2,$3)`,
+			projectID, position, artifactPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ArtifactPaths returns the configured artifact globs of one project for the
+// build worker. It is visibility-free by design, exactly like the worker's other
+// claimed-row reads: the caller has already claimed a build whose project is
+// identified by the claimed row, never by client input.
+func (s *Service) ArtifactPaths(ctx context.Context, projectID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM project_artifact_paths WHERE project_id=$1 ORDER BY position`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	paths := make([]string, 0)
+	for rows.Next() {
+		var artifactPath string
+		if err := rows.Scan(&artifactPath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, artifactPath)
+	}
+	return paths, rows.Err()
+}
+
 // Create registers a new active project; names are unique case-insensitively.
 // The creator becomes the first maintainer in the same transaction, so owner
 // access survives a later switch to private visibility.
 func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*Project, error) {
 	if err := validateInput(input); err != nil {
 		return nil, err
+	}
+	artifactPaths, err := normalizeArtifactPaths(input.ArtifactPaths)
+	if err != nil {
+		return nil, err
+	}
+	if len(artifactPaths) > 0 && !s.artifactPathsEnabled {
+		return nil, artifactPathsDisabledError()
 	}
 	visibility, err := normalizeVisibility(input.Visibility)
 	if err != nil {
@@ -582,7 +762,7 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, err
 	}
 	now := time.Now().Unix()
-	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Stages: normalizeStages(input.Stages), Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
+	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Stages: normalizeStages(input.Stages), ArtifactPaths: artifactPaths, Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
@@ -599,6 +779,9 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, fmt.Errorf("%w: project name already exists", ErrConflict)
 	}
 	if err = replaceStages(ctx, tx, id, input.Stages); err != nil {
+		return nil, err
+	}
+	if err = replaceArtifactPaths(ctx, tx, id, artifactPaths); err != nil {
 		return nil, err
 	}
 	if actor.ID != "" {
@@ -636,6 +819,14 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id string) (*Projec
 		return nil, err
 	}
 	project.Stages = normalizeStages(stagesByProject[project.ID])
+	pathsByProject, err := loadArtifactPaths(ctx, s.db, []string{project.ID})
+	if err != nil {
+		return nil, err
+	}
+	project.ArtifactPaths = pathsByProject[project.ID]
+	if project.ArtifactPaths == nil {
+		project.ArtifactPaths = make([]string, 0)
+	}
 	return project, nil
 }
 
@@ -680,6 +871,11 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, status string, lim
 		return nil, 0, err
 	}
 	attachStages(projects, stagesByProject)
+	pathsByProject, err := loadArtifactPaths(ctx, s.db, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	attachArtifactPaths(projects, pathsByProject)
 	return projects, total, nil
 }
 
@@ -690,7 +886,7 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	if !auth.ValidID(id) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
 	}
-	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil && patch.Stages == nil {
+	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil && patch.Stages == nil && patch.ArtifactPaths == nil {
 		return nil, fmt.Errorf("%w: at least one field is required", ErrValidation)
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -722,6 +918,14 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 		return nil, err
 	}
 	current.Stages = normalizeStages(currentStagesByProject[current.ID])
+	currentPathsByProject, err := loadArtifactPaths(ctx, tx, []string{id})
+	if err != nil {
+		return nil, err
+	}
+	current.ArtifactPaths = currentPathsByProject[current.ID]
+	if current.ArtifactPaths == nil {
+		current.ArtifactPaths = make([]string, 0)
+	}
 	updated := *current
 	fieldChange := false
 	if patch.Name != nil {
@@ -756,13 +960,24 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 		updated.Stages = normalizeStages(*patch.Stages)
 		fieldChange = true
 	}
+	if patch.ArtifactPaths != nil {
+		artifactPaths, err := normalizeArtifactPaths(*patch.ArtifactPaths)
+		if err != nil {
+			return nil, err
+		}
+		if len(artifactPaths) > 0 && !s.artifactPathsEnabled {
+			return nil, artifactPathsDisabledError()
+		}
+		updated.ArtifactPaths = artifactPaths
+		fieldChange = true
+	}
 	// An archived project is read-only; only restoring it (or repeating the
 	// archive no-op) is accepted.
 	if current.Status == StatusArchived && fieldChange {
 		return nil, archivedProjectError()
 	}
 	if fieldChange {
-		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand, Stages: updated.Stages}); err != nil {
+		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand, Stages: updated.Stages, ArtifactPaths: updated.ArtifactPaths}); err != nil {
 			return nil, err
 		}
 	}
@@ -806,6 +1021,11 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	// field update and its audit row: a failed insert rolls everything back.
 	if patch.Stages != nil {
 		if err = replaceStages(ctx, tx, id, updated.Stages); err != nil {
+			return nil, err
+		}
+	}
+	if patch.ArtifactPaths != nil {
+		if err = replaceArtifactPaths(ctx, tx, id, updated.ArtifactPaths); err != nil {
 			return nil, err
 		}
 	}

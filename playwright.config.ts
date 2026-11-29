@@ -1,5 +1,7 @@
 import { defineConfig } from '@playwright/test'
 import { randomBytes } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { E2E_REVIEW_WEBHOOK_SECRET } from './tests/e2e/reviewExternalResults'
 import { E2E_INGEST_WEBHOOK_SECRET } from './tests/e2e/ingestWebhook'
 
@@ -14,6 +16,13 @@ if (!process.env.AEGIS_E2E_DATABASE_URL || !process.env.AEGIS_E2E_REDIS_URL) {
 const oidcE2E = process.env.AEGIS_E2E_OIDC === '1'
 const oidcProviderPort = 9099
 const oidcProviderBase = `http://127.0.0.1:${oidcProviderPort}`
+
+// Batch H3: build-artifact storage for the disposable E2E backend. A unique
+// directory under the OS temp dir is created by the backend at startup (the
+// config layer creates the root and verifies it is writable), so repeated runs
+// never share or clean up artifacts from another run. The E2E artifact spec
+// proves the real collect -> serve -> download path.
+const e2eArtifactDir = join(tmpdir(), `aegis-e2e-artifacts-${randomBytes(6).toString('hex')}`)
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -77,6 +86,10 @@ export default defineConfig({
         // Fixed test-only HMAC secret for the signed scan/security-event ingest
         // webhooks (scans-defense spec); also disposable and never reused.
         AEGIS_INGEST_WEBHOOK_SECRET: E2E_INGEST_WEBHOOK_SECRET,
+        // Batch H3: enable real build-artifact storage in a per-run temp
+        // directory. An unset value would keep the feature disabled (the
+        // production default) and the artifact spec would fail.
+        AEGIS_ARTIFACT_DIR: e2eArtifactDir,
         // Optional fake-provider SSO (see AEGIS_E2E_OIDC above). The redirect
         // URL is the browser-visible Vite origin, which proxies /api to the
         // backend; the issuer is the local throwaway provider.

@@ -761,3 +761,116 @@ func TestBuildStageMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("project stages after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
 	}
 }
+
+// TestBuildArtifactMigrationUpgradesExistingDeployment replays the schema up to
+// v22, seeds existing project/build rows, then applies v23 and asserts the
+// additive build-artifact tables: documented columns and types, the composite
+// primary key of the glob list, UNIQUE(build_id, path), both cascades and the
+// (build_id, created_at, id) listing index. Existing rows must remain intact.
+func TestBuildArtifactMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 22; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const projectID = "artifact-project-1"
+	const buildID = "artifact-build-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,status,created_at,updated_at,build_command)
+		VALUES($1,$2,'artifact-project','active',100,100,'echo ok')`, projectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO builds(id,tenant_id,project_id,build_number,status,command,created_at)
+		VALUES($1,$2,$3,1,'succeeded','echo ok',100)`, buildID, seedTenantID, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply build-artifact migration over existing rows: %v", err)
+	}
+	// Existing rows are untouched by the additive migration.
+	var command string
+	if err := db.QueryRowContext(ctx, `SELECT build_command FROM projects WHERE id=$1`, projectID).Scan(&command); err != nil || command != "echo ok" {
+		t.Fatalf("existing project build_command = %q err=%v", command, err)
+	}
+
+	for column, want := range map[string]columnInfo{
+		"project_id": {dataType: "text", isNullable: "NO"},
+		"position":   {dataType: "integer", isNullable: "NO"},
+		"path":       {dataType: "text", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "project_artifact_paths", column)
+		if !ok || info != want {
+			t.Fatalf("project_artifact_paths.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+	for column, want := range map[string]columnInfo{
+		"id":          {dataType: "text", isNullable: "NO"},
+		"build_id":    {dataType: "text", isNullable: "NO"},
+		"name":        {dataType: "text", isNullable: "NO"},
+		"path":        {dataType: "text", isNullable: "NO"},
+		"size":        {dataType: "bigint", isNullable: "NO"},
+		"sha256":      {dataType: "text", isNullable: "NO"},
+		"storage_key": {dataType: "text", isNullable: "NO"},
+		"created_at":  {dataType: "bigint", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "build_artifacts", column)
+		if !ok || info != want {
+			t.Fatalf("build_artifacts.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+	// The listing index covers (build_id, created_at, id).
+	definition, ok := indexDefinition(t, db, "build_artifacts_build_idx")
+	if !ok || !strings.Contains(definition, "(build_id, created_at, id)") {
+		t.Fatalf("build_artifacts_build_idx = %q (exists=%v)", definition, ok)
+	}
+
+	// The glob list keeps its position order and its composite primary key.
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_artifact_paths(project_id,position,path) VALUES($1,0,'out/**')`, projectID); err != nil {
+		t.Fatalf("insert project artifact path: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_artifact_paths(project_id,position,path) VALUES($1,0,'dist/**')`, projectID); err == nil {
+		t.Fatal("duplicate project artifact path position accepted")
+	}
+
+	// UNIQUE(build_id, path) rejects a duplicate artifact path; a different path
+	// in the same build is accepted.
+	sha := strings.Repeat("a", 64)
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
+		VALUES('artifact-1',$1,'report.txt','out/report.txt',5,$2,'storage/a',$3)`, buildID, sha, time.Now().Unix()); err != nil {
+		t.Fatalf("insert build artifact: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
+		VALUES('artifact-2',$1,'report.txt','out/report.txt',5,$2,'storage/b',$3)`, buildID, sha, time.Now().Unix()); err == nil {
+		t.Fatal("duplicate artifact path accepted")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
+		VALUES('artifact-3',$1,'other.txt','dist/other.txt',0,$2,'storage/c',$3)`, buildID, sha, time.Now().Unix()); err != nil {
+		t.Fatalf("insert second artifact path: %v", err)
+	}
+
+	// Deleting the build cascades to its artifacts; deleting the project
+	// cascades to its configured globs.
+	var remaining int
+	if _, err := db.ExecContext(ctx, `DELETE FROM builds WHERE id=$1`, buildID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM build_artifacts`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("build artifacts after build delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM projects WHERE id=$1`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_artifact_paths`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("project artifact paths after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
+	}
+}
