@@ -489,3 +489,64 @@ func TestLDAPAuditNeverContainsDirectorySecrets(t *testing.T) {
 		t.Fatalf("audit rows = %d, want login + user.create", seen)
 	}
 }
+
+// TestLDAPGroupRoleSync covers the batch-G1 contract end to end against a real
+// PostgreSQL and the embedded directory: an existing local account is promoted
+// by its directory group, the role is visible in the login, /auth/me and refresh
+// payloads, and the audit row reuses user.role_change with method=ldap while
+// never recording the directory DN.
+func TestLDAPGroupRoleSync(t *testing.T) {
+	server := ldaptest.Start(t)
+	server.AddUserWithGroups("group-admin", "group-admin@example.com", "Group Admin", ldapTestPassword,
+		"CN=Aegis Admins, OU=Groups, DC=example, DC=com",
+		"cn=aegis-viewers,ou=groups,dc=example,dc=com")
+	options := ldapOptionsFor(server)
+	options.GroupAttribute = "memberOf"
+	h, service, db := ldapTestServer(t, false, options)
+	if err := service.WithLDAPRoleMapping(auth.LDAPRoleMapping{
+		AdminGroups:  []string{"cn=aegis admins, ou=groups, dc=example, dc=com"},
+		ViewerGroups: []string{"cn=aegis-viewers,ou=groups,dc=example,dc=com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	member, err := service.CreateUser(ctx, provisionerActor(), "group-admin-local", "local-password-2026", "Group Admin", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE auth_users SET email='group-admin@example.com' WHERE id=$1`, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	w := loginLDAP(t, h, "group-admin", ldapTestPassword, "")
+	if w.Code != 200 {
+		t.Fatalf("login = %d %s", w.Code, w.Body.String())
+	}
+	access, cookie := responseTokens(t, w)
+	var body struct {
+		Data auth.Tokens `json:"data"`
+	}
+	if err = json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Data.User.Role != "admin" {
+		t.Fatalf("login role = %q", body.Data.User.Role)
+	}
+	if w = request(h, "GET", "/api/v1/auth/me", "", access); w.Code != 200 || !strings.Contains(w.Body.String(), `"role":"admin"`) {
+		t.Fatalf("/auth/me = %d %s", w.Code, w.Body.String())
+	}
+	if w = cookieRequest(h, "POST", "/api/v1/auth/refresh", `{}`, cookie); w.Code != 200 || !strings.Contains(w.Body.String(), `"role":"admin"`) {
+		t.Fatalf("refresh = %d %s", w.Code, w.Body.String())
+	}
+	var detail, result string
+	if err = db.QueryRow(`SELECT detail,result FROM auth_audit WHERE action=$1 AND object_id=$2 ORDER BY id DESC LIMIT 1`, auth.ActionRoleChange, member.ID).Scan(&detail, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result != auth.ResultSuccess || detail != "member -> admin method=ldap" {
+		t.Fatalf("role_change audit = %q/%q", result, detail)
+	}
+	for _, forbidden := range []string{"cn=", "dc=example", ldapTestPassword} {
+		if strings.Contains(detail, forbidden) {
+			t.Fatalf("role_change audit leaks %q: %q", forbidden, detail)
+		}
+	}
+}

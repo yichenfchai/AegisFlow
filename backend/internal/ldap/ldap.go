@@ -54,12 +54,21 @@ var (
 
 const (
 	// MaxAttributeBytes bounds one identity attribute value read from the
-	// directory; anything longer is not a usable username/email/display name.
+	// directory; anything longer is not a usable username/email/display name or
+	// group DN.
 	MaxAttributeBytes = 1024
 	// MaxUsernameBytes and MaxPasswordBytes mirror the HTTP request bounds so
 	// the client rejects oversized credentials before dialing.
 	MaxUsernameBytes = 256
 	MaxPasswordBytes = 1024
+	// MaxGroupValues bounds how many group membership values one entry may
+	// contribute. A directory that returns more is truncated (with a sanitized
+	// warning) instead of failing the login: groups only decide a role, and an
+	// oversized attribute must not become a login denial of service.
+	MaxGroupValues = 100
+	// maxDNBytes bounds a group distinguished name used as a role-mapping key;
+	// it mirrors the startup configuration bound.
+	maxDNBytes = 1024
 	// maxTimeLimitSeconds is the search time limit sent to the directory; the
 	// local deadline is authoritative and always shorter.
 	maxTimeLimitSeconds = 30
@@ -67,11 +76,14 @@ const (
 
 // Identity is the verified identity of one directory user. Email may be empty
 // when the directory has no usable address; local account provisioning then
-// refuses to create an account (see auth.LoginLDAP).
+// refuses to create an account (see auth.LoginLDAP). Groups holds the group
+// membership DNs read from Options.GroupAttribute (in directory order, trimmed,
+// at most MaxGroupValues); unusable values are dropped and are never logged.
 type Identity struct {
 	Username    string
 	Email       string
 	DisplayName string
+	Groups      []string
 	// DN is used for the user bind and never leaves this package or the auth
 	// package's internal control flow; it is never logged or persisted.
 	DN string
@@ -89,8 +101,13 @@ type Options struct {
 	UsernameAttribute    string
 	EmailAttribute       string
 	DisplayNameAttribute string
-	Label                string
-	Timeout              time.Duration
+	// GroupAttribute is the multi-valued attribute holding group membership DNs
+	// (AEGIS_LDAP_GROUP_ATTRIBUTE, default memberOf). It is only configured by
+	// deployments that enable group→role synchronization; empty means no group
+	// attribute is requested or read.
+	GroupAttribute string
+	Label          string
+	Timeout        time.Duration
 	// TLSConfig overrides the client TLS configuration. Production leaves it
 	// nil, which means the system roots and TLS 1.2+; tests use it to trust a
 	// throwaway certificate for a loopback directory.
@@ -200,6 +217,9 @@ func (c *Client) Authenticate(ctx context.Context, username, password string) (*
 	}
 	filter := strings.Replace(c.options.UserFilter, "{username}", gldap.EscapeFilter(username), 1)
 	attributes := []string{c.options.UsernameAttribute, c.options.EmailAttribute, c.options.DisplayNameAttribute}
+	if c.options.GroupAttribute != "" {
+		attributes = append(attributes, c.options.GroupAttribute)
+	}
 	request := gldap.NewSearchRequest(
 		c.options.BaseDN,
 		gldap.ScopeWholeSubtree,
@@ -254,6 +274,7 @@ func (c *Client) Authenticate(ctx context.Context, username, password string) (*
 	if !ok {
 		displayName = ""
 	}
+	groups := c.readGroups(entry)
 	// The password is verified last, with the user's own DN, so a directory
 	// entry is never trusted as an identity before its user credential passed.
 	if !setDeadline() {
@@ -265,7 +286,88 @@ func (c *Client) Authenticate(ctx context.Context, username, password string) (*
 		}
 		return nil, fmt.Errorf("%w: user bind: %v", ErrUnavailable, err)
 	}
-	return &Identity{Username: identifier, Email: email, DisplayName: displayName, DN: entry.DN}, nil
+	return &Identity{Username: identifier, Email: email, DisplayName: displayName, Groups: groups, DN: entry.DN}, nil
+}
+
+// readGroups returns the group membership DNs of one entry. Groups are a
+// best-effort authorization hint, never the authentication proof, so a broken
+// attribute must not fail the login: values above MaxAttributeBytes or with
+// control characters are dropped, and more than MaxGroupValues values are
+// truncated. Both cases are reported once through the sanitized logger; no DN,
+// value or count that could identify a directory object is ever logged.
+func (c *Client) readGroups(entry *gldap.Entry) []string {
+	if c.options.GroupAttribute == "" {
+		return nil
+	}
+	values := entry.GetAttributeValues(c.options.GroupAttribute)
+	if len(values) == 0 {
+		return nil
+	}
+	limit := len(values)
+	truncated := false
+	if limit > MaxGroupValues {
+		limit = MaxGroupValues
+		truncated = true
+	}
+	groups := make([]string, 0, limit)
+	dropped := 0
+	for _, value := range values[:limit] {
+		if len(value) > MaxAttributeBytes || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			dropped++
+			continue
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			dropped++
+			continue
+		}
+		groups = append(groups, trimmed)
+	}
+	if truncated || dropped > 0 {
+		c.logGroupWarning(len(values), len(groups), truncated, dropped)
+	}
+	return groups
+}
+
+// logGroupWarning records a sanitized group-attribute warning: only the
+// configured attribute name and aggregate counts are safe to log. Group DNs and
+// their values never reach the log.
+func (c *Client) logGroupWarning(returned, kept int, truncated bool, dropped int) {
+	c.logger.Warn("ldap group attribute partially unusable",
+		"attribute", c.options.GroupAttribute,
+		"returned", returned,
+		"kept", kept,
+		"truncated", truncated,
+		"dropped", dropped,
+		"limit", MaxGroupValues,
+	)
+}
+
+// NormalizeDN returns the canonical comparison key of a distinguished name. DN
+// matching for group→role mapping is case-insensitive and structural: both
+// sides are parsed as RFC 4514 DNs, so attribute types are folded, optional
+// spaces around separators and unescaped leading/trailing value spaces are
+// ignored, multi-valued RDNs are compared independent of their order, and an
+// escaped comma inside a value cannot masquerade as an RDN separator. It never
+// performs partial/CN substring matching, and returns an error for an empty,
+// oversized, control-bearing or syntactically invalid DN.
+func NormalizeDN(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" || len(value) > maxDNBytes || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return "", errors.New("ldap: group distinguished name is empty, oversized or contains control characters")
+	}
+	dn, err := gldap.ParseDN(value)
+	if err != nil {
+		return "", fmt.Errorf("ldap: invalid distinguished name: %w", err)
+	}
+	if len(dn.RDNs) == 0 {
+		return "", errors.New("ldap: invalid distinguished name")
+	}
+	// DN.String() folds attribute types, sorts multi-valued RDN members and
+	// re-escapes values; folding the whole canonical form gives the
+	// case-insensitive key. Escaped non-ASCII values stay lowercase hex, so
+	// lowercasing cannot corrupt them.
+	return strings.ToLower(dn.String()), nil
 }
 
 // readAttribute returns the first value of one attribute. ok=false reports an

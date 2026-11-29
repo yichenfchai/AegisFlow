@@ -127,7 +127,7 @@ func run(logger *slog.Logger) error {
 	// Without the URL the client stays nil and the feature has no effect at all.
 	var directory *ldap.Client
 	if cfg.LDAP.Enabled() {
-		directory, err = ldap.New(ldap.Options{
+		options := ldap.Options{
 			URL:                  cfg.LDAP.URL,
 			StartTLS:             cfg.LDAP.StartTLS,
 			BindDN:               cfg.LDAP.BindDN,
@@ -140,13 +140,37 @@ func run(logger *slog.Logger) error {
 			Label:                cfg.LDAP.Label,
 			Timeout:              cfg.LDAP.Timeout,
 			Logger:               logger,
-		})
+		}
+		// Only a deployment that enables group→role mapping reads the group
+		// attribute at all; a role-less deployment keeps the phase-G search.
+		if cfg.LDAP.RoleSyncEnabled() {
+			options.GroupAttribute = cfg.LDAP.GroupAttribute
+		}
+		directory, err = ldap.New(options)
 		if err != nil {
 			return fmt.Errorf("LDAP directory authentication: %w", err)
 		}
 		service.WithLDAPDirectory(directory, cfg.LDAP.AutoProvision)
+		if cfg.LDAP.RoleSyncEnabled() {
+			if err = service.WithLDAPRoleMapping(auth.LDAPRoleMapping{
+				AdminGroups:  cfg.LDAP.AdminGroups,
+				ViewerGroups: cfg.LDAP.ViewerGroups,
+			}); err != nil {
+				return fmt.Errorf("LDAP group→role mapping: %w", err)
+			}
+		}
 		logger.Info("LDAP directory authentication enabled",
-			"startTLS", cfg.LDAP.StartTLS, "autoProvision", cfg.LDAP.AutoProvision)
+			"startTLS", cfg.LDAP.StartTLS,
+			"autoProvision", cfg.LDAP.AutoProvision,
+			"roleSync", cfg.LDAP.RoleSyncEnabled(),
+			"adminGroups", len(cfg.LDAP.AdminGroups),
+			"viewerGroups", len(cfg.LDAP.ViewerGroups))
+		if cfg.LDAP.SyncRoles && !cfg.LDAP.RoleSyncEnabled() {
+			// Not fatal: the mapping is opt-in and an operator may stage the
+			// switch before filling the lists. The warning keeps a silent no-op
+			// from surprising them.
+			logger.Warn("AEGIS_LDAP_SYNC_ROLES=true has no effect without AEGIS_LDAP_ADMIN_GROUPS or AEGIS_LDAP_VIEWER_GROUPS")
+		}
 	}
 	registry := projects.New(db)
 	// Per-project automation policy (P5 batch C): gate rules stored in the

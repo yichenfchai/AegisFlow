@@ -466,12 +466,20 @@ paths:
         created in the requested tenant or the deployment's default tenant; the
         directory must return a valid email, otherwise 403 account_not_found.
         Without auto-provisioning an unlinked identity returns 403
-        account_not_found. Success issues the same session/refresh cookie and
-        returns the same user payload (including tenant) as POST /auth/login;
-        the session is non-persistent because the LDAP form has no remember
-        option. The login audit detail is method=ldap tenant=<slug> and an
-        auto-provision also writes user.create with method=ldap in the same
-        transaction; no password, bind credential, DN or email is ever audited.
+        account_not_found. When AEGIS_LDAP_SYNC_ROLES=true and at least one
+        admin/viewer group is configured, an existing linked account's local
+        role is synchronized from its directory group membership (admin groups
+        win over viewer groups; no match is member) through the same
+        last-administrator protection and user.role_change audit as an
+        administrator edit; the demotion of a tenant's last enabled
+        administrator is skipped and audited as a failure-result security
+        warning while the login succeeds. Success issues the same
+        session/refresh cookie and returns the same user payload (including
+        tenant and the synchronized role) as POST /auth/login; the session is
+        non-persistent because the LDAP form has no remember option. The login
+        audit detail is method=ldap tenant=<slug> and an auto-provision also
+        writes user.create with method=ldap in the same transaction; no
+        password, bind credential, DN or email is ever audited.
         Every attempt counts against the shared Redis login limit (10/minute
         across instances); a Redis failure returns 503 with no local fallback.
       parameters:

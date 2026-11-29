@@ -179,6 +179,36 @@ func (s *Server) AddMailUser(uid, mail, cn, password string) string {
 	return s.AddUser(uid, mail, cn, password)
 }
 
+// AddGroup adds (or replaces) one group entry, for example
+// "cn=aegis-admins,ou=groups,dc=example,dc=com". Group membership is a value on
+// the user's memberOf attribute, so the user search never has to traverse it;
+// the entry exists so a test can search the group tree explicitly.
+func (s *Server) AddGroup(dn, cn string) {
+	s.AddEntry(Entry{DN: dn, Attributes: map[string][]string{"objectClass": {"groupOfNames"}, "cn": {cn}}})
+}
+
+// AddUserWithGroups adds a person entry whose membership attribute carries the
+// given group DNs as multiple values (the memberOf shape used by AD/OpenLDAP
+// overlays), returning its DN. The DNs are stored verbatim: a test can pass
+// mixed case and extra spaces to prove the mapping normalizes both sides.
+func (s *Server) AddUserWithGroups(uid, mail, cn, password string, groups ...string) string {
+	dn := fmt.Sprintf("uid=%s,ou=people,dc=example,dc=com", uid)
+	attributes := map[string][]string{
+		"objectClass": {"inetOrgPerson"},
+		"uid":         {uid},
+		"cn":          {cn},
+		"sn":          {cn},
+	}
+	if mail != "" {
+		attributes["mail"] = []string{mail}
+	}
+	if len(groups) > 0 {
+		attributes["memberOf"] = append([]string(nil), groups...)
+	}
+	s.AddEntry(Entry{DN: dn, Attributes: attributes, UserPassword: []string{password}})
+	return dn
+}
+
 // Stop closes the listener and every live connection. It is idempotent.
 func (s *Server) Stop() {
 	s.mu.Lock()

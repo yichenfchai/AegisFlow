@@ -95,6 +95,15 @@ x-api: &api
     AEGIS_LDAP_USERNAME_ATTRIBUTE: ${AEGIS_LDAP_USERNAME_ATTRIBUTE:-}
     AEGIS_LDAP_EMAIL_ATTRIBUTE: ${AEGIS_LDAP_EMAIL_ATTRIBUTE:-}
     AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE: ${AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE:-}
+    # Optional LDAP group→role mapping (batch G1), off by default. The mapping
+    # is only active when AEGIS_LDAP_SYNC_ROLES=true AND at least one group list
+    # is non-empty. Group DN lists cannot be comma separated (a DN contains
+    # commas): use ';' between DNs or quote each DN (CSV form). Example placeholder
+    # only: cn=aegis-admins,ou=groups,dc=example,dc=com;cn=platform-admins,...
+    AEGIS_LDAP_GROUP_ATTRIBUTE: ${AEGIS_LDAP_GROUP_ATTRIBUTE:-}
+    AEGIS_LDAP_SYNC_ROLES: ${AEGIS_LDAP_SYNC_ROLES:-}
+    AEGIS_LDAP_ADMIN_GROUPS: ${AEGIS_LDAP_ADMIN_GROUPS:-}
+    AEGIS_LDAP_VIEWER_GROUPS: ${AEGIS_LDAP_VIEWER_GROUPS:-}
     AEGIS_LDAP_AUTO_PROVISION: ${AEGIS_LDAP_AUTO_PROVISION:-}
     AEGIS_LDAP_LABEL: ${AEGIS_LDAP_LABEL:-}
     AEGIS_LDAP_TIMEOUT: ${AEGIS_LDAP_TIMEOUT:-}

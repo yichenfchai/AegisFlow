@@ -42,9 +42,10 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 - **传输加密是硬性要求**：生产必须使用 `ldaps://`（636）或 `ldap://` + `AEGIS_LDAP_STARTTLS=true`；明文 `ldap://` 仅允许 loopback（本地测试），远端明文会在启动时被拒绝。应用使用系统根证书做证书校验并强制 TLS 1.2+，没有跳过校验的配置项；企业私有 CA 需把 CA 证书装进运行镜像/宿主信任库（当前不支持在应用配置里单独指定 CA 文件），并在目标环境验证 StartTLS 证书链与主机名。
 - **服务账号**：`AEGIS_LDAP_BIND_DN`/`AEGIS_LDAP_BIND_PASSWORD` 成对配置（搜索需要 bind 时）；留空表示匿名搜索。凭据应由密钥注入工具/环境变量提供，不要写进镜像或提交到仓库；服务账号只需搜索权限。
 - **网络与高可用**：应用副本需要能访问目录的 389/636 端口（经防火墙白名单），目录不可达时登录返回 503 而不是拖垮进程；`AEGIS_LDAP_TIMEOUT`（默认 5s，最大 30s）限制单次认证，目录故障时注意与入口代理超时的关系。目录本身的高可用由目录侧负责。
-- **账号策略**：默认不自动开通（目录身份必须已关联本地账号）；`AEGIS_LDAP_AUTO_PROVISION=true` 时首登可创建 **member**（永不 admin），并写入请求的租户或 `AEGIS_DEFAULT_TENANT_SLUG` 默认租户，目录必须返回合法 `mail`。目录口令不落本地密码；已有账号的本地密码不受影响，目录账号与本地角色的对应关系由管理员通过本地账号维护（本批不做 LDAP 组→角色映射）。
-- **多租户**：同一份目录配置服务所有租户，账号按租户内用户名/邮箱关联；如需不同租户使用不同目录 BaseDN/服务账号，需要后续批次支持（当前不支持）。
-- **目录侧检查清单**：`AEGIS_LDAP_USER_FILTER` 恰好一个 `{username}` 且与目录属性匹配；`AEGIS_LDAP_BASE_DN` 下能搜到目标用户且 `username/email/displayName` 属性名正确；目录不允许匿名搜索时必须配置服务账号；口令策略、账号锁定与目录审计由目录侧负责，AegisFlow 只记录本地登录成功/自动开通审计。
+- **账号策略**：默认不自动开通（目录身份必须已关联本地账号）；`AEGIS_LDAP_AUTO_PROVISION=true` 时首登可创建 **member**（永不 admin），并写入请求的租户或 `AEGIS_DEFAULT_TENANT_SLUG` 默认租户，目录必须返回合法 `mail`。目录口令不落本地密码；已有账号的本地密码不受影响。自动开通不放宽角色：即使目录组映射为 admin/viewer，创建当次登录恒为 member，租户管理员必须事先存在于本地（bootstrap、管理员或租户 CLI 创建）。
+- **组→角色映射（批次 G1，默认关闭）**：生产建议按「目录组负责授权、本地账号负责人与身份关联」规划：目录侧准备专用组（例如 `cn=aegis-admins,ou=groups,dc=example,dc=com` 与 `cn=aegis-viewers,...`），**不要**把范围过大的内置组（如 AD `Domain Users`）配成 viewer/admin；组 DN 写在 `AEGIS_LDAP_ADMIN_GROUPS`/`AEGIS_LDAP_VIEWER_GROUPS`（多组用分号 `;` 分隔，或用逗号且每个 DN 加双引号），`AEGIS_LDAP_SYNC_ROLES=true` 开启。`AEGIS_LDAP_GROUP_ATTRIBUTE` 默认 `memberOf`（AD/OpenLDAP 常见），其他目录按实际属性名配置；服务账号必须能读取用户条目上的该属性。映射只在**已存在的本地账号**上生效（首次自动开通当次恒为 member）；降级租户内最后一个启用中管理员会被最后管理员保护跳过（登录成功，`user.role_change` 失败结果审计留痕）。嵌套组不递归展开、AD 主组/`memberUid` 反向组不会自动出现，上线前用真实目录账号验证；组结果每次登录实时读取、无缓存，超大目录受单次 100 项上限。上线后监控 `user.role_change` 审计（含 `method=ldap`）确认权限变化符合预期；关闭 `AEGIS_LDAP_SYNC_ROLES`（或清空两个组列表）即可立即回到「本地角色决定」的阶段 G 行为。
+- **多租户**：同一份目录配置服务所有租户，账号按租户内用户名/邮箱关联，组→角色映射也只在账号所属租户内生效；如需不同租户使用不同目录 BaseDN/服务账号/组映射，需要后续批次支持（当前不支持）。
+- **目录侧检查清单**：`AEGIS_LDAP_USER_FILTER` 恰好一个 `{username}` 且与目录属性匹配；`AEGIS_LDAP_BASE_DN` 下能搜到目标用户且 `username/email/displayName` 属性名正确；开启组映射时确认用户条目上 `AEGIS_LDAP_GROUP_ATTRIBUTE`（默认 `memberOf`）返回的是期望组的完整 DN（大小写/空格不影响匹配，但不做 CN 子串匹配）；目录不允许匿名搜索时必须配置服务账号；口令策略、账号锁定与目录审计由目录侧负责，AegisFlow 只记录本地登录成功/自动开通/角色同步审计。
 
 ## 前端静态资源
 

@@ -133,6 +133,9 @@ type Service struct {
 	// ldapAutoProvision enables the member-only auto-provision policy for a
 	// directory identity without a linked local account.
 	ldapAutoProvision bool
+	// ldapRoleSync is the optional directory-group → tenant-role mapping (batch
+	// G1). Nil keeps the local role authoritative on a directory login.
+	ldapRoleSync *ldapRoleMapping
 }
 
 // afterPasswordCheck runs the test-only hook; production services keep it nil.
