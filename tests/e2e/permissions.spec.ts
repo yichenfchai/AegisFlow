@@ -1,16 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
-
-const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
-
-async function login(page: Page, username = admin.username, password = admin.password) {
-  await page.goto('/login')
-  await page.getByLabel('用户名', { exact: true }).fill(username)
-  await page.getByLabel('密码', { exact: true }).fill(password)
-  await page.getByRole('checkbox').setChecked(true)
-  await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page).toHaveURL('/')
-}
+import { createProjectAndGetId, findProjectRow, login } from './projectHelpers'
 
 async function createMember(page: Page, username: string) {
   await page.evaluate(async ({ username }) => {
@@ -22,6 +12,12 @@ async function createMember(page: Page, username: string) {
   }, { username })
 }
 
+/**
+ * 定位约定（审核 F8）：项目创建保留真实向导覆盖，创建成功由 API 按唯一名称
+ * 查到 id 证明；项目列表按名称升序分页（每页 12 条），复用 E2E 数据库时新项目
+ * 可能不在第 1 页，因此成员页/构建入口用 findProjectRow 在分页列表里按唯一
+ * 名称找行（被测交互本身就是行内链接/按钮），其余用 id 深链。
+ */
 test('项目可见性与成员：私有项目、邀请、非成员不可见、maintainer 才可写', async ({ page }) => {
   await login(page)
   const suffix = Date.now()
@@ -33,25 +29,16 @@ test('项目可见性与成员：私有项目、邀请、非成员不可见、ma
   await createMember(page, viewerName)
   await createMember(page, outsiderName)
 
-  // 通过向导创建私有项目。
-  await page.goto('/')
-  await page.getByRole('link', { name: '创建项目' }).click()
-  await page.getByLabel('项目名称').fill(name)
-  await page.getByLabel('构建命令').fill('echo private-ok')
-  await page.getByLabel('可见性').selectOption('private')
-  await page.getByRole('button', { name: '创建项目', exact: true }).click()
-  await expect(page).toHaveURL('/')
-  const projectRow = page.getByRole('row', { name: new RegExp(name) })
+  // 通过向导创建私有项目（返回 id，后续不依赖项目列表行/顺序）。
+  const projectID = await createProjectAndGetId(page, {
+    name,
+    buildCommand: 'echo private-ok',
+    visibility: 'private',
+  })
+
+  // 列表行仍是产品入口：定位到本用例的行，断言私有徽章并点击「成员」。
+  const projectRow = await findProjectRow(page, name)
   await expect(projectRow.getByText('私有')).toBeVisible()
-
-  const projectID = await page.evaluate(async (projectName) => {
-    const { apiRequest } = await import('/src/stores/session.ts')
-    const result = await apiRequest<{ items: { id: string; name: string }[] }>('/projects?limit=100&offset=0')
-    return result.items.find((item) => item.name === projectName)?.id ?? ''
-  }, name)
-  expect(projectID).not.toBe('')
-
-  // 成员页：创建者自动是维护者，其他成员还没有。
   await projectRow.getByRole('link', { name: '成员' }).click()
   await expect(page).toHaveURL(new RegExp(`/projects/${projectID}/members$`))
   await expect(page.getByRole('heading', { name: new RegExp(`${name} · 成员`) })).toBeVisible()
@@ -98,18 +85,18 @@ test('项目可见性与成员：私有项目、邀请、非成员不可见、ma
   expect(forbidden.message).toBe('当前账号没有执行该操作的权限')
   await viewerCtx.close()
 
-  // 提升为维护者后，同一个账号可以触发构建。
+  // 提升为维护者后，同一个账号可以在项目列表行触发构建（行按唯一名称定位）。
   await viewerRow.getByRole('button', { name: '设为维护者' }).click()
   await expect(viewerRow).toContainText('维护者')
 
   const maintainerCtx = await browser.newContext()
   const maintainer = await maintainerCtx.newPage()
   await login(maintainer, viewerName, 'Member-pass-2026')
-  await maintainer.goto('/')
-  const row = maintainer.getByRole('row', { name: new RegExp(name) })
+  const row = await findProjectRow(maintainer, name)
   await expect(row).toBeVisible()
   await row.getByRole('button', { name: '构建', exact: true }).click()
   await expect(maintainer).toHaveURL('/builds')
-  await expect(maintainer.getByRole('row', { name: new RegExp(name) })).toBeVisible()
+  // 构建列表按创建时间倒序：刚触发的构建在第一页。
+  await expect(maintainer.getByRole('row', { name: new RegExp(name) }).first()).toBeVisible()
   await maintainerCtx.close()
 })

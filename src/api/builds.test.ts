@@ -154,6 +154,15 @@ describe('artifactDownloadFilename', () => {
     expect(artifactDownloadFilename('a/b\\c.txt')).toBe('a_b_c.txt')
     expect(artifactDownloadFilename('a\nb.txt')).toBe('a_b.txt')
     expect(artifactDownloadFilename('a"b.txt')).toBe('a_b.txt')
+    expect(artifactDownloadFilename('a\u0085b.txt')).toBe('a_b.txt')
+  })
+
+  it('replaces Unicode bidi/format characters so the saved name cannot reorder visually', () => {
+    expect(artifactDownloadFilename('\u202Ereport.txt')).toBe('_report.txt')
+    expect(artifactDownloadFilename('a\u202Eb.txt')).toBe('a_b.txt')
+    expect(artifactDownloadFilename('\u2066report\u2069.txt')).toBe('_report_.txt')
+    expect(artifactDownloadFilename('a\u200Eb.txt')).toBe('a_b.txt')
+    expect(artifactDownloadFilename('\u061Creport.txt')).toBe('_report.txt')
   })
 
   it('falls back for empty or traversal-only names and caps the length', () => {

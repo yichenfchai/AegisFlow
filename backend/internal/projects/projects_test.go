@@ -37,6 +37,15 @@ func TestCreateValidationAndUniqueness(t *testing.T) {
 		{Name: "valid-name", RepoURL: "ftp://example.com/repo.git"},
 		{Name: "valid-name", RepoURL: "relative/path"},
 		{Name: "valid-name", RepoURL: "https://example.com/has space.git"},
+		// http(s) URLs must not embed credentials: the API echoes repoUrl and the
+		// build snapshots it, so private repositories use the credential store.
+		{Name: "valid-name", RepoURL: "https://user:pass@example.com/repo.git"},
+		{Name: "valid-name", RepoURL: "https://user@example.com/repo.git"},
+		{Name: "valid-name", RepoURL: "http://user:pass@127.0.0.1:8080/repo.git"},
+		// Commands reject control characters (tab is legitimate whitespace; a
+		// NUL or ESC would corrupt the log row or exec).
+		{Name: "valid-name", BuildCommand: "echo\x00bad"},
+		{Name: "valid-name", BuildCommand: "echo\x1bbad"},
 		{Name: "valid-name", DefaultBranch: "-main"},
 		{Name: "valid-name", DefaultBranch: "feature..break"},
 		{Name: "valid-name", DefaultBranch: "feature//dup"},
@@ -56,6 +65,8 @@ func TestCreateValidationAndUniqueness(t *testing.T) {
 		// Plain http is accepted for a trusted internal git server (and for the
 		// local smart-HTTP clone test); https stays the recommended form.
 		{Name: "zeta-http", RepoURL: "http://git.internal.example/team/zeta.git"},
+		// Tab is the one control character a single-line command may contain.
+		{Name: "tab-command", BuildCommand: "echo\tok"},
 	} {
 		if _, err := s.Create(ctx, testActor, input); err != nil {
 			t.Fatalf("Create(%q) error = %v", input.Name, err)
@@ -565,11 +576,19 @@ func TestBuildStagesValidationAndLifecycle(t *testing.T) {
 		{{Name: "", Command: "echo one"}},
 		{{Name: "trailing ", Command: "echo one"}},
 		{{Name: "line\nbreak", Command: "echo one"}},
+		// Every control character is rejected in a name, not only line breaks:
+		// NUL/ESC/C1 would corrupt the row, the log or the UI.
+		{{Name: "nul\x00name", Command: "echo one"}},
+		{{Name: "esc\x1bname", Command: "echo one"}},
+		{{Name: "c1\u0085name", Command: "echo one"}},
 		{{Name: strings.Repeat("n", 65), Command: "echo one"}},
 		{{Name: "build", Command: ""}},
 		{{Name: "build", Command: " \n\t "}},
 		{{Name: "build", Command: strings.Repeat("c", 4097)}},
 		{{Name: "build", Command: string([]byte{0xff, 0xfe})}},
+		// Tab/newline/CR are the only control characters a command may use.
+		{{Name: "build", Command: "echo\x00bad"}},
+		{{Name: "build", Command: "echo\x1bbad"}},
 		{{Name: "dup", Command: "echo one"}, {Name: "dup", Command: "echo two"}},
 	}
 	for i, stages := range invalid {
@@ -592,16 +611,17 @@ func TestBuildStagesValidationAndLifecycle(t *testing.T) {
 	}
 
 	// Names are unique case-sensitively on the raw value, so "Build" and
-	// "build" may coexist, and a multi-line command is preserved verbatim.
+	// "build" may coexist, and multi-line commands (with tabs) are preserved
+	// verbatim: those three control characters are legitimate shell whitespace.
 	project, err := s.Create(ctx, testActor, Input{Name: "staged-project", Stages: []ProjectStage{
 		{Name: "Build", Command: "echo build"},
 		{Name: "build", Command: "echo lower"},
-		{Name: "multi-line", Command: "echo one\necho two"},
+		{Name: "multi-line", Command: "echo one\n\techo two\r\n"},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(project.Stages) != 3 || project.Stages[0].Name != "Build" || project.Stages[1].Name != "build" || project.Stages[2].Command != "echo one\necho two" {
+	if len(project.Stages) != 3 || project.Stages[0].Name != "Build" || project.Stages[1].Name != "build" || project.Stages[2].Command != "echo one\n\techo two\r\n" {
 		t.Fatalf("created project stages = %+v", project.Stages)
 	}
 

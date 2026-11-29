@@ -393,7 +393,7 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 			s.abortBuild(build, writer, stop, diskStopped.Load())
 			return
 		}
-		writer.systemf("build artifacts could not be collected: %v", collectionErr)
+		writer.systemf("build artifacts could not be collected: %s", artifactCollectionFailureText(collectionErr, s.artifactRoot, workDir))
 		s.finish(build, StatusFailed)
 		return
 	}
@@ -407,15 +407,29 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		for _, file := range files {
 			total += file.size
 		}
-		if storeErr := s.storeArtifacts(build.ID, files); storeErr != nil {
-			// The files have no rows yet: remove them so the storage directory
-			// never keeps an unreferenced, never-served copy.
-			removeStoredArtifacts(artifactDir, files)
-			writer.systemf("build artifacts could not be recorded: %v", storeErr)
+		writer.systemf("collected %d build artifact(s) (%s)", len(files), formatBytes(total))
+		// The terminal succeeded state and the artifact rows commit together: a
+		// cancel or shutdown that won the race leaves no rows and removes the
+		// copied files, so "only succeeded builds have artifacts" holds even
+		// between the final stop check and this write.
+		applied, finalizeErr := s.finalizeSucceeded(build.ID, artifactDir, files)
+		if finalizeErr != nil {
+			// The artifact transaction rolled back: the files have no rows, so
+			// finalizeSucceeded removed them (the storage directory never keeps
+			// an unreferenced, never-served copy) and the build keeps the
+			// existing failure semantics.
+			writer.systemf("build artifacts could not be recorded: %v", finalizeErr)
 			s.finish(build, StatusFailed)
 			return
 		}
-		writer.systemf("collected %d build artifact(s) (%s)", len(files), formatBytes(total))
+		if !applied {
+			// The build reached cancelled/interrupted while the artifacts were
+			// collected; the status is authoritative and the files are gone.
+			writer.systemf("build left the running state before artifact collection settled; collected artifacts were discarded")
+			return
+		}
+		writer.systemf("build succeeded")
+		return
 	}
 	writer.systemf("build succeeded")
 	s.finish(build, StatusSucceeded)

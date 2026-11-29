@@ -304,6 +304,13 @@ func TestArtifactDownloadFilename(t *testing.T) {
 		{"a/b\\c.txt", "a_b_c.txt"},
 		{"a\nb.txt", "a_b.txt"},
 		{`a";b.txt`, "a__b.txt"},
+		// Unicode bidirectional/format characters (Cf) are not printable ASCII,
+		// so the Content-Disposition allowlist replaces them instead of letting
+		// a save dialog display a reordered name.
+		{"a\u202Eb.txt", "a_b.txt"},
+		{"\u2066report\u2069.txt", "_report_.txt"},
+		{"a\u200Eb.txt", "a_b.txt"},
+		{"\u061Creport.txt", "_report.txt"},
 		{"报告.txt", "__.txt"},
 		{"   ", "artifact"},
 		{"", "artifact"},

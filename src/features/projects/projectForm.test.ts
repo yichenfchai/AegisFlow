@@ -51,10 +51,14 @@ describe('projectStagesError', () => {
     expect(projectStagesError(stages)).toBe(`构建阶段最多 ${MAX_PROJECT_STAGES} 个`)
   })
 
-  it('rejects invalid names: blank, over-long, multi-line, padded and duplicate', () => {
+  it('rejects invalid names: blank, over-long, control characters, padded and duplicate', () => {
     expect(projectStagesError([{ name: '', command: 'echo x' }])).toBe('阶段 1 名称需为 1-64 字节')
     expect(projectStagesError([{ name: 'n'.repeat(65), command: 'echo x' }])).toBe('阶段 1 名称需为 1-64 字节')
-    expect(projectStagesError([{ name: 'a\nb', command: 'echo x' }])).toBe('阶段 1 名称需为单行')
+    expect(projectStagesError([{ name: 'a\nb', command: 'echo x' }])).toBe('阶段 1 名称不能包含控制字符')
+    expect(projectStagesError([{ name: 'a\u0000b', command: 'echo x' }])).toBe('阶段 1 名称不能包含控制字符')
+    expect(projectStagesError([{ name: 'a\u001bb', command: 'echo x' }])).toBe('阶段 1 名称不能包含控制字符')
+    // C1 controls (U+0080-U+009F) are rejected too, like Go unicode.IsControl.
+    expect(projectStagesError([{ name: 'a\u0085b', command: 'echo x' }])).toBe('阶段 1 名称不能包含控制字符')
     expect(projectStagesError([{ name: ' build', command: 'echo x' }])).toBe('阶段 1 名称不能有首尾空白')
     expect(
       projectStagesError([
@@ -64,12 +68,22 @@ describe('projectStagesError', () => {
     ).toBe('阶段名称在同一项目内必须唯一（区分大小写）')
   })
 
-  it('rejects empty, whitespace-only and over-long commands', () => {
+  it('rejects empty, whitespace-only, over-long and NUL-bearing commands but allows tab/newline/CR', () => {
     expect(projectStagesError([{ name: 'build', command: '' }])).toBe('阶段 1 命令需为 1-4096 字节且不能为空')
     expect(projectStagesError([{ name: 'build', command: ' \n\t ' }])).toBe('阶段 1 命令需为 1-4096 字节且不能为空')
     expect(projectStagesError([{ name: 'build', command: 'c'.repeat(4097) }])).toBe(
       '阶段 1 命令需为 1-4096 字节且不能为空',
     )
+    expect(projectStagesError([{ name: 'build', command: 'echo\u0000x' }])).toBe(
+      '阶段 1 命令不能包含控制字符（换行、回车、制表符除外）',
+    )
+    expect(projectStagesError([{ name: 'build', command: 'echo\u001bx' }])).toBe(
+      '阶段 1 命令不能包含控制字符（换行、回车、制表符除外）',
+    )
+    expect(projectStagesError([{ name: 'build', command: 'echo\u0085x' }])).toBe(
+      '阶段 1 命令不能包含控制字符（换行、回车、制表符除外）',
+    )
+    expect(projectStagesError([{ name: 'build', command: 'echo one\n\techo two\r\n' }])).toBe('')
   })
 
   it('accepts a 4096-byte command at the boundary', () => {
@@ -115,6 +129,27 @@ describe('projectFormError with repository URLs', () => {
       '仓库地址须为 https:// 或 http:// 的 git 地址、git@ 地址、file:/// URL，或部署机上的绝对路径',
     )
     expect(projectFormError(values({ repoUrl: 'http://git.example.com/app repo.git' }))).not.toBe('')
+  })
+
+  it('rejects inline userinfo because the API echoes repoUrl and credentials belong in the store', () => {
+    for (const repoUrl of [
+      'https://user:pass@example.com/app.git',
+      'https://user@example.com/app.git',
+      'http://user:pass@127.0.0.1:8080/app.git',
+    ]) {
+      expect(projectFormError(values({ repoUrl }))).toBe(
+        '仓库地址不能内联用户名或密码；请去掉内联凭据并在项目编辑页保存私有仓库凭据',
+      )
+    }
+    // git@host:path is SSH syntax, not userinfo, and stays valid.
+    expect(projectFormError(values({ repoUrl: 'git@github.com:example/app.git' }))).toBe('')
+  })
+
+  it('rejects control characters in the single-line build command but allows tab', () => {
+    expect(projectFormError(values({ buildCommand: 'echo one\necho two' }))).toBe('构建命令需为单行，最多 512 字节')
+    expect(projectFormError(values({ buildCommand: 'echo\u0000x' }))).toBe('构建命令不能包含控制字符（制表符除外）')
+    expect(projectFormError(values({ buildCommand: 'echo\u001bx' }))).toBe('构建命令不能包含控制字符（制表符除外）')
+    expect(projectFormError(values({ buildCommand: 'echo\tok' }))).toBe('')
   })
 })
 
@@ -166,6 +201,8 @@ describe('artifactPathError (batch H3)', () => {
     expect(artifactPathError('out//report.txt')).toBe('产物路径不能包含空段（连续的 / 或结尾的 /）')
     expect(artifactPathError('out/')).toBe('产物路径不能包含空段（连续的 / 或结尾的 /）')
     expect(artifactPathError('out/\u0001bad')).toBe('产物路径不能包含控制字符')
+    // C1 controls are covered too, matching the backend unicode.IsControl check.
+    expect(artifactPathError('out/\u0085bad')).toBe('产物路径不能包含控制字符')
   })
 
   it('rejects blank, over-long and malformed glob patterns', () => {

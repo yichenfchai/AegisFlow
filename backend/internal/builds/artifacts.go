@@ -429,12 +429,16 @@ func copyArtifact(workRoot *os.Root, candidate artifactCandidate, buildID, build
 }
 
 // displayArtifactName is the API-facing base name: the original workspace file
-// name (which may be non-ASCII), with control characters replaced so a hostile
-// name cannot break a client's rendering.
+// name (which may be non-ASCII), with control characters and Unicode format
+// characters replaced so a hostile name cannot break a client's rendering.
+// Format characters (category Cf) include the bidirectional overrides and
+// isolates (U+202A-U+202E, U+2066-U+2069, U+200E/U+200F, U+061C): keeping them
+// would let a name visually reorder around a trusted extension in a download
+// list or an OS save dialog.
 func displayArtifactName(rel string) string {
 	base := path.Base(rel)
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return '_'
 		}
 		return r
@@ -499,30 +503,60 @@ func removeStoredArtifacts(buildDir string, files []storedArtifact) {
 	}
 }
 
-// storeArtifacts writes one transaction's worth of artifact rows. A single
-// transaction keeps "build succeeded" from being observed with a partial list:
-// either every row commits or the worker fails the build and removes the copied
-// files.
-func (s *Service) storeArtifacts(buildID string, files []storedArtifact) error {
+// finalizeSucceeded commits the terminal succeeded state and every artifact row
+// in one transaction. The status update is a compare-and-set on the running
+// state: the same statement the other terminal paths use, kept in the artifact
+// transaction so a cancel/interrupt that raced the collection can never observe
+// "succeeded with artifacts". When the CAS does not match (the build was already
+// cancelled or interrupted) nothing is inserted; when the transaction fails the
+// rollback also undoes the status change. In both cases the copied files are
+// removed, so a build that is not succeeded never keeps artifact files or rows;
+// the caller keeps only the logging/terminal-state semantics it already had.
+func (s *Service) finalizeSucceeded(buildID, artifactDir string, files []storedArtifact) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		removeStoredArtifacts(artifactDir, files)
+		return false, err
 	}
 	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1 AND status=$4`,
+		buildID, StatusSucceeded, time.Now().Unix(), StatusRunning)
+	if err != nil {
+		removeStoredArtifacts(artifactDir, files)
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		removeStoredArtifacts(artifactDir, files)
+		return false, err
+	}
+	if affected == 0 {
+		// The build already reached a terminal state (cancel, shutdown
+		// interrupt or the lease recovery): its status is authoritative, so the
+		// collected files must not become servable artifacts.
+		removeStoredArtifacts(artifactDir, files)
+		return false, nil
+	}
 	now := time.Now().Unix()
 	for _, file := range files {
 		id, err := newID()
 		if err != nil {
-			return err
+			removeStoredArtifacts(artifactDir, files)
+			return false, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, id, buildID, file.name, file.path, file.size, file.sha256, file.storageKey, now); err != nil {
-			return err
+			removeStoredArtifacts(artifactDir, files)
+			return false, err
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		removeStoredArtifacts(artifactDir, files)
+		return false, err
+	}
+	return true, nil
 }
 
 // collectBuildArtifacts is the worker's post-success step: it resolves the
@@ -552,4 +586,32 @@ func (s *Service) collectBuildArtifacts(build *Build, root string, writer *logWr
 		return nil, "", nil
 	}
 	return files, buildDir, nil
+}
+
+// artifactCollectionFailureText renders a collection failure for the build log
+// without host absolute paths. Build logs are readable by everyone who can see
+// the project (including viewers), so the server's artifact root and the
+// build's temporary workspace are replaced by placeholders while the relative
+// artifact path and the operating-system reason stay available for
+// troubleshooting. The substitution happens at the log boundary on purpose: any
+// future error wrapping that mentions a path is covered without changing the
+// low-level error values other callers (and tests) inspect.
+func artifactCollectionFailureText(err error, artifactRoot, workDir string) string {
+	message := err.Error()
+	for _, item := range []struct{ root, placeholder string }{
+		{artifactRoot, "<artifact root>"},
+		{workDir, "<build workspace>"},
+	} {
+		if item.root == "" {
+			continue
+		}
+		message = strings.ReplaceAll(message, item.root, item.placeholder)
+		// Some os errors report an absolute, cleaned spelling of the same
+		// directory (for example after a relative AEGIS_ARTIFACT_DIR is
+		// resolved), so redact that too when it differs.
+		if absolute, absErr := filepath.Abs(item.root); absErr == nil && absolute != item.root {
+			message = strings.ReplaceAll(message, absolute, item.placeholder)
+		}
+	}
+	return message
 }

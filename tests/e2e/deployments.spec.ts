@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { findRowAcrossPages, submitUserCreation } from './projectHelpers'
 
 const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
 
@@ -79,8 +80,8 @@ test('部署与审批闭环：部署、审批、回滚与管理员限制', async
   await page.getByLabel('构建命令').fill('echo deploy-e2e')
   await page.getByRole('button', { name: '创建项目', exact: true }).click()
   await expect(page).toHaveURL('/')
-  await expect(page.getByRole('row', { name: new RegExp(projectName) })).toBeVisible()
-
+  // 项目列表按名称升序分页（每页 12 条）：复用 E2E 数据库时新项目可能不在第 1
+  // 页，创建成功由随后 API 按唯一名称查到 id 证明，不依赖列表行/顺序。
   const projectId = await page.evaluate(async (name) => {
     const { apiRequest } = await import('/src/stores/session.ts')
     const result = await apiRequest<{ items: { id: string; name: string }[] }>('/projects?limit=100&offset=0')
@@ -160,8 +161,11 @@ test('部署与审批闭环：部署、审批、回滚与管理员限制', async
   await page.getByLabel('显示名').fill('部署成员')
   await page.getByLabel('初始密码').fill('Deploy-member-password-2026')
   await page.getByLabel('角色').selectOption('member')
-  await page.getByRole('button', { name: '创建', exact: true }).click()
-  await expect(page.getByRole('row', { name: new RegExp(memberName) })).toBeVisible()
+  await submitUserCreation(page)
+  // 用户列表按用户名升序、每页 10 条：复用测试库时新用户可能不在第 1 页，
+  // 用分页遍历按唯一用户名定位（列表页本身仍被真实驱动）。
+  const memberRow = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(memberName) }))
+  await expect(memberRow).toBeVisible()
 
   const browser = page.context().browser()!
   const memberCtx = await browser.newContext()
@@ -217,8 +221,9 @@ test('部署与审批闭环：部署、审批、回滚与管理员限制', async
   await page.getByLabel('显示名').fill('部署只读')
   await page.getByLabel('初始密码').fill('Deploy-viewer-password-2026')
   await page.getByLabel('角色').selectOption('viewer')
-  await page.getByRole('button', { name: '创建', exact: true }).click()
-  await expect(page.getByRole('row', { name: new RegExp(viewerName) })).toBeVisible()
+  await submitUserCreation(page)
+  const viewerRow = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(viewerName) }))
+  await expect(viewerRow).toBeVisible()
 
   const viewerCtx = await browser.newContext()
   const viewer = await viewerCtx.newPage()

@@ -19,6 +19,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/knowledge"
 	"github.com/yichenfchai/AegisFlow/backend/internal/policies"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
+	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/reviews"
 	"github.com/yichenfchai/AegisFlow/backend/internal/scans"
 	"github.com/yichenfchai/AegisFlow/backend/internal/secrets"
@@ -56,6 +57,7 @@ type tenantResources struct {
 	DevTargetID        string
 	ProdTargetID       string
 	BuildID            string
+	ArtifactID         string
 	DeploymentID       string
 	AwaitingDeployID   string
 	ApprovalID         string
@@ -138,13 +140,17 @@ func newIsolationEnv(t *testing.T) *isolationEnv {
 	recorder := &webhookRecorder{}
 	webhookServer := httptest.NewServer(recorder)
 	t.Cleanup(webhookServer.Close)
-	registry := projects.New(db)
+	registry := projects.New(db).WithArtifactPathsEnabled(true)
 	policyStore := policies.New(db, registry)
 	reviewCenter := reviews.New(db, registry, reviews.Options{WebhookURL: webhookServer.URL})
 	scanRegistry := scans.New(db)
 	defenseEvents := securityevents.New(db)
 	knowledgeBase := knowledge.New(db)
 	secretStore := secrets.New(db, secrets.Options{SecretKey: []byte("0123456789abcdef0123456789abcdef")})
+	// The repository-credential routes are part of the isolation matrix: the
+	// store is wired with a key so a cross-tenant write reaches the visibility
+	// predicate (a 404) instead of the 503 an unwired store would answer.
+	repoCredentials := repoauth.New(db, registry, repoauth.Options{SecretKey: []byte("0123456789abcdef0123456789abcdef")})
 	buildPipeline := builds.New(db, registry)
 	deployService := deployments.New(db, deployments.Options{
 		SecretKey:              []byte("0123456789abcdef0123456789abcdef"),
@@ -165,6 +171,7 @@ func newIsolationEnv(t *testing.T) *isolationEnv {
 		SecurityEvents:      defenseEvents,
 		Knowledge:           knowledgeBase,
 		Secrets:             secretStore,
+		RepoCredentials:     repoCredentials,
 		Policies:            policyStore,
 		ReviewWebhookSecret: []byte("0123456789abcdef"),
 		IngestWebhookSecret: []byte("0123456789abcdef"),
@@ -266,6 +273,29 @@ func otherUserID(env *isolationEnv, token string) string {
 	return env.userAID
 }
 
+// expectValidation asserts a 400 validation_failed response. Cross-tenant
+// references that cannot be resolved use the same validation envelope as a
+// nonexistent id on purpose: a distinct status or message would let a caller
+// enumerate other tenants' resources.
+func (e *isolationEnv) expectValidation(token, method, path, body string) {
+	e.t.Helper()
+	w := e.do(token, method, path, body)
+	if w.Code != http.StatusBadRequest {
+		e.t.Fatalf("%s %s = %d, want 400 validation_failed: %s", method, path, w.Code, w.Body.String())
+	}
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		e.t.Fatalf("%s %s error envelope: %v (%s)", method, path, err, w.Body.String())
+	}
+	if envelope.Error.Code != "validation_failed" {
+		e.t.Fatalf("%s %s error code = %q, want validation_failed: %s", method, path, envelope.Error.Code, w.Body.String())
+	}
+}
+
 func (e *isolationEnv) listItems(token, path string) ([]map[string]any, int) {
 	e.t.Helper()
 	w := e.do(token, http.MethodGet, path, "")
@@ -298,7 +328,9 @@ func (e *isolationEnv) createData() {
 		{"b", e.tokenB, "other"},
 	} {
 		res := &tenantResources{ProjectName: "shared-project", ScanDelivery: "delivery-shared-0001", SecurityDelivery: "security-delivery-shared-0001"}
-		project := e.expect(tenant.token, http.MethodPost, "/api/v1/projects", `{"name":"shared-project","buildCommand":"echo isolated-build","visibility":"private"}`, http.StatusCreated)
+		// Stages and artifact paths make the project nested reads part of the
+		// matrix: a foreign GET must not leak the stage labels or globs either.
+		project := e.expect(tenant.token, http.MethodPost, "/api/v1/projects", `{"name":"shared-project","buildCommand":"echo isolated-build","visibility":"private","stages":[{"name":"isolated-stage","command":"echo isolated-stage"}],"artifactPaths":["out/**"]}`, http.StatusCreated)
 		res.ProjectID = project["id"].(string)
 		// private visibility keeps the member overlay exercised too: the admin sees
 		// its own tenant's private project, the other tenant's admin must not.
@@ -313,6 +345,16 @@ func (e *isolationEnv) createData() {
 
 		build := e.expect(tenant.token, http.MethodPost, "/api/v1/projects/"+res.ProjectID+"/builds", `{"branch":"main"}`, http.StatusCreated)
 		res.BuildID = build["id"].(string)
+		// A real artifact row per tenant: the list/download routes are part of
+		// the matrix, and a foreign artifact id is also used to prove that a
+		// deployment cannot link another tenant's artifact.
+		res.ArtifactID = "isolation-artifact-" + tenant.key
+		if _, err := e.db.ExecContext(context.Background(),
+			`INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
+			 VALUES($1,$2,'report.txt','out/report.txt',12,$3,$4,$5)`,
+			res.ArtifactID, res.BuildID, strings.Repeat(tenant.key, 64), res.BuildID+"/artifact-report.txt", time.Now().Unix()); err != nil {
+			e.t.Fatal(err)
+		}
 
 		devDeployment := e.expect(tenant.token, http.MethodPost, "/api/v1/projects/"+res.ProjectID+"/deployments",
 			`{"targetId":"`+res.DevTargetID+`","version":"v1"}`, http.StatusCreated)
@@ -394,9 +436,11 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 			{env.tokenB, env.tokenA},
 		} {
 			other := a
+			own := b
 			ownerUserID := env.userAID
 			if tc.owner == env.tokenB {
 				other = b
+				own = a
 				ownerUserID = env.userBID
 			}
 			for _, req := range []struct{ method, path, body string }{
@@ -404,6 +448,13 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 				{http.MethodPatch, "/api/v1/projects/" + other.ProjectID, `{"description":"hijack"}`},
 				{http.MethodGet, "/api/v1/projects/" + other.ProjectID + "/members", ""},
 				{http.MethodPost, "/api/v1/projects/" + other.ProjectID + "/members", `{"userId":"` + env.userBID + `","role":"viewer"}`},
+				// Private repository credentials (batch H1): the metadata read follows
+				// project visibility and the writes require a maintainer/admin, but the
+				// visibility predicate runs first, so a foreign tenant is a 404 for all
+				// three methods (never a 403 that would confirm the project exists).
+				{http.MethodGet, "/api/v1/projects/" + other.ProjectID + "/repo-credential", ""},
+				{http.MethodPut, "/api/v1/projects/" + other.ProjectID + "/repo-credential", `{"kind":"https_token","token":"tenant-intruder-token"}`},
+				{http.MethodDelete, "/api/v1/projects/" + other.ProjectID + "/repo-credential", ""},
 				{http.MethodPost, "/api/v1/projects/" + other.ProjectID + "/builds", `{"branch":"main"}`},
 				{http.MethodGet, "/api/v1/projects/" + other.ProjectID + "/deployments", ""},
 				{http.MethodPost, "/api/v1/projects/" + other.ProjectID + "/deployments", `{"targetId":"` + other.DevTargetID + `","version":"v9"}`},
@@ -417,8 +468,11 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/events", ""},
 				// Build artifacts (batch H3): both reads resolve the build through
 				// the same tenant predicate, so a foreign build answers 404 even
-				// before the artifact row is looked up.
+				// before the artifact row is looked up. The second row names the
+				// other tenant's real artifact id, so the row lookup itself never
+				// happens either.
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/artifacts", ""},
+				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/artifacts/" + other.ArtifactID, ""},
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/artifacts/AAAAAAAAAAAAAAAAAAAAAAAA", ""},
 				{http.MethodPost, "/api/v1/builds/" + other.BuildID + "/cancel", `{}`},
 				{http.MethodPost, "/api/v1/builds/" + other.BuildID + "/retry", `{}`},
@@ -449,6 +503,39 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 			} {
 				env.expect404(tc.intruder, req.method, req.path, req.body)
 			}
+			// A deployment may only link a succeeded artifact of its own project
+			// and tenant. A real (not fabricated) foreign artifact id therefore
+			// answers 400 validation_failed, the same envelope as a nonexistent
+			// id, so artifact ids cannot be enumerated across tenants.
+			env.expectValidation(tc.intruder, http.MethodPost, "/api/v1/projects/"+own.ProjectID+"/deployments",
+				`{"targetId":"`+own.DevTargetID+`","artifactId":"`+other.ArtifactID+`","version":"v9"}`)
+			// The own-tenant artifact list remains readable: the matrix above
+			// proves the foreign read is 404, not the route itself.
+			listed := env.expect(tc.intruder, http.MethodGet, "/api/v1/builds/"+own.BuildID+"/artifacts", "", http.StatusOK)
+			if items, _ := listed["items"].([]any); len(items) != 1 {
+				t.Fatalf("own-tenant artifact list = %v, want the one isolation artifact", listed["items"])
+			}
+		}
+		// The project read carries the nested stage snapshot and artifact globs
+		// for the owner; the cross-tenant GET above answers 404 before either
+		// nested read runs.
+		for _, tc := range []struct {
+			token string
+			id    string
+		}{{env.tokenA, a.ProjectID}, {env.tokenB, b.ProjectID}} {
+			project := env.expect(tc.token, http.MethodGet, "/api/v1/projects/"+tc.id, "", http.StatusOK)
+			stages, _ := project["stages"].([]any)
+			if len(stages) != 1 {
+				t.Fatalf("project %s stages = %v", tc.id, project["stages"])
+			}
+			stage, _ := stages[0].(map[string]any)
+			if stage["name"] != "isolated-stage" {
+				t.Fatalf("project %s stage = %v", tc.id, stages[0])
+			}
+			paths, _ := project["artifactPaths"].([]any)
+			if len(paths) != 1 || paths[0] != "out/**" {
+				t.Fatalf("project %s artifactPaths = %v", tc.id, project["artifactPaths"])
+			}
 		}
 	})
 
@@ -461,7 +548,7 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 			}
 			foreign := map[string]bool{}
 			foreignUser := otherUserID(env, token)
-			for _, id := range []string{other.ProjectID, other.BuildID, other.DeploymentID, other.AwaitingDeployID,
+			for _, id := range []string{other.ProjectID, other.BuildID, other.ArtifactID, other.DeploymentID, other.AwaitingDeployID,
 				other.ReviewID, other.ScanID, other.DevTargetID, other.ProdTargetID, other.KnowledgeID,
 				other.SecretID, other.ApprovalID, other.SecurityEventID, foreignUser} {
 				foreign[id] = true

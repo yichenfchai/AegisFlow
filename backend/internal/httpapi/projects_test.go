@@ -26,6 +26,20 @@ func TestProjectRoutesAndRBAC(t *testing.T) {
 	if w := request(h, "POST", "/api/v1/projects", `{"name":"ab"}`, adminToken); w.Code != 400 || errorCode(t, w) != "validation_failed" {
 		t.Fatalf("invalid name: %d %s", w.Code, w.Body.String())
 	}
+	// F10 validation boundaries: inline userinfo in an http(s) repoUrl and
+	// control characters in stage names/commands are rejected as a 400 field
+	// error, not stored and later failing at clone/exec time.
+	for _, body := range []string{
+		`{"name":"inline-credentials","repoUrl":"https://user:pass@example.com/repo.git"}`,
+		`{"name":"inline-username","repoUrl":"https://user@example.com/repo.git"}`,
+		`{"name":"nul-stage-name","stages":[{"name":"build\u0000x","command":"echo x"}]}`,
+		`{"name":"esc-stage-name","stages":[{"name":"build\u001bx","command":"echo x"}]}`,
+		`{"name":"nul-stage-command","stages":[{"name":"build","command":"echo\u0000x"}]}`,
+	} {
+		if w := request(h, "POST", "/api/v1/projects", body, adminToken); w.Code != 400 || errorCode(t, w) != "validation_failed" {
+			t.Fatalf("invalid project %s: %d %s", body, w.Code, w.Body.String())
+		}
+	}
 	w := request(h, "POST", "/api/v1/projects", `{"name":"web-api","description":"Main service","repoUrl":"https://github.com/example/web-api.git","defaultBranch":"main"}`, adminToken)
 	if w.Code != 201 {
 		t.Fatalf("create project: %d %s", w.Code, w.Body.String())
@@ -41,6 +55,10 @@ func TestProjectRoutesAndRBAC(t *testing.T) {
 	}
 	if w = request(h, "POST", "/api/v1/projects", `{"name":"WEB-API"}`, adminToken); w.Code != 409 {
 		t.Fatalf("duplicate project: %d", w.Code)
+	}
+	// The PATCH path applies the same repoUrl validation.
+	if w = request(h, "PATCH", "/api/v1/projects/"+created.Data.ID, `{"repoUrl":"https://user:pass@example.com/repo.git"}`, adminToken); w.Code != 400 || errorCode(t, w) != "validation_failed" {
+		t.Fatalf("inline userinfo patch: %d %s", w.Code, w.Body.String())
 	}
 	if w = request(h, "POST", "/api/v1/projects", `{"name":"cli-tool","repoUrl":"D:\\repos\\cli"}`, memberToken); w.Code != 201 {
 		t.Fatalf("member create: %d %s", w.Code, w.Body.String())

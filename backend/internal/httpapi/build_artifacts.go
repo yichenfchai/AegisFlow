@@ -76,7 +76,9 @@ func (s *Server) downloadBuildArtifact(c *gin.Context) {
 // artifactDownloadFilename renders the ASCII-safe Content-Disposition file name.
 // Quotes, backslashes, path separators and non-printable/non-ASCII runes become
 // '_' so the header can never be injected into (or split by) a hostile file
-// name; a name that is empty after sanitizing falls back to "artifact".
+// name; the printable-ASCII allowlist also drops Unicode bidirectional/format
+// characters (Cf), which would otherwise let a name visually reorder in a save
+// dialog. A name that is empty after sanitizing falls back to "artifact".
 func artifactDownloadFilename(name string) string {
 	var builder strings.Builder
 	for _, r := range name {

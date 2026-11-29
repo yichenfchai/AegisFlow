@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
+import { findRowAcrossPages, submitUserCreation } from './projectHelpers'
 
 const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
 
@@ -23,8 +24,12 @@ test('审计筛选：动作与操作人叠加、日期范围与重置', async ({
   await page.getByLabel('显示名').fill('审计筛选')
   await page.getByLabel('初始密码').fill('Audit-member-password-2026')
   await page.getByLabel('角色').selectOption('member')
-  await page.getByRole('button', { name: '创建', exact: true }).click()
-  await expect(page.getByRole('row', { name: new RegExp(memberName) })).toBeVisible()
+  await submitUserCreation(page)
+  // 用户列表按用户名升序、每页 10 条：复用 E2E 数据库时新用户可能不在第 1 页，
+  // 用分页遍历按唯一用户名定位，不依赖行顺序。
+  await expect(
+    await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(memberName) })),
+  ).toBeVisible()
 
   // 切到审计页：未筛选时表格有行。
   await page.getByRole('button', { name: '审计', exact: true }).click()

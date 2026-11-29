@@ -377,6 +377,13 @@ func (s *Service) enqueue(ctx context.Context, actor auth.Actor, projectID, bran
 	if status != projects.StatusActive {
 		return nil, fmt.Errorf("%w: archived project cannot start builds", ErrConflict)
 	}
+	// A project saved before the project-level validation existed may still hold
+	// an inline-credential URL. Reject it here, explicitly, instead of relying
+	// on the clone step: the build JSON echoes the snapshot and the rejection
+	// tells the caller to use the encrypted credential store.
+	if projects.RepoURLHasInlineCredentials(repoURL) {
+		return nil, fmt.Errorf("%w: the project repository URL embeds a username or password; remove the inline credentials and save a repository credential instead", ErrValidation)
+	}
 	// Visibility decided whether the row was found; the maintainer overlay then
 	// decides whether this actor may start work on the project.
 	if err = s.projects.AuthorizeWrite(ctx, tx, actor, projectID); err != nil {

@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 )
@@ -541,5 +543,193 @@ func TestArtifactReadVisibility(t *testing.T) {
 	}
 	if _, _, err := s.OpenArtifact(context.Background(), testActor, build.ID, item.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing file error = %v", err)
+	}
+}
+
+// runningArtifactBuild creates a project, a queued build and the artifact file a
+// successful collection would produce, then moves the build into the running
+// state the finalize compare-and-set expects. The returned buildDir is the
+// artifact directory finalizeSucceeded removes on a discarded/failed result.
+func runningArtifactBuild(t *testing.T, s *Service, root, name string) (*Build, storedArtifact, string) {
+	t.Helper()
+	project := createArtifactProject(t, s, name, artifactCommand("hello-artifact"), []string{"out/**"})
+	build, err := s.Trigger(context.Background(), testActor, project.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.ExecContext(context.Background(),
+		`UPDATE builds SET status=$2, started_at=$3 WHERE id=$1`, build.ID, StatusRunning, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	buildDir := filepath.Join(root, build.ID)
+	if err = os.MkdirAll(buildDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "hello-artifact"
+	target := filepath.Join(buildDir, "collected-report.txt")
+	if err = os.WriteFile(target, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := storedArtifact{
+		name:         "report.txt",
+		path:         "out/report.txt",
+		size:         int64(len(content)),
+		sha256:       sha256Hex(content),
+		storageKey:   filepath.ToSlash(filepath.Join(build.ID, "collected-report.txt")),
+		absolutePath: target,
+	}
+	return build, file, buildDir
+}
+
+// TestFinalizeSucceededCommitsStatusAndArtifactsTogether is the F9 success path:
+// the terminal succeeded state and the artifact rows commit in one transaction,
+// so no reader observes a succeeded build without its artifacts (or the reverse).
+func TestFinalizeSucceededCommitsStatusAndArtifactsTogether(t *testing.T) {
+	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
+	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-success")
+
+	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	if err != nil {
+		t.Fatalf("finalizeSucceeded: %v", err)
+	}
+	if !applied {
+		t.Fatal("finalizeSucceeded did not commit the succeeded status")
+	}
+	stored, err := s.Get(context.Background(), testActor, build.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != StatusSucceeded || stored.FinishedAt == 0 {
+		t.Fatalf("build after finalize = status %q finishedAt %d", stored.Status, stored.FinishedAt)
+	}
+	items, err := s.Artifacts(context.Background(), testActor, build.ID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("artifacts after finalize = %+v err=%v", items, err)
+	}
+	if items[0].Name != "report.txt" || items[0].Path != "out/report.txt" {
+		t.Fatalf("artifact identity after finalize = %+v", items[0])
+	}
+	// A succeeded build keeps its file: only a discarded/failed result removes it.
+	if _, statErr := os.Stat(file.absolutePath); statErr != nil {
+		t.Fatalf("succeeded artifact file missing: %v", statErr)
+	}
+}
+
+// TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled is the F9 race the
+// transaction exists for: a cancel already made the build terminal, so the
+// compare-and-set matches nothing, no artifact row is written, and the copied
+// files are removed instead of becoming downloadable output of a cancelled build.
+func TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled(t *testing.T) {
+	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
+	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-cancelled")
+	if _, err := s.db.ExecContext(context.Background(),
+		`UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1`, build.ID, StatusCancelled, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	if err != nil {
+		t.Fatalf("finalizeSucceeded: %v", err)
+	}
+	if applied {
+		t.Fatal("finalizeSucceeded overwrote a cancelled build")
+	}
+	stored, err := s.Get(context.Background(), testActor, build.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != StatusCancelled {
+		t.Fatalf("cancelled build status changed to %q", stored.Status)
+	}
+	items, err := s.Artifacts(context.Background(), testActor, build.ID)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("cancelled build kept artifacts = %+v err=%v", items, err)
+	}
+	if _, statErr := os.Stat(file.absolutePath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("discarded artifact file still exists: %v", statErr)
+	}
+	if _, statErr := os.Stat(buildDir); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("discarded artifact directory still exists: %v", statErr)
+	}
+}
+
+// TestFinalizeSucceededRollsBackStatusWhenArtifactInsertFails proves the status
+// update is inside the artifact transaction: a database failure on the row insert
+// rollback leaves the build running (the worker's existing failure path then
+// settles it as failed) and removes the files, so no partial success is visible.
+func TestFinalizeSucceededRollsBackStatusWhenArtifactInsertFails(t *testing.T) {
+	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
+	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-db-failure")
+	if _, err := s.db.ExecContext(context.Background(), `DROP TABLE build_artifacts CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	if err == nil {
+		t.Fatal("finalizeSucceeded succeeded with the artifact table dropped")
+	}
+	if applied {
+		t.Fatal("finalizeSucceeded reported a commit after a failed insert")
+	}
+	stored, getErr := s.Get(context.Background(), testActor, build.ID)
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if stored.Status != StatusRunning || stored.FinishedAt != 0 {
+		t.Fatalf("failed artifact transaction leaked the status update: status %q finishedAt %d", stored.Status, stored.FinishedAt)
+	}
+	if _, statErr := os.Stat(file.absolutePath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed artifact transaction kept its files: %v", statErr)
+	}
+}
+
+// TestWorkerArtifactCollectionErrorHidesHostPaths is the F10 log-leak test: the
+// collection failure system line keeps the relative detail but never the host
+// artifact root of the build workspace. The build directory is pre-created as a
+// regular file so MkdirAll fails with the absolute path in the operating-system
+// error, which is exactly the message the redaction boundary must clean.
+func TestWorkerArtifactCollectionErrorHidesHostPaths(t *testing.T) {
+	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
+	project := createArtifactProject(t, s, "artifact-path-leak", artifactCommand("hello-artifact"), []string{"out/**"})
+	build, err := s.Trigger(context.Background(), testActor, project.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block the per-build artifact directory with a regular file before the
+	// worker starts: collection then fails while creating that directory.
+	if err = os.WriteFile(filepath.Join(root, build.ID), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startWorker(t, s)
+	waitForStatus(t, s, build.ID, StatusFailed)
+	text := waitForLog(t, s, build.ID, "build artifacts could not be collected")
+	if strings.Contains(text, root) {
+		t.Fatalf("artifact failure log leaked the host artifact root: %s", text)
+	}
+	if !strings.Contains(text, "<artifact root>") {
+		t.Fatalf("artifact failure log lost the troubleshooting placeholder: %s", text)
+	}
+}
+
+// TestDisplayArtifactNameReplacesControlsAndFormatCharacters proves the API-facing
+// artifact name cannot carry control characters or Unicode format/bidirectional
+// characters, which would let a hostile file name reorder visually in a client
+// list or save dialog.
+func TestDisplayArtifactNameReplacesControlsAndFormatCharacters(t *testing.T) {
+	for _, tc := range []struct{ rel, want string }{
+		{"report.txt", "report.txt"},
+		{"out/report.txt", "report.txt"},
+		{"a\x00b.txt", "a_b.txt"},
+		{"a\x7fb.txt", "a_b.txt"},
+		{"a\u0085b.txt", "a_b.txt"},
+		{"re\u202Eport.txt", "re_port.txt"},
+		{"\u2066report\u2069.txt", "_report_.txt"},
+		{"a\u200Eb.txt", "a_b.txt"},
+		{"\u061Creport.txt", "_report.txt"},
+		{"报告\u202Etxt", "报告_txt"},
+	} {
+		if got := displayArtifactName(tc.rel); got != tc.want {
+			t.Fatalf("displayArtifactName(%q) = %q, want %q", tc.rel, got, tc.want)
+		}
 	}
 }

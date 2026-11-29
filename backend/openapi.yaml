@@ -4435,6 +4435,10 @@ components:
         startedAt: { type: integer, format: int64, description: Unix seconds; 0 while queued }
         finishedAt: { type: integer, format: int64, description: Unix seconds; 0 while unfinished }
         artifact:
+          # OpenAPI 3.0.3 only applies `nullable` together with `type`, so the
+          # object type is declared next to the allOf reference instead of
+          # relying on the referenced schema's type.
+          type: object
           nullable: true
           allOf:
             - $ref: '#/components/schemas/DeploymentArtifact'

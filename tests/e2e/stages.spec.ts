@@ -1,31 +1,20 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
-
-const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
-
-async function login(page: Page) {
-  await page.goto('/login')
-  await page.getByLabel('用户名', { exact: true }).fill(admin.username)
-  await page.getByLabel('密码', { exact: true }).fill(admin.password)
-  await page.getByRole('checkbox').setChecked(true)
-  await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page).toHaveURL('/')
-}
-
-/** 创建只有名称的项目：多阶段项目允许「构建命令」为空，由阶段列表决定执行内容。 */
-async function createProjectWithoutCommand(page: Page, name: string) {
-  await page.goto('/')
-  await page.getByRole('link', { name: '创建项目' }).click()
-  await page.getByLabel('项目名称').fill(name)
-  await page.getByRole('button', { name: '创建项目', exact: true }).click()
-  await expect(page).toHaveURL('/')
-}
+import {
+  createProjectAndGetId,
+  gotoProjectEdit,
+  login,
+  triggerAndOpenBuildFromProjectRow,
+} from './projectHelpers'
 
 /** 在项目编辑页追加并保存阶段列表（真实 UI：添加阶段 → 填名称/命令 → 保存）。 */
-async function configureStages(page: Page, projectName: string, stages: { name: string; command: string }[]) {
-  const projectRow = page.getByRole('row', { name: new RegExp(projectName) })
-  await projectRow.getByRole('link', { name: '编辑' }).click()
-  await expect(page).toHaveURL(/\/projects\/[A-Za-z0-9_-]{16,64}\/edit$/)
+async function configureStages(
+  page: Page,
+  projectId: string,
+  projectName: string,
+  stages: { name: string; command: string }[],
+) {
+  await gotoProjectEdit(page, projectId)
   for (let index = 0; index < stages.length; index++) {
     await page.getByRole('button', { name: '添加阶段' }).click()
     await page.getByLabel(`阶段 ${index + 1} 名称`).fill(stages[index].name)
@@ -33,26 +22,23 @@ async function configureStages(page: Page, projectName: string, stages: { name: 
   }
   await page.getByRole('button', { name: '保存修改' }).click()
   await expect(page).toHaveURL('/')
+  await expect(page.getByText(`项目「${projectName}」已更新`)).toBeVisible()
 }
 
 // 批次 H2：多阶段构建成功路径。真实 UI 配置 3 个阶段、触发构建，详情页展示
 // 3 个 succeeded 阶段（名称/状态徽章/耗时/退出码），日志按顺序包含三个阶段输出。
+// 定位约定（审核 F8）：创建保留真实向导覆盖并由 API 按唯一名称查 id 证明；
+// 配置/重新进入用 id 深链，触发构建走项目列表行按钮（分页列表中按名称找行）。
 test('多阶段构建：按顺序执行 3 个阶段并展示状态与耗时', async ({ page }) => {
   await login(page)
   const name = `e2e-stages-${Date.now()}`
-  await createProjectWithoutCommand(page, name)
-  await configureStages(page, name, [
+  const projectId = await createProjectAndGetId(page, { name })
+  await configureStages(page, projectId, name, [
     { name: 'compile', command: 'echo stage-one' },
     { name: 'test', command: 'echo stage-two' },
     { name: 'package', command: 'echo stage-three' },
   ])
-
-  const projectRow = page.getByRole('row', { name: new RegExp(name) })
-  await projectRow.getByRole('button', { name: '构建', exact: true }).click()
-  await expect(page).toHaveURL('/builds')
-  const buildRow = page.getByRole('row', { name: new RegExp(name) })
-  await buildRow.getByRole('link', { name: '#1' }).click()
-  await expect(page).toHaveURL(/\/builds\/[A-Za-z0-9_-]{16,64}$/)
+  await triggerAndOpenBuildFromProjectRow(page, name, projectId)
 
   await expect(page.getByTestId('build-status')).toHaveText('成功', { timeout: 20_000 })
   await expect(page.getByRole('heading', { name: '构建阶段' })).toBeVisible()
@@ -73,9 +59,8 @@ test('多阶段构建：按顺序执行 3 个阶段并展示状态与耗时', as
   await expect(page.getByText('stage-two', { exact: true })).toBeVisible({ timeout: 20_000 })
   await expect(page.getByText('stage-three', { exact: true })).toBeVisible({ timeout: 20_000 })
 
-  // 阶段配置已持久化：重新进入编辑页能看到保存的顺序与命令。
-  await page.goto('/')
-  await page.getByRole('row', { name: new RegExp(name) }).getByRole('link', { name: '编辑' }).click()
+  // 阶段配置已持久化：重新进入编辑页能看到保存的顺序与命令（按 id 深链）。
+  await gotoProjectEdit(page, projectId)
   await expect(page.getByLabel('阶段 1 名称')).toHaveValue('compile')
   await expect(page.getByLabel('阶段 2 命令')).toHaveValue('echo stage-two')
   await expect(page.getByLabel('阶段 3 名称')).toHaveValue('package')
@@ -86,20 +71,14 @@ test('多阶段构建：按顺序执行 3 个阶段并展示状态与耗时', as
 test('多阶段构建失败：第三个阶段失败后跳过第四个阶段', async ({ page }) => {
   await login(page)
   const name = `e2e-stages-fail-${Date.now()}`
-  await createProjectWithoutCommand(page, name)
-  await configureStages(page, name, [
+  const projectId = await createProjectAndGetId(page, { name })
+  await configureStages(page, projectId, name, [
     { name: 'one', command: 'echo stage-one' },
     { name: 'two', command: 'echo stage-two' },
     { name: 'three', command: 'exit 1' },
     { name: 'four', command: 'echo stage-four-not-run' },
   ])
-
-  const projectRow = page.getByRole('row', { name: new RegExp(name) })
-  await projectRow.getByRole('button', { name: '构建', exact: true }).click()
-  await expect(page).toHaveURL('/builds')
-  const buildRow = page.getByRole('row', { name: new RegExp(name) })
-  await buildRow.getByRole('link', { name: '#1' }).click()
-  await expect(page).toHaveURL(/\/builds\/[A-Za-z0-9_-]{16,64}$/)
+  await triggerAndOpenBuildFromProjectRow(page, name, projectId)
 
   await expect(page.getByTestId('build-status')).toHaveText('失败', { timeout: 20_000 })
   const stageRows = page.getByTestId('build-stage')

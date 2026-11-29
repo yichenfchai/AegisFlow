@@ -128,9 +128,9 @@ test('审查中心：发起、批准（带理由）、状态筛选与拒绝理�
   await page.getByLabel('项目名称').fill(projectName)
   await page.getByRole('button', { name: '创建项目', exact: true }).click()
   await expect(page).toHaveURL('/')
-  // 项目列表按名称升序分页（每页 20 条）：长期复用的 E2E 库中，本用例新建的
-  // 项目可能不在第一页（排序/分页是既有行为），因此不依赖列表行定位；创建成功
-  // 由 201 与随后通过 API 取到的 id 证明。
+  // 项目列表按名称升序分页（每页 12 条），这是既有产品行为而非回归：长期复用的
+  // E2E 库中本项目可能不在第 1 页，因此不依赖列表行/顺序。创建成功由真实向导
+  // 提交（回到列表）与随后 API 按唯一名称查到 id 共同证明；后续操作一律用 id。
   await expect(page.getByRole('heading', { level: 1, name: '项目' })).toBeVisible()
   const projectId = await page.evaluate(async (name) => {
     const { apiRequest } = await import('/src/stores/session.ts')
