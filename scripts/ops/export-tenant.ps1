@@ -10,21 +10,35 @@ single REPEATABLE READ, READ ONLY transaction, so all files come from one
 consistent snapshot even while other tenants keep working; stop writes to the
 exported tenant if you need a quiescent export for a migration rehearsal.
 
-Exported tables (foreign-key-safe order):
-  tenants, auth_users, auth_audit, projects, builds, build_log_events,
-  deployment_targets, reviews, review_external_results, review_notifications,
-  deployments, deployment_events, approvals, approval_notifications, scans,
-  security_events, knowledge_docs, secrets, project_policies, project_members.
+Exported tables (foreign-key-safe order, schema v25):
+  tenants, auth_users, auth_audit, projects, project_repo_credentials,
+  project_build_stages, project_artifact_paths, builds, build_log_events,
+  build_stages, build_artifacts, deployment_targets, reviews,
+  review_external_results, review_notifications, deployments, deployment_events,
+  approvals, approval_notifications, scans, security_events, knowledge_docs,
+  secrets, project_policies, project_members.
 
-project_members has no tenant_id in schema v19 (the tenant is implied by its
-project), but it is included so project membership survives a tenant move.
+The v21-v23 tables store no tenant_id: project_repo_credentials,
+project_build_stages and project_artifact_paths are scoped through their project
+row, build_stages and build_artifacts through their build row (like
+build_log_events and project_members). project_members is exported even though it
+has no tenant_id column so project membership survives a tenant move.
+deployments is exported with the v24 artifact snapshot columns, and
+project_repo_credentials with the v25 repo_url URL binding, through SELECT *.
+
+Importing a pre-v25 export into a v25+ database re-runs the v25 URL backfill for
+the imported credential rows (repo_url = projects.repo_url); an export made by a
+pre-v23 script is rejected because it would silently omit the new tables' rows.
 
 Deliberately excluded: auth_sessions, auth_refresh_tokens and
 oidc_login_states are short-lived session/one-time state; users sign in again
 after a tenant move. auth_users.password_hash is exported as the stored bcrypt
-hash (never plaintext). secrets.ciphertext and deployment_targets.secret_cipher
-are exported as the stored AES-256-GCM ciphertext: importing/decrypting them
-requires the same AEGIS_SECRET_KEY that sealed them.
+hash (never plaintext). secrets.ciphertext,
+deployment_targets.secret_cipher and project_repo_credentials.ciphertext are
+exported as the stored AES-256-GCM ciphertext: importing/decrypting them requires
+the same AEGIS_SECRET_KEY that sealed them. The build artifact FILES under
+AEGIS_ARTIFACT_DIR are not part of the export (only the build_artifacts rows):
+back them up separately or the imported rows will 404 on download.
 
 The password is never a parameter; use PGPASSWORD/PGPASSFILE/pgpass or a
 peer/trust connection.
@@ -122,8 +136,10 @@ function Invoke-ExportMain {
             -Sql 'SELECT COALESCE(MAX(version),0) FROM schema_migrations')
     if ($schemaLines.Count -ne 1) { throw "could not read schema_migrations from database '$Database'" }
     $schemaVersion = [int]$schemaLines[0]
-    if ($schemaVersion -lt 19) {
-        throw "database '$Database' is at schema version $schemaVersion; tenant export requires version 19 (multi-tenant business isolation). Run the server migrations first"
+    if ($schemaVersion -lt $script:OpsTenantExportMinimumSchemaVersion) {
+        throw ("database '$Database' is at schema version $schemaVersion; tenant export requires version " +
+            "$($script:OpsTenantExportMinimumSchemaVersion) or newer (the credential/stage/artifact tables were introduced in v21-v23). " +
+            'Start the current server once so it applies the migrations, then retry')
     }
 
     $tenantJson = @(Invoke-OpsPsqlQuery -PsqlPath $psql -Database $Database -DatabaseHost $DatabaseHost -Port $Port -UserName $User `
@@ -248,9 +264,11 @@ function Invoke-ExportMain {
             totalRows      = $totalRows
             excludedTables = @('auth_sessions', 'auth_refresh_tokens', 'oidc_login_states')
             notes          = @(
-                'secrets.ciphertext and deployment_targets.secret_cipher are sealed with AEGIS_SECRET_KEY: import/decryption requires the same key and, during a rotation, AEGIS_SECRET_KEY_PREVIOUS.',
+                'secrets.ciphertext, deployment_targets.secret_cipher and project_repo_credentials.ciphertext are sealed with AEGIS_SECRET_KEY: import/decryption requires the same key and, during a rotation, AEGIS_SECRET_KEY_PREVIOUS.',
                 'auth_users.password_hash is the stored bcrypt hash, never a plaintext password.',
                 'Import with import-tenant.ps1 into a database already migrated to at least schemaVersion; project_members is exported even though it has no tenant_id column.',
+                'The v21-v23 tables project_repo_credentials, project_build_stages, project_artifact_paths, build_stages and build_artifacts are included (scoped through their parent project/build); importing a pre-v25 export into v25+ backfills project_repo_credentials.repo_url from projects.repo_url.',
+                'Only build_artifacts rows are exported, not the artifact files under AEGIS_ARTIFACT_DIR; back those files up separately or downloads return 404 after import.',
                 'The .sha256 values cover the CSV files as exported; import-tenant.ps1 verifies them before writing anything.'
             )
         }

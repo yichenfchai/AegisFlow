@@ -16,8 +16,15 @@
 #   * Helper output is plain text on the host stream; callers own the exit code.
 
 $script:OpsUtf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$script:OpsToolVersion = '1.0.0'
+$script:OpsToolVersion = '1.1.0'
 $script:OpsPgCliFallbackDir = 'D:\AegisFlow-tools\pgsql\pgsql\bin'
+
+# First schema version that contains every table returned by
+# Get-OpsTenantTableDefinitions: v21 adds project_repo_credentials, v22 adds
+# project_build_stages/build_stages and v23 adds project_artifact_paths/
+# build_artifacts. export-tenant.ps1 and import-tenant.ps1 refuse older schemas
+# instead of silently omitting those rows from the tenant export.
+$script:OpsTenantExportMinimumSchemaVersion = 23
 
 function Write-OpsLog {
     param([string] $Message)
@@ -243,7 +250,20 @@ function Invoke-OpsPsqlQuery {
 
 # Returns the canonical tenant-scoped table list in foreign-key-safe import
 # order. ScopeSql contains a single {0} placeholder for the validated tenant id.
-# project_members has no tenant_id column in schema v19 (the tenant is implied by
+# The list covers every tenant-owned table through schema v25, including the
+# v21-v23 tables (project_repo_credentials, project_build_stages,
+# project_artifact_paths, build_stages, build_artifacts) plus the v24 deployment
+# artifact snapshot columns and the v25 project_repo_credentials.repo_url
+# column, both copied by "SELECT *". Keep this list in sync with every migration
+# that adds a tenant-owned table: export/import, row counts and -Force deletes
+# all derive from it.
+#
+# Tables without a tenant_id column are scoped through the parent row that
+# carries the tenant, exactly like build_log_events/deployment_events:
+#   * project_repo_credentials, project_build_stages and project_artifact_paths
+#     belong to one project (the parent project row carries the tenant);
+#   * build_stages and build_artifacts belong to one build.
+# project_members has no tenant_id column either (the tenant is implied by
 # projects), but it is exported/imported explicitly so project membership
 # survives a tenant move; without it private projects would lose their
 # maintainers/viewers.
@@ -253,8 +273,13 @@ function Get-OpsTenantTableDefinitions {
         [pscustomobject]@{ Name = 'auth_users'; ScopeSql = "SELECT * FROM auth_users WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'auth_audit'; ScopeSql = "SELECT * FROM auth_audit WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'projects'; ScopeSql = "SELECT * FROM projects WHERE tenant_id = '{0}'"; OrderBy = 'id' },
+        [pscustomobject]@{ Name = 'project_repo_credentials'; ScopeSql = "SELECT * FROM project_repo_credentials WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id' },
+        [pscustomobject]@{ Name = 'project_build_stages'; ScopeSql = "SELECT * FROM project_build_stages WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id, position' },
+        [pscustomobject]@{ Name = 'project_artifact_paths'; ScopeSql = "SELECT * FROM project_artifact_paths WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id, position' },
         [pscustomobject]@{ Name = 'builds'; ScopeSql = "SELECT * FROM builds WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'build_log_events'; ScopeSql = "SELECT e.* FROM build_log_events e JOIN builds b ON b.id = e.build_id WHERE b.tenant_id = '{0}'"; OrderBy = 'e.id' },
+        [pscustomobject]@{ Name = 'build_stages'; ScopeSql = "SELECT * FROM build_stages WHERE build_id IN (SELECT id FROM builds WHERE tenant_id = '{0}')"; OrderBy = 'build_id, position' },
+        [pscustomobject]@{ Name = 'build_artifacts'; ScopeSql = "SELECT * FROM build_artifacts WHERE build_id IN (SELECT id FROM builds WHERE tenant_id = '{0}')"; OrderBy = 'build_id, created_at, id' },
         [pscustomobject]@{ Name = 'deployment_targets'; ScopeSql = "SELECT * FROM deployment_targets WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'reviews'; ScopeSql = "SELECT * FROM reviews WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'review_external_results'; ScopeSql = "SELECT * FROM review_external_results WHERE tenant_id = '{0}'"; OrderBy = 'id' },
@@ -322,11 +347,14 @@ function Get-OpsTenantScopeSql {
 }
 
 # Delete statements that remove every tenant-owned row before a -Force import.
-# Order is child-first so ON DELETE RESTRICT foreign keys never block the pass,
-# and the final "DELETE FROM tenants" acts as a safety net: if any tenant-owned
-# row was missed the whole import transaction fails instead of committing a
-# partial replacement. -TenantId here is the id of the tenant row that already
-# exists in the target database.
+# Order is child-first so foreign keys never block the pass, including the
+# v21-v25 tables: deployments.artifact_id references build_artifacts(id), so
+# deployments are deleted before build_artifacts; build_stages/build_artifacts
+# reference builds; project_repo_credentials/project_build_stages/
+# project_artifact_paths reference projects. The final "DELETE FROM tenants"
+# acts as a safety net: if any tenant-owned row was missed the whole import
+# transaction fails instead of committing a partial replacement. -TenantId here
+# is the id of the tenant row that already exists in the target database.
 function Get-OpsTenantDeleteStatements {
     param([Parameter(Mandatory = $true)] [string] $TenantId)
     Assert-OpsTenantId -TenantId $TenantId
@@ -338,12 +366,17 @@ function Get-OpsTenantDeleteStatements {
         "DELETE FROM approval_notifications WHERE tenant_id = '$id'",
         "DELETE FROM approvals WHERE tenant_id = '$id'",
         "DELETE FROM deployments WHERE tenant_id = '$id'",
+        "DELETE FROM build_artifacts a USING builds b WHERE a.build_id = b.id AND b.tenant_id = '$id'",
+        "DELETE FROM build_stages s USING builds b WHERE s.build_id = b.id AND b.tenant_id = '$id'",
         "DELETE FROM review_external_results WHERE tenant_id = '$id'",
         "DELETE FROM review_notifications WHERE tenant_id = '$id'",
         "DELETE FROM reviews WHERE tenant_id = '$id'",
         "DELETE FROM scans WHERE tenant_id = '$id'",
         "DELETE FROM project_policies WHERE tenant_id = '$id'",
         "DELETE FROM builds WHERE tenant_id = '$id'",
+        "DELETE FROM project_artifact_paths pa USING projects p WHERE pa.project_id = p.id AND p.tenant_id = '$id'",
+        "DELETE FROM project_build_stages ps USING projects p WHERE ps.project_id = p.id AND p.tenant_id = '$id'",
+        "DELETE FROM project_repo_credentials c USING projects p WHERE c.project_id = p.id AND p.tenant_id = '$id'",
         "DELETE FROM deployment_targets WHERE tenant_id = '$id'",
         "DELETE FROM secrets WHERE tenant_id = '$id'",
         "DELETE FROM knowledge_docs WHERE tenant_id = '$id'",
@@ -360,7 +393,10 @@ function Get-OpsTenantDeleteStatements {
 
 # Identity columns that must keep increasing after an import. A tenant export
 # copies explicit build_log_events/deployment_events ids; the target sequence has
-# to be moved past every existing id or the next insert would collide.
+# to be moved past every existing id or the next insert would collide. The
+# v21-v25 tables need no sequence repair: build_artifacts.id is an
+# application-assigned text primary key and the other new tables use composite
+# text/integer primary keys, so no GENERATED identity/sequence is involved.
 function Get-OpsIdentityTableNames {
     return @('build_log_events', 'deployment_events')
 }

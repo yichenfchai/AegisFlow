@@ -12,7 +12,7 @@
 | `restore-postgres.ps1` | 恢复整库备份到新/重建的数据库并校验 schema 与行数 | `-DumpFile`（必填）、`-TargetDatabase`（必填）、`-Host`、`-Port`、`-User`、`-Force` | 0 成功；非 0 失败 |
 | `export-tenant.ps1` | 导出一个租户到 CSV + manifest + README | `-TenantSlug`（必填）、`-Database`（必填）、`-Host`、`-Port`、`-User`、`-OutputDir` | 0 成功；非 0 失败 |
 | `import-tenant.ps1` | 单事务导入一个租户导出包 | `-TenantDir`（必填）、`-Database`（必填）、`-Host`、`-Port`、`-User`、`-Force`、`-AllowNewerSchema` | 0 成功；非 0 失败 |
-| `verify-schema.ps1` | 只读校验 schema 版本（**仅 v19+**）、租户隔离列/外键/索引与行数摘要 | `-Database`（必填）、`-Host`、`-Port`、`-User`、`-ExpectedVersion` | 0 全部通过；1 有失败项；2 跳过（schema < v19，不是失败） |
+| `verify-schema.ps1` | 只读、**版本感知**校验 schema：v19 基线（租户隔离列/外键/索引与行数摘要） + schema >= 24 时追加 v21–v24 新表/列/约束/索引 + schema >= 25 时追加 `project_repo_credentials.repo_url` | `-Database`（必填）、`-Host`、`-Port`、`-User`、`-ExpectedVersion` | 0 全部适用检查通过（v21–v24 已校验）；1 有失败项（含 `-ExpectedVersion` 高于检测版本）；2 仅校验 v19 基线（版本 19–23 或 `-ExpectedVersion < 24`；不是失败） |
 | `generate-load.ps1` | 在一次性空业务库生成 GB 级合成负载数据（项目/构建/日志/审计/审查/扫描） | `-Database`（必填）、`-Host`、`-Port`、`-User`、`-Projects`、`-BuildsPerProject`、`-LogEventsPerBuild`、`-AuditEvents`、`-MessageBytes`、`-SkipAnalyze`、`-Force`、`-PsqlPath` | 0 成功；非 0 失败 |
 | `benchmark.ps1` | 实测库/表/索引体积、备份、恢复+verify-schema、ANALYZE、代表性查询 EXPLAIN 基准、租户导出耗时与可选 API 延迟，输出 JSON + Markdown | `-Database`（必填）、`-OutputDir`、`-RunLabel`、`-SkipBackupRestore`、`-SkipTenantExport`、`-SkipQueryBench`、`-SkipServerBench`、`-SkipRestoreCleanup`、`-RestoreDatabase`、`-ServerExecutable`、`-ServerDatabaseUrl`、`-AdminUsername`、`-AdminPassword`、`-ServerPort`、`-ApiRequestCount` | 0 成功；非 0 失败 |
 
@@ -36,9 +36,9 @@
   生产建议由密钥注入工具临时设置 `PGPASSWORD`，不要写进脚本、命令历史或工单。
 - **主机/端口/用户**：默认 `-Host 127.0.0.1 -Port 5433 -User postgres`（本仓库本地演练环境）。生产显式传 `-Host`/`-Port`/`-User`。可用 `-SslMode require|verify-ca|verify-full` 开启 TLS（不传时沿用环境里的 `PGSSLMODE`）。
 - **数据库权限**：备份账号至少对所有表有 `SELECT`（建议独立只读账号）；恢复/创建库需要 `CREATEDB`；租户导入需要目标库写权限与建临时表权限。`cmd/tenant`/`cmd/rekey` 复用 `AEGIS_DATABASE_URL`。
-- **负载/基准数据库**：`generate-load.ps1` 只接受已完成迁移（schema >= 19，当前 v20）且已有 bootstrap 管理员的**一次性空业务库**（推荐 `aegis_load`）；`benchmark.ps1` 对该库做只读查询与 `ANALYZE`，并需要 `CREATEDB` 创建/删除 `aegis_bench_restore`。GB 级演练至少预留“数据库体积（约 1.5–2 GB）+ dump（约 0.6–1 GB）+ 恢复副本（与数据库同量级）+ 租户导出 CSV（与日志体积同量级）”的磁盘空间，并确认没有其他进程在写该库。
-- **schema 版本**：租户导出/导入与多租户校验要求 schema v19（阶段 F2）；`verify-schema.ps1` 的 48 项检查只描述 v19+ 结构，v18 基线会打印 `[SKIP]` 并以退出码 2 结束（见第 5 节）。目标库必须**先由 server 启动完成迁移**；导入脚本不会执行迁移。
-- **密钥**：`secrets.ciphertext` 与 `deployment_targets.secret_cipher` 由 `AEGIS_SECRET_KEY` 密封（轮换期还可能需要 `AEGIS_SECRET_KEY_PREVIOUS`）。备份/导出前确认密钥已单独备份，恢复/导入后使用同一密钥。
+- **负载/基准数据库**：`generate-load.ps1` 只接受已完成迁移（schema 为当前发布版本，当前 v25）且已有 bootstrap 管理员的**一次性空业务库**（推荐 `aegis_load`）；`benchmark.ps1` 对该库做只读查询与 `ANALYZE`，并需要 `CREATEDB` 创建/删除 `aegis_bench_restore`。GB 级演练至少预留“数据库体积（约 1.5–2 GB）+ dump（约 0.6–1 GB）+ 恢复副本（与数据库同量级）+ 租户导出 CSV（与日志体积同量级）”的磁盘空间，并确认没有其他进程在写该库。
+- **schema 版本**：租户导出/导入要求 **schema >= 23**（v21–v23 引入 5 张租户业务表；当前发布 v25），更旧的库必须先用当前 server 启动完成迁移；导入脚本本身不执行迁移。`verify-schema.ps1` 是版本感知的：v19 基线 + schema >= 24 时追加 v21–v24 结构 + schema >= 25 时追加 `repo_url`；版本 19–23（或 `-ExpectedVersion < 24`）只校验 v19 基线并明确提示 `[SKIP]`、以退出码 2 结束，`-ExpectedVersion` 高于检测版本则退出码 1（见第 5 节）。
+- **密钥**：`secrets.ciphertext`、`deployment_targets.secret_cipher` 与 `project_repo_credentials.ciphertext` 由 `AEGIS_SECRET_KEY` 密封（轮换期还可能需要 `AEGIS_SECRET_KEY_PREVIOUS`）。备份/导出前确认密钥已单独备份，恢复/导入后使用同一密钥。
 
 ## 用法
 
@@ -106,7 +106,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/export-tenan
   -TenantSlug acme -Database aegisflow -Host db.internal -Port 5432 -User aegis_backup -OutputDir D:\tenant-moves
 ```
 
-- 按 `slug` 解析租户，在**单个 `REPEATABLE READ READ ONLY` 快照**中导出 20 张表：`tenants`（仅该行）、`auth_users`、`auth_audit`、14 张业务表、`build_log_events` / `deployment_events`（按父表 join 租户）与 `project_members`（无 `tenant_id`，通过项目归属；不导出会丢失私有项目成员）。
+- 按 `slug` 解析租户，在**单个 `REPEATABLE READ READ ONLY` 快照**中按外键安全顺序导出 **25 张表**：`tenants`（仅该行）→ `auth_users` → `auth_audit` → `projects` → `project_repo_credentials` → `project_build_stages` → `project_artifact_paths` → `builds` → `build_log_events` → `build_stages` → `build_artifacts` → `deployment_targets` → `reviews` → `review_external_results` → `review_notifications` → `deployments` → `deployment_events` → `approvals` → `approval_notifications` → `scans` → `security_events` → `knowledge_docs` → `secrets` → `project_policies` → `project_members`。
+- 无独立 `tenant_id` 的表通过父行归属租户：`project_repo_credentials`/`project_build_stages`/`project_artifact_paths` 经 `projects`，`build_stages`/`build_artifacts` 经 `builds`，`build_log_events`/`deployment_events` 经各自父表，`project_members` 经项目归属（不导出会丢失私有项目成员）。
+- **schema 版本**：导出要求源库 **schema >= 23**（v21–v23 引入 5 张新表；当前发布 v25）；更旧的库先由当前 server 启动完成迁移，否则脚本直接拒绝（不会生成静默缺表的导出包）。
+- **产物文件不在导出包内**：只导出 `build_artifacts` 数据库行，`AEGIS_ARTIFACT_DIR` 下的产物文件需另行备份/同步；只恢复数据库行时产物下载返回 404。部署记录的产物关联快照（`deployments.artifact_*`）随行导出。
 - 刻意排除短期状态：`auth_sessions`、`auth_refresh_tokens`、`oidc_login_states`（迁移后用户重新登录）。
 - 产物目录：
 
@@ -118,7 +121,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/export-tenan
   ```
 
 - 导出目录已存在时拒绝覆盖；中途失败会删除半成品目录。
-- `secrets.ciphertext`、`deployment_targets.secret_cipher` 是**密文**，不是明文；`auth_users.password_hash` 是 bcrypt 哈希，不含明文口令、令牌或 Cookie。导出包泄漏等价于数据库泄漏。
+- `secrets.ciphertext`、`deployment_targets.secret_cipher` 与 `project_repo_credentials.ciphertext` 是**密文**，不是明文；仓库凭据还带 v25 `repo_url`（凭据保存时的项目仓库地址，worker 只在构建快照 URL 与之一致时使用）；`auth_users.password_hash` 是 bcrypt 哈希，不含明文口令、令牌或 Cookie。导出包泄漏等价于数据库泄漏。
 - 如果需要在迁移切换时得到"安静"快照（避免导出瞬间仍有部署/审批写入），请安排停写窗口；普通导出本身是快照一致的。
 
 ### 4. 租户级导入
@@ -151,32 +154,52 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/import-tenan
 
 校验与安全语义：
 
-1. 读取 `manifest.json`：格式/格式版本、租户 id/slug、表清单、列顺序、逐文件 SHA-256 与表头均必须在写入前通过。
-2. 目标库 `schema_migrations` 必须 **>= 导出包 schemaVersion**；更高时要求显式 `-AllowNewerSchema`（先确认新迁移是加法）。
-3. 目标库已有同 slug（或同 tenant id）租户时默认拒绝；`-Force` 在**同一事务**内先删除该租户的全部数据（子表优先，最后删 tenants 行，外键 RESTRICT 兜底）再导入，绝不隐式覆盖其他租户。全新迁移库导入默认租户即属此类（seed 默认租户已存在），首次必须 `-Force`，见上文说明。
-4. 全部 `\copy`、序列修复与行数校验在**一个事务**内：任一行数/表头/schema 不匹配即整体回滚，目标库保持原样。
+1. 读取 `manifest.json`：格式/格式版本、租户 id/slug、**25 张表**清单、列顺序、逐文件 SHA-256 与表头均必须在写入前通过；清单缺表（例如旧脚本导出的 20 表包）直接拒绝，不会静默漏数据。
+2. 目标库 `schema_migrations` 必须 **>= 导出包 schemaVersion**；更高时要求显式 `-AllowNewerSchema`（先确认新迁移是加法）。把 **pre-v25 导出包**（`project_repo_credentials` 无 `repo_url` 列）导入 v25+ 目标库时，导入事务会执行与 v25 迁移相同的回填 `repo_url = projects.repo_url`，避免凭据绑定为空导致构建 fail-closed；manifest 早于 v23 的旧包（只有 20 张 v19 表）仍会被拒绝。
+3. 目标库已有同 slug（或同 tenant id）租户时默认拒绝；`-Force` 在**同一事务**内先删除该租户的全部数据再导入，绝不隐式覆盖其他租户。删除顺序为子表优先且覆盖 v21–v25 新表：`deployments` → `build_artifacts`/`build_stages`/`build_log_events` → `builds` → `project_artifact_paths`/`project_build_stages`/`project_repo_credentials` → `projects` → `tenants`（先删 `deployments` 避免 `artifact_id` 外键，最后删 `tenants` 由外键 RESTRICT 兜底）。全新迁移库导入默认租户即属此类（seed 默认租户已存在），首次必须 `-Force`，见上文说明。
+4. 全部 `\copy`、序列修复与行数校验在**一个事务**内：任一行数/表头/schema 不匹配即整体回滚，目标库保持原样。序列修复只针对 `build_log_events`/`deployment_events` 两张 identity 表；v21–v25 新表使用应用生成的 text 主键（`build_artifacts.id`）或复合主键，无需序列修复。
 5. 导入完成后逐表打印行数并与 manifest 比对；失败则数据库无变化。
 6. 目标库必须已经迁移且 `AEGIS_DEFAULT_TENANT_SLUG` 指向的租户仍存在（服务器启动会校验默认租户，导入不会自动创建）。
+7. **产物文件不随导出包迁移**：只导入 `build_artifacts` 行，`AEGIS_ARTIFACT_DIR` 下的文件需单独恢复，否则下载 404；部署记录的产物快照随行导入。
 
 ### 5. schema 校验
 
 ```powershell
+# 当前发布 schema v25：完整校验 v19 基线 + v21-v24 + v25（107 项）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/verify-schema.ps1 `
-  -Database aegisflow_restore_drill -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 19
+  -Database aegisflow -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 25
+
+# 恢复演练/巡检也可以省略 -ExpectedVersion：校验数据库自身版本应具备的结构
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/verify-schema.ps1 `
+  -Database aegisflow -Host db.internal -Port 5432 -User aegis_backup
 ```
 
-只读检查并以 `[PASS]`/`[FAIL]` 输出：
+只读检查并以 `[PASS]`/`[FAIL]` 输出（**版本感知**）：
 
-- `schema_migrations` 存在、版本从 1 连续、可选 `-ExpectedVersion` 匹配；
-- `tenants` 存在且至少一行（并打印各租户 slug/status/用户数）；
-- 24 张 schema-v19 表齐全；
-- 14 张业务表的 `tenant_id` 为 `NOT NULL text` 且有指向 `tenants(id)` 的外键；`auth_users`/`auth_sessions`/`auth_audit` 同样 NOT NULL 外键，`oidc_login_states` 为可空外键；
-- 5 个代表性唯一索引存在且唯一（如 `projects_tenant_name_lower_idx`、`secrets_tenant_name_key`）；
-- 全部表行数摘要。
+- **v19 基线（schema >= 19）**：
+  - `schema_migrations` 存在、版本从 1 连续、可选 `-ExpectedVersion` 匹配；
+  - `tenants` 存在且至少一行（并打印各租户 slug/status/用户数）；
+  - 24 张 schema-v19 表齐全；
+  - 14 张业务表的 `tenant_id` 为 `NOT NULL text` 且有指向 `tenants(id)` 的外键；`auth_users`/`auth_sessions`/`auth_audit` 同样 NOT NULL 外键，`oidc_login_states` 为可空外键；
+  - 5 个代表性唯一索引存在且唯一（如 `projects_tenant_name_lower_idx`、`secrets_tenant_name_key`）；
+  - 全部表行数摘要。
+- **schema >= 24 追加 v21–v24 结构**：5 张新表（`project_repo_credentials`/`project_build_stages`/`build_stages`/`project_artifact_paths`/`build_artifacts`）存在、关键列类型/可空性、主键与 UNIQUE、`ON DELETE CASCADE` 外键、`build_stages.status` 与 `project_repo_credentials.kind` 的 CHECK；`deployments` 的 5 个 `artifact_*` 列、`artifact_id` 外键 `ON DELETE SET NULL`、`build_artifacts_build_idx` 与部分索引 `deployments_artifact_idx`；行数摘要同时包含 5 张新表。
+- **schema >= 25 追加 v25 结构**：`project_repo_credentials.repo_url` 为 `NOT NULL text`。
 
-任何 `[FAIL]` 都会汇总并以非 0 退出。适合在迁移后、恢复后、导入后以及日常巡检中运行。
+任何 `[FAIL]` 都会汇总并以非 0 退出。适合在迁移后、恢复后、导入后以及日常巡检中运行。带 `-ExpectedVersion 25` 时 v25 库共 **107 项**（48 项 v19 基线 + 58 项 v21–v24 + 1 项 v25）。
 
-**适用范围（v19+）**：上述 48 项检查描述的是 v19 结构。脚本会先读取 `schema_migrations` 最大版本：若数据库版本（或显式传入的 `-ExpectedVersion`）低于 19，脚本打印 `[SKIP] verify-schema supports schema >= 19; for a v18 baseline use the psql checks documented in scripts/ops/README.md` 并以**退出码 2** 结束——这不是数据库故障，而是 v18 基线不适用 v19 结构检查。升级前记录 v18 基线请用下面的 psql 检查，升级到 v19 后再用本脚本验证（`-ExpectedVersion 19` 应为 48/48 PASS）。
+**版本感知与退出码（当前发布 v25）**：
+
+| 检测/期望版本 | 结构检查范围 | 退出码 |
+| --- | --- | --- |
+| >= 25 | v19 基线 + v21–v24 + v25（**完整**，升级校验门用这个） | 0 全 PASS；1 有失败 |
+| 24 | v19 基线 + v21–v24；明确提示 v25 检查已跳过 | 0 全 PASS；1 有失败 |
+| 19–23 | **仅 v19 基线**，输出 `[SKIP] verified schema version N is below v24 ... v21-v25 tables/columns were NOT verified` | 2（仅部分校验，不是数据库故障） |
+| < 19 | 仅 `[SKIP] verify-schema supports schema >= 19; ...`，v18 基线用下面的 psql 检查 | 2 |
+| `-ExpectedVersion` > 检测版本 | 版本门禁检查 FAIL（`older than the requested -ExpectedVersion N`） | 1 |
+| `-ExpectedVersion < 24`（数据库 >= 24） | 跳过 v21–v24/v25 检查；版本不匹配同时 FAIL（`schema version is N (expected M)`） | 1 |
+
+因此升级/恢复后的校验门必须用 `-ExpectedVersion 25` 并确认退出码 0；v19–v23 库上脚本会明确说明只校验了 v19 基线，**不会**再虚假宣称当前版本通过。脚本头注释与 `-ExpectedVersion` 参数说明包含同样的语义。
 
 **v18 基线检查（升级前记录，使用 psql）**：
 
@@ -207,7 +230,7 @@ $psql = 'D:\AegisFlow-tools\pgsql\pgsql\bin\psql.exe'   # 或 PATH/安装位置�
 
 **目标库要求（脚本会拒绝不满足的库）**：
 
-1. 先由**同版本 server** 启动一次完成迁移（当前 schema v20），并创建 bootstrap 管理员（`AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD`，见 [backend/README.md](../../backend/README.md)）；生成的数据用该管理员的 `id`/`tenant_id` 作为 owner 与租户。
+1. 先由**同版本 server** 启动一次完成迁移（当前 schema v25），并创建 bootstrap 管理员（`AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD`，见 [backend/README.md](../../backend/README.md)）；生成的数据用该管理员的 `id`/`tenant_id` 作为 owner 与租户。
 2. 业务表必须为空（projects/builds/build_log_events/auth_audit/deployments/approvals/reviews/scans/... 共 16 张表，脚本逐表计数）；非空默认拒绝。
 3. 库名：`postgres`/`template0`/`template1`/`aegis_test`/`aegis_e2e`/`aegisflow` 一律拒绝；其他名称必须带 `aegis_load` 前缀，否则需要显式 `-Force`。
 
@@ -273,7 +296,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/benchmark.ps
 #    ...\explain\*.txt  ...\logs\*.log
 ```
 
-**本机实测参考（2026-11-29，1.52 GB 库）**：全流程 **85.4 s**；备份 40.4 s（dump 623.63 MiB、SHA-256 已记录、归档 24 表/165 TOC）、恢复 23.24 s + verify-schema 48/48 PASS 2.03 s、`ANALYZE` 2.90 s、租户导出 9.10 s（1.17 GiB、22 文件、221 万行）、查询中位耗时 0.02–5.3 ms、API p50 `/projects` 1.53 ms、`/builds` 3.52 ms、`/audit` 39.78 ms（默认无筛选的审计列表，被全量 `COUNT(*)` 主导）。逐项数字、EXPLAIN 观察与容量建议见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」。
+**本机实测参考（2026-11-29，1.52 GB 库）**：全流程 **85.4 s**；备份 40.4 s（dump 623.63 MiB、SHA-256 已记录、归档 24 表/165 TOC）、恢复 23.24 s + verify-schema 48/48 PASS 2.03 s、`ANALYZE` 2.90 s、租户导出 9.10 s（1.17 GiB、22 文件、221 万行）、查询中位耗时 0.02–5.3 ms、API p50 `/projects` 1.53 ms、`/builds` 3.52 ms、`/audit` 39.78 ms（默认无筛选的审计列表，被全量 `COUNT(*)` 主导）。逐项数字、EXPLAIN 观察与容量建议见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」。以上为当时 main（schema v20）的历史测量；当前发布 schema 为 v25，租户导出为 25 张表，`verify-schema -ExpectedVersion 25` 在 v25 库上校验 107 项。
 
 **安全与清理**：
 
@@ -284,22 +307,24 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/benchmark.ps
 
 ### 负载/基准演练顺序（建议）
 
-1. 建一次性库并启动一次当前版本 server：确认 `schema_migrations` 到 v20、bootstrap 管理员存在，然后停止进程。
+1. 建一次性库并启动一次当前版本 server：确认 `schema_migrations` 到 v25、bootstrap 管理员存在，然后停止进程。
 2. 小规模试跑（约 200 MB）验证脚本、磁盘与清理逻辑；`-Force` 复用同一库。
 3. 按目标体积生成（本批 20×500×200×560 B ≈ 1.52 GB，77 s）。
 4. 跑 `benchmark.ps1` 全流程（本机 85 s），检查 `benchmark-results.md/json`、`explain/` 与日志。
 5. 记录数字到内部报告（`reports/` 不入库），清理一次性库/备份/导出目录。
 
-## 演练执行顺序（建议，与 v18→v19 全停窗口流程一致）
+## 演练执行顺序（建议，覆盖 v18→v19 全停窗口与当前 v19→v25 纯加法升级）
 
-> **v18→v19 必须是全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列，迁移完成后仍运行的旧副本写入会失败；旧二进制看到 schema 19 会拒绝启动（`unsupported schema migration version 19`，exit 1）。因此升级与回滚演练都按“全停”设计，不要演练“先起新副本/逐副本滚动”。
+> **v18→v19 必须是全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列，迁移完成后仍运行的旧副本写入会失败；旧二进制看到 schema 19 会拒绝启动（`unsupported schema migration version 19`，exit 1）。因此 v18→v19 升级与回滚演练都按“全停”设计，不要演练“先起新副本/逐副本滚动”。
+>
+> **当前发布 schema 为 v25。** v19→v20 … v24→v25 是纯加法链，代码层面可逐副本替换，但迁移启动时 `dbmigrate.Apply` 在**同一事务**内应用全部待执行版本并持锁到提交（`deployments` ACCESS EXCLUSIVE、`projects`/`builds` SHARE ROW EXCLUSIVE；非并发索引 1M 行实测约 375 ms，见 [deploy/README.md](../../deploy/README.md) 的「迁移锁窗口」）。演练时按目标库 `deployments` 行数评估窗口、确认无长事务，迁移窗口内不要重启旧副本（账本更高会拒绝启动，实测 exit 1）；已应用迁移后回滚只能恢复备份 + 旧二进制，没有「只回退代码」。
 
 1. 记录版本与配置：`cmd/tenant list`、`SELECT max(version) FROM schema_migrations`、`AEGIS_SECRET_KEY` 指纹（只记录哈希前的标识，不要记录密钥本身）；v18 基线另用第 5 节 psql 检查记录（14 张业务表 `tenant_id` 应返回 0 行）。
 2. 全库备份并保留 `.sha256`；`backup-postgres.ps1` 输出中的 SHA-256 写入演练记录，`pg_restore --list` 校验失败不得继续。
-3. **升级演练（隔离库/预发，全停）**：网关摘流 → 停掉**全部**旧副本与 worker（确认无旧进程在写库）→ 起**单个** v19 实例完成迁移并等 `/readyz` 200 → `verify-schema.ps1 -ExpectedVersion 19`（48/48 PASS）→ 冒烟（`/healthz`、管理员/租户登录、列表、跨租户 404）→ 再起其余副本恢复流量。**不要**先起新副本或逐副本滚动。
-4. **回滚演练（同样全停）**：停全部副本 → `restore-postgres.ps1` 把升级前 dump 恢复到新库（脚本会打印恢复库的 `schema version X / 表数 N/N / 行数摘要`；恢复 v18 dump 时会提示版本低于 v19 并继续，属合法回滚路径）→ 用旧 v18 二进制指向恢复库完成 `/readyz` + 登录 + 项目列表冒烟。恢复库是 v18 时 `verify-schema` 会 `[SKIP]`/exit 2，用第 5 节 psql 基线检查代替，不要当成失败。
+3. **升级演练（隔离库/预发）**：网关摘流 → 若从 v18 起跳（含 v19 全停变更）先停掉**全部**旧副本与 worker（确认无旧进程在写库）→ 起**单个**目标版本（当前 v25）实例完成迁移并等 `/readyz` 200 → `verify-schema.ps1 -ExpectedVersion 25`（107 项全 PASS、退出码 0；若演练库低于 v24 会退出码 2，只代表 v19 基线通过，不能当作当前版本校验门）→ 冒烟（`/healthz`、管理员/租户登录、列表、跨租户 404）→ 再起其余副本恢复流量。v19→v25 可逐副本替换，但迁移启动时同一事务持锁（大表安排低峰/维护窗口），迁移窗口内不要重启旧副本；v18→v19 **不要**先起新副本或逐副本滚动。
+4. **回滚演练（v18→v19 同样全停）**：停全部副本 → `restore-postgres.ps1` 把升级前 dump 恢复到新库（脚本会打印恢复库的 `schema version X / 表数 N/N / 行数摘要`；恢复 v18 dump 时会提示版本低于 v19 并继续，属合法回滚路径）→ 用旧 v18 二进制指向恢复库完成 `/readyz` + 登录 + 项目列表冒烟。恢复库是 v18 时 `verify-schema` 会 `[SKIP]`/exit 2，用第 5 节 psql 基线检查代替，不要当成失败。**没有「只回退代码」**：旧二进制看到更高账本会 exit 1，运行中的旧副本可继续服务但不得重启。
 5. 密文可解性冒烟：按第 2 节“rekey：轮换用法与恢复库可解性冒烟”做**轮换模拟**（新随机钥当 `AEGIS_SECRET_KEY`、备份时点钥当 `AEGIS_SECRET_KEY_PREVIOUS`），默认 dry run 要求 `failed=0`；不要单钥跑 `cmd/rekey`，也不要对恢复库加 `-apply`。
-6. 租户迁移演练：`export-tenant.ps1` → 在另一个已迁移到 v19 的临时库 `import-tenant.ps1`（**默认租户首次导入必须 `-Force`**，见第 4 节）→ `verify-schema.ps1 -ExpectedVersion 19` → 逐表行数/关键数据与源库比对 → 临时实例按 `tenantSlug` 登录该租户验证。
+6. 租户迁移演练：`export-tenant.ps1`（当前 25 张表 + manifest）→ 在另一个已迁移到 v25（或 >= 导出版本）的临时库 `import-tenant.ps1`（**默认租户首次导入必须 `-Force`**，见第 4 节）→ `verify-schema.ps1 -ExpectedVersion 25`（107 项全 PASS）→ 逐表行数/关键数据与源库比对（必须覆盖 v21–v25 新表：凭据密文字节与 `repo_url`、阶段 position/status、产物行、部署产物快照）→ 临时实例按 `tenantSlug` 登录该租户验证。
 7. 记录：时间、版本、备份哈希、恢复/导入行数、校验结果、RTO/RPO 实测、负责人；模板见 [deploy/README.md](../../deploy/README.md) 的「生产化运维」章节。
 8. 清理临时库/实例与本地导出目录，确认未改动生产库。
 
@@ -331,10 +356,13 @@ tenant-*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]
 | --- | --- |
 | `pg_dump/psql/pg_restore not found` | 安装 PostgreSQL 客户端，或设置 `AEGIS_*_PATH`，或传 `-PgDumpPath`/`-PsqlPath`/`-PgRestorePath`。 |
 | `psql exited with code 2` 且提示 `fe_sendauth: no password supplied` | 当前进程没有 `PGPASSWORD`/pgpass 且服务器要求口令；设置后重试（脚本不会提示输入）。 |
-| `database schema is at version X but export needs v19` | 先用新版本 server 启动目标库完成迁移；不要用脚本手工改 `schema_migrations`。 |
+| `database ... is at schema version X; tenant export requires version 23 or newer` | 租户导出要求 schema >= 23（当前发布 v25）；先用当前 server 启动目标库完成迁移；不要用脚本手工改 `schema_migrations`。 |
 | `target database ... already exists; refusing ... without -Force` | 换一个新库名做演练；只有确认目标可丢弃时才用 `-Force`。 |
 | `target database ... already contains tenant ...` | 目标库已有同 slug/同 id 租户；确认要替换时用 `-Force`，否则先清理目标或换库。**全新迁移库的 seed 默认租户是常见情况**：首次导入默认租户必须 `-Force`（只替换该租户），见第 4 节。 |
-| `[SKIP] verify-schema supports schema >= 19; ...`（退出码 2） | 数据库或 `-ExpectedVersion` 低于 v19（例如升级前 v18 基线）；这不是失败。用第 5 节 psql 基线检查；升级到 v19 后再运行 `verify-schema -ExpectedVersion 19`。 |
+| `[SKIP] verify-schema supports schema >= 19; ...`（退出码 2） | 检测版本或 `-ExpectedVersion` 低于 v19（例如升级前 v18 基线）；这不是失败。用第 5 节 psql 基线检查；升级后再运行 `verify-schema -ExpectedVersion 25`。 |
+| `[SKIP] verified schema version N is below v24: ...`（退出码 2） | 数据库只到 v19–v23（或 `-ExpectedVersion < 24`）：只校验了 v19 基线，v21–v25 结构**未校验**。这不是当前发布版本的校验门；升级到 v25 后重跑 `-ExpectedVersion 25`。 |
+| `database schema version is N, older than the requested -ExpectedVersion M`（退出码 1） | 数据库未迁移到期望版本：先由当前 server 启动完成迁移再重试；`-ExpectedVersion` 表示必须精确达到的版本。 |
+| `manifest schemaVersion N is older than v23` / `manifest.json is incomplete; missing tables: ...` | 导出包由旧脚本生成或缺表（旧脚本只导 20 张 v19 表，会漏 v21+ 数据）；用当前 `export-tenant.ps1` 从已迁移源库重新导出，不要导入旧包。 |
 | `SHA-256 mismatch` | 备份/导出包损坏或被修改；不要继续恢复/导入，回到备份源重新获取。 |
 | `generate-load.ps1` 报 `already contains business rows (...)` | 目标库不是空业务库；换一个全新迁移库；确认该库可丢弃后加 `-Force`（只删除本脚本 `load-` 标记的行，仍有其他业务行会再次失败）。 |
 | `generate-load.ps1` 报 `no administrator account exists` | 先启动一次同版本 server 完成迁移与 bootstrap 管理员（`AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD`），再重试。 |
@@ -347,4 +375,4 @@ tenant-*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]
 
 ## 与升级/回滚的关系
 
-`deploy/README.md` 的「生产化运维（升级/回滚/备份/租户级迁移）」是这些脚本的流程上下文：schema v19 起迁移只向前、不提供 down migration，**回滚 = 恢复升级前备份 + 旧二进制**。并且 v18→v19（以及任何新增 NOT NULL 列并回填收紧的迁移）要求**全停窗口**：旧代码写入不兼容，旧二进制看到 schema 19 会拒绝启动，**不能滚动升级**。升级前必须先用本目录的 `backup-postgres.ps1` 备份，并记录当前 schema 版本与结构基线：v19+ 用 `verify-schema.ps1`，v18 基线用第 5 节 psql 检查（`verify-schema` 对 v18 会 `[SKIP]`/exit 2）。恢复演练与租户迁移演练都应在隔离库中进行，不接触生产凭据。GB 级容量/性能基线（数据规模、备份/恢复/导出耗时、查询延迟、RTO 与保留建议）见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」；上线前应按该基线规划维护窗口、备份存储与审计/日志保留策略，而不是沿用 O2 小数据量演练的秒级数字。
+`deploy/README.md` 的「生产化运维（升级/回滚/备份/租户级迁移）」是这些脚本的流程上下文：当前发布 schema 为 **v25**，v19 起迁移只向前、不提供 down migration，**回滚 = 恢复升级前备份 + 旧二进制**，没有「只回退代码」——已应用更高版本迁移后旧二进制看到更高账本会拒绝启动（实测 exit 1），运行中的旧副本可继续服务但**不得重启**，滚动发布只做「新替换旧」。v18→v19（以及任何新增 NOT NULL 列并回填收紧的迁移）要求**全停窗口**：旧代码写入不兼容，旧二进制看到 schema 19 会拒绝启动，**不能滚动升级**。v20–v25 是纯加法链，但迁移在启动时由 `dbmigrate.Apply` 在**同一事务**内应用并持锁（`deployments` ACCESS EXCLUSIVE、`projects`/`builds` SHARE ROW EXCLUSIVE；1,000,000 行 `deployments` 的非并发索引实测约 375 ms），大表需按 `deployments` 行数评估并安排低峰/维护窗口、确保没有长事务，详见 deploy README 的「迁移锁窗口」。升级前必须先用本目录的 `backup-postgres.ps1` 备份，并记录当前 schema 版本与结构基线：v19+ 用 `verify-schema.ps1`（当前发布用 `-ExpectedVersion 25` 校验 107 项；v19–v23 只校验 v19 基线并退出码 2，不代表当前版本通过），v18 基线用第 5 节 psql 检查（`verify-schema` 对 v18 会 `[SKIP]`/exit 2）。租户导出/导入覆盖 **25 张表**（含 v21–v25 新表与凭据 `repo_url`），构建产物文件需单独备份；恢复演练与租户迁移演练都应在隔离库中进行，不接触生产凭据。GB 级容量/性能基线（数据规模、备份/恢复/导出耗时、查询延迟、RTO 与保留建议）见 [deploy/README.md](../../deploy/README.md) 的「容量与性能基线（2026-11-29 实测）」；上线前应按该基线规划维护窗口、备份存储与审计/日志保留策略，而不是沿用 O2 小数据量演练的秒级数字。
