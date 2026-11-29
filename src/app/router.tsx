@@ -27,13 +27,18 @@ import { SecretsPage } from '@/features/secrets/SecretsPage'
 import { DeploymentTargetsPage } from '@/features/deployments/DeploymentTargetsPage'
 import { DeploymentTargetWizardPage } from '@/features/deployments/DeploymentTargetWizardPage'
 import { DeploymentTargetDetailPage } from '@/features/deployments/DeploymentTargetDetailPage'
+import { PlatformTenantsPage } from '@/features/platform/PlatformTenantsPage'
+import { TenantDeepLinkPage } from '@/features/platform/TenantDeepLinkPage'
 
 /**
  * 真实页面（项目、构建、部署、审批、审查、安全扫描、攻击防御、知识库、密钥管理、账号、
- * 用户、审计与自动化策略）不进 Gate；非主线页面恒定显示 UnimplementedPage，不提供演示数据。
+ * 用户、审计、自动化策略与平台控制台）不进 Gate；非主线页面恒定显示 UnimplementedPage，不提供演示数据。
  */
 export const router = createBrowserRouter([
   { path: '/login', element: <LoginPage /> },
+  // 租户路径深链（批次 G2，不做子域路由）：需要在会话状态之上做三态分支，
+  // 因此位于 AppShell/SessionGate 之外，由页面自己处理未登录/匹配/不一致。
+  { path: '/t/:tenantSlug', element: <TenantDeepLinkPage /> },
   {
     element: <SessionGate><AppShell /></SessionGate>,
     children: [
@@ -87,6 +92,13 @@ export const router = createBrowserRouter([
           { path: '/policies', element: <UnimplementedPage title="自动化策略" /> },
           { path: '/settings', element: <SettingsPage /> },
         ],
+      },
+
+      // 平台控制台（批次 G2）：仅平台管理员可见；非平台管理员深链得到与既有
+      // admin-only 页面相同的「无权访问」处理，服务端还会返回 403。
+      {
+        element: <SessionGate platformAdminOnly />,
+        children: [{ path: '/platform/tenants', element: <PlatformTenantsPage /> }],
       },
 
       // 全局

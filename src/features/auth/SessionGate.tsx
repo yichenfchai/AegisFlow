@@ -5,10 +5,11 @@ import { errorText } from '@/api/errors'
 import { Button } from '@/components/ui/DataTable'
 import { safeReturnTo } from './returnTo'
 
-export function SessionGate({ children, publicOnly = false, adminOnly = false }: {
+export function SessionGate({ children, publicOnly = false, adminOnly = false, platformAdminOnly = false }: {
   children?: ReactNode
   publicOnly?: boolean
   adminOnly?: boolean
+  platformAdminOnly?: boolean
 }) {
   const { status, user, error, restore } = useSession()
   const location = useLocation()
@@ -54,6 +55,15 @@ export function SessionGate({ children, publicOnly = false, adminOnly = false }:
         <section className="p-space-xl" aria-labelledby="access-denied-title">
           <h1 id="access-denied-title" className="text-headline-md">无权访问</h1>
           <p className="mt-space-md text-on-surface-variant">此页面仅管理员可访问。请联系管理员申请权限。</p>
+        </section>
+      )
+    }
+    // 平台控制台是部署级能力（批次 G2），与租户内角色无关：必须是平台管理员。
+    if (platformAdminOnly && !user.isPlatformAdmin) {
+      return (
+        <section className="p-space-xl" aria-labelledby="access-denied-title">
+          <h1 id="access-denied-title" className="text-headline-md">无权访问</h1>
+          <p className="mt-space-md text-on-surface-variant">此页面仅平台管理员可访问。请联系部署运维人员申请平台管理员权限。</p>
         </section>
       )
     }

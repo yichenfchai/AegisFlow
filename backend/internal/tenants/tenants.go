@@ -212,6 +212,32 @@ func newID() (string, error) {
 // Creation does not migrate or seed business data: a tenant is a pure isolation
 // boundary, and every business table is already tenant-scoped.
 func Create(ctx context.Context, db *sql.DB, slug, name string) (*Tenant, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// The tenants advisory lock serializes creation against the startup
+	// EnsureDefault rename, exactly like the migration path.
+	if err = dbmigrate.Lock(ctx, tx, "tenants"); err != nil {
+		return nil, err
+	}
+	tenant, err := CreateInTx(ctx, tx, slug, name)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tenant, nil
+}
+
+// CreateInTx inserts one validated tenant inside the caller's transaction. The
+// caller must already hold the "tenants" advisory lock (Create and the platform
+// tenant-management API do) so tenant creation stays serialized against the
+// startup EnsureDefault rename. It performs no audit write: the caller owns the
+// business audit row and commits or rolls back both together.
+func CreateInTx(ctx context.Context, tx *sql.Tx, slug, name string) (*Tenant, error) {
 	if !ValidSlug(slug) {
 		return nil, fmt.Errorf("%w: %q must match %s (1-%d lowercase letters, digits and inner hyphens)", ErrInvalidSlug, slug, slugPattern.String(), MaxSlugLength)
 	}
@@ -221,16 +247,6 @@ func Create(ctx context.Context, db *sql.DB, slug, name string) (*Tenant, error)
 	}
 	id, err := newID()
 	if err != nil {
-		return nil, err
-	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	// The tenants advisory lock serializes creation against the startup
-	// EnsureDefault rename, exactly like the migration path.
-	if err = dbmigrate.Lock(ctx, tx, "tenants"); err != nil {
 		return nil, err
 	}
 	now := time.Now().Unix()
@@ -243,10 +259,61 @@ func Create(ctx context.Context, db *sql.DB, slug, name string) (*Tenant, error)
 		}
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
+	return &Tenant{ID: id, Slug: slug, Name: name, Status: StatusActive, CreatedAt: now, UpdatedAt: now}, nil
+}
+
+// UpdateInTx applies a validated display-name and/or status change to one tenant
+// inside the caller's transaction and returns the updated row. At least one
+// field must be provided. It is the persistence half of the platform tenant
+// update; the caller owns authorization (for example the self-suspend guard) and
+// the same-transaction audit row.
+func UpdateInTx(ctx context.Context, tx *sql.Tx, tenantID string, name, status *string) (*Tenant, error) {
+	if tenantID == "" || len(tenantID) > 64 {
+		return nil, fmt.Errorf("%w: tenant id is required", ErrValidation)
+	}
+	if name == nil && status == nil {
+		return nil, fmt.Errorf("%w: name or status is required", ErrValidation)
+	}
+	var normalizedName, normalizedStatus string
+	if name != nil {
+		var err error
+		normalizedName, err = normalizeName(*name)
+		if err != nil {
+			return nil, err
+		}
+		// The platform API documents a stricter 1-64 byte display name.
+		if len(normalizedName) > 64 {
+			return nil, fmt.Errorf("%w: name must be 1-64 UTF-8 bytes", ErrValidation)
+		}
+	}
+	if status != nil {
+		if *status != StatusActive && *status != StatusSuspended {
+			return nil, fmt.Errorf("%w: status must be active or suspended", ErrValidation)
+		}
+		normalizedStatus = *status
+	}
+	current, err := ByID(ctx, tx, tenantID)
+	if err != nil {
 		return nil, err
 	}
-	return &Tenant{ID: id, Slug: slug, Name: name, Status: StatusActive, CreatedAt: now, UpdatedAt: now}, nil
+	if name != nil {
+		current.Name = normalizedName
+	}
+	if status != nil {
+		current.Status = normalizedStatus
+	}
+	current.UpdatedAt = time.Now().Unix()
+	result, err := tx.ExecContext(ctx, `UPDATE tenants SET name=$2,status=$3,updated_at=$4 WHERE id=$1`,
+		current.ID, current.Name, current.Status, current.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, ErrNotFound
+	}
+	return current, nil
 }
 
 // SetStatus changes one tenant's status (active or suspended) by slug and
@@ -274,25 +341,31 @@ func SetStatus(ctx context.Context, db *sql.DB, slug, status string) (*Tenant, e
 	return BySlug(ctx, db, slug)
 }
 
-// Summary is one row of the operator tenant listing: identity, status and the
-// number of user accounts. It never contains credentials.
+// Summary is one row of the operator tenant listing: identity, status, the
+// number of user accounts and whether the tenant holds at least one platform
+// administrator. It never contains credentials or account identities.
 type Summary struct {
 	ID        string
 	Slug      string
 	Name      string
 	Status    string
 	UserCount int
-	CreatedAt int64
-	UpdatedAt int64
+	// PlatformAdmin marks a tenant that currently has at least one account with
+	// the deployment-wide platform-administration capability.
+	PlatformAdmin bool
+	CreatedAt     int64
+	UpdatedAt     int64
 }
 
 // List returns every tenant ordered by creation time, with a user count per
-// tenant. It is an operator view: no session or tenant scope applies, and no
-// credential material is selected.
+// tenant and the platform-administrator marker. It is an operator view: no
+// session or tenant scope applies, and no credential material is selected.
 func List(ctx context.Context, db *sql.DB) ([]Summary, error) {
 	rows, err := db.QueryContext(ctx, `SELECT t.id,t.slug,t.name,t.status,
-		(SELECT COUNT(*) FROM auth_users u WHERE u.tenant_id=t.id),t.created_at,t.updated_at
-		FROM tenants t ORDER BY t.created_at,t.slug`)
+		(SELECT COUNT(*) FROM auth_users u WHERE u.tenant_id=t.id),
+		EXISTS(SELECT 1 FROM auth_users u WHERE u.tenant_id=t.id AND u.is_platform_admin),
+		t.created_at,t.updated_at
+		FROM tenants t ORDER BY t.created_at,t.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +373,7 @@ func List(ctx context.Context, db *sql.DB) ([]Summary, error) {
 	list := make([]Summary, 0)
 	for rows.Next() {
 		var item Summary
-		if err = rows.Scan(&item.ID, &item.Slug, &item.Name, &item.Status, &item.UserCount, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err = rows.Scan(&item.ID, &item.Slug, &item.Name, &item.Status, &item.UserCount, &item.PlatformAdmin, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		list = append(list, item)

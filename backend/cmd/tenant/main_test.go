@@ -296,7 +296,117 @@ func TestUsageErrors(t *testing.T) {
 			t.Fatalf("%s: stderr = %q, want substring %q", tc.name, stderr, tc.want)
 		}
 	}
-	if code, stdout, _ := runCLI("help"); code != exitOK || !strings.Contains(stdout, "tenant create") {
+	if code, stdout, _ := runCLI("help"); code != exitOK || !strings.Contains(stdout, "tenant create") || !strings.Contains(stdout, "promote-platform") {
 		t.Fatalf("help = exit %d stdout %q", code, stdout)
+	}
+}
+
+// TestPlatformAdminPromoteDemoteAndListMarker drives the real CLI end to end:
+// promotion is scoped by tenant email, the list exposes the platform-admin
+// marker, the flag applies to the next login, demotion clears it, and no command
+// prints the email or a credential.
+func TestPlatformAdminPromoteDemoteAndListMarker(t *testing.T) {
+	db := cliEnvironment(t)
+	code, createOut, stderr := runCLI("create", "--slug", "acme", "--name", "Acme", "--admin-email", "ops@acme.test")
+	if code != exitOK {
+		t.Fatalf("create exit = %d stderr=%s", code, stderr)
+	}
+	password := createdPassword(t, createOut)
+
+	code, listOut, stderr := runCLI("list")
+	if code != exitOK || !strings.Contains(listOut, "PLATFORM_ADMIN") {
+		t.Fatalf("list = exit %d stdout=%s stderr=%s", code, listOut, stderr)
+	}
+	if !strings.Contains(listOut, "acme") {
+		t.Fatalf("list is missing the created tenant:\n%s", listOut)
+	}
+
+	code, stdout, stderr := runCLI("promote-platform", "--email", "ops@acme.test", "--tenant", "acme")
+	if code != exitOK {
+		t.Fatalf("promote exit = %d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "platform admin updated: tenant=acme username=ops platformAdmin=true") {
+		t.Fatalf("promote output = %q", stdout)
+	}
+	if strings.Contains(stdout, "ops@acme.test") || strings.Contains(stdout, password) || strings.Contains(stderr, "ops@acme.test") {
+		t.Fatalf("promote leaked the email or password: stdout=%q stderr=%q", stdout, stderr)
+	}
+	var flag bool
+	if err := db.QueryRow(`SELECT is_platform_admin FROM auth_users WHERE username='ops'`).Scan(&flag); err != nil || !flag {
+		t.Fatalf("stored platform flag = %v, %v", flag, err)
+	}
+	// The promoted account sees the capability on the next login; the tenant
+	// admin role is unchanged.
+	tokens, err := loginAs(t, db, "acme", "ops", password)
+	if err != nil {
+		t.Fatalf("login after promote: %v", err)
+	}
+	if !tokens.User.IsPlatformAdmin || tokens.User.Role != "admin" {
+		t.Fatalf("promoted login user = %+v", tokens.User)
+	}
+	// Repeating the command is idempotent.
+	if code, stdout, stderr = runCLI("promote-platform", "--email", "ops@acme.test", "--tenant", "acme"); code != exitOK || !strings.Contains(stdout, "platformAdmin=true") {
+		t.Fatalf("repeat promote = exit %d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// The list marker reflects the active platform administrator.
+	if _, listOut, _ = runCLI("list"); !strings.Contains(listOut, "yes") {
+		t.Fatalf("list does not mark the platform administrator:\n%s", listOut)
+	}
+
+	code, stdout, stderr = runCLI("demote-platform", "--email", "OPS@ACME.TEST", "--tenant", "acme")
+	if code != exitOK || !strings.Contains(stdout, "platformAdmin=false") {
+		t.Fatalf("demote = exit %d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if err := db.QueryRow(`SELECT is_platform_admin FROM auth_users WHERE username='ops'`).Scan(&flag); err != nil || flag {
+		t.Fatalf("stored platform flag after demote = %v, %v", flag, err)
+	}
+	if tokens, err = loginAs(t, db, "acme", "ops", password); err != nil || tokens.User.IsPlatformAdmin {
+		t.Fatalf("login after demote = %+v, %v", tokens.User, err)
+	}
+}
+
+// TestPlatformAdminAmbiguityAndErrors proves a tenant-less email lookup is
+// refused when it matches several tenants (listing the slugs so the operator can
+// retry) and that missing/invalid inputs fail with a precise non-zero exit.
+func TestPlatformAdminAmbiguityAndErrors(t *testing.T) {
+	db := cliEnvironment(t)
+	for _, slug := range []string{"acme", "beta"} {
+		if code, _, stderr := runCLI("create", "--slug", slug, "--name", slug, "--admin-email", "ops@shared.test"); code != exitOK {
+			t.Fatalf("create %s exit = %d stderr=%s", slug, code, stderr)
+		}
+	}
+	code, stdout, stderr := runCLI("promote-platform", "--email", "ops@shared.test")
+	if code == 0 {
+		t.Fatalf("ambiguous promote succeeded: stdout=%q", stdout)
+	}
+	for _, want := range []string{"multiple tenants", "acme", "beta", "--tenant"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("ambiguous stderr = %q, want substring %q", stderr, want)
+		}
+	}
+	if strings.Contains(stderr, "ops@shared.test") {
+		t.Fatalf("ambiguous stderr leaked the email: %q", stderr)
+	}
+	// No account was changed by the failed ambiguous lookup.
+	var flagged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_users WHERE is_platform_admin`).Scan(&flagged); err != nil || flagged != 0 {
+		t.Fatalf("ambiguous promote changed %d rows, %v", flagged, err)
+	}
+	// Supplying the tenant resolves it.
+	if code, _, stderr = runCLI("promote-platform", "--email", "ops@shared.test", "--tenant", "beta"); code != exitOK {
+		t.Fatalf("tenant-scoped promote exit = %d stderr=%s", code, stderr)
+	}
+	// Unknown email / unknown tenant / invalid inputs.
+	if code, _, stderr = runCLI("promote-platform", "--email", "missing@acme.test", "--tenant", "acme"); code == 0 || !strings.Contains(stderr, "no account") {
+		t.Fatalf("missing email = exit %d stderr=%q", code, stderr)
+	}
+	if code, _, stderr = runCLI("demote-platform", "--email", "ops@shared.test", "--tenant", "missing"); code == 0 || !strings.Contains(stderr, "no account") {
+		t.Fatalf("unknown tenant = exit %d stderr=%q", code, stderr)
+	}
+	if code, _, stderr = runCLI("promote-platform", "--email", "not-an-email"); code == 0 {
+		t.Fatalf("invalid email accepted: stderr=%q", stderr)
+	}
+	if code, _, stderr = runCLI("promote-platform", "--tenant", "acme"); code != exitUsage || !strings.Contains(stderr, "--email is required") {
+		t.Fatalf("missing email = exit %d stderr=%q", code, stderr)
 	}
 }

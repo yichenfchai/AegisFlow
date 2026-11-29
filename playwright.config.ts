@@ -57,6 +57,12 @@ export default defineConfig({
         AEGIS_SECRET_KEY: randomBytes(32).toString('base64'),
         AEGIS_BOOTSTRAP_USERNAME: 'e2e-admin',
         AEGIS_BOOTSTRAP_PASSWORD: 'E2e-admin-password-2026',
+        // Batch G2: the bootstrap administrator is a platform administrator so
+        // the platform-console spec can drive the real /api/v1/platform
+        // surface. It only applies to the first insert on a fresh disposable
+        // database (an existing administrator is never promoted implicitly);
+        // production keeps the default false.
+        AEGIS_BOOTSTRAP_PLATFORM_ADMIN: 'true',
         AEGIS_ACCESS_TTL: '3s',
         AEGIS_REFRESH_TTL: '1h',
         AEGIS_COOKIE_SECURE: 'false',

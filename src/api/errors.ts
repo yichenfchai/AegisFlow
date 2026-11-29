@@ -49,6 +49,9 @@ export const API_ERROR_TEXT: Readonly<Record<string, string>> = {
   validation_failed: '提交的内容不合法，请检查后重试',
   invalid_request: '请求参数不合法，请检查后重试',
   conflict: '数据状态已发生变化或存在冲突，请刷新后重试',
+  // 平台控制台：调用者尝试停用自己所属的工作空间（会撤销本次登录并可能失去
+  // 平台管理入口），服务端返回 409 且不改变租户状态。
+  self_suspend_forbidden: '不能停用当前登录所属的工作空间',
   rate_limited: '操作过于频繁，请稍后重试',
   account_disabled: '账号已被禁用，请联系管理员',
   // LDAP/OIDC 外部身份已完成认证但本地没有关联账号（且未开启自动开通），

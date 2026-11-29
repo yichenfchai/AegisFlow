@@ -47,6 +47,29 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 - **多租户**：同一份目录配置服务所有租户，账号按租户内用户名/邮箱关联，组→角色映射也只在账号所属租户内生效；如需不同租户使用不同目录 BaseDN/服务账号/组映射，需要后续批次支持（当前不支持）。
 - **目录侧检查清单**：`AEGIS_LDAP_USER_FILTER` 恰好一个 `{username}` 且与目录属性匹配；`AEGIS_LDAP_BASE_DN` 下能搜到目标用户且 `username/email/displayName` 属性名正确；开启组映射时确认用户条目上 `AEGIS_LDAP_GROUP_ATTRIBUTE`（默认 `memberOf`）返回的是期望组的完整 DN（大小写/空格不影响匹配，但不做 CN 子串匹配）；目录不允许匿名搜索时必须配置服务账号；口令策略、账号锁定与目录审计由目录侧负责，AegisFlow 只记录本地登录成功/自动开通/角色同步审计。
 
+## 平台管理员开通与平台控制台安全建议
+
+批次 G2 增加**部署级平台管理员**与**平台控制台**（`/api/v1/platform/tenants`）：平台管理员可跨工作空间列出全部租户、创建租户（同时创建该租户首位管理员）、修改租户名称、停用/激活租户。这是部署级运维能力，不是租户内角色：它只解锁平台 API/控制台，**不会**让平台管理员读取其他租户的项目、构建、审计等业务数据（租户边界不变，跨租户业务访问仍一律 404）。
+
+- **首次开通（全新部署）**：在首次初始化时除 `AEGIS_BOOTSTRAP_USERNAME`/`AEGIS_BOOTSTRAP_PASSWORD` 外设置 `AEGIS_BOOTSTRAP_PLATFORM_ADMIN=true`，bootstrap 的首位管理员即平台管理员。该开关**只在真正插入首位账号时生效**，已有管理员不会被隐式提权；设置 `true` 但未配置 bootstrap 账号密码会拒绝启动。初始化完成后按既有要求移除全部 bootstrap 变量。
+- **既有部署开通**：使用租户运维 CLI（复用 `AEGIS_DATABASE_URL`，数据库须已由 server 迁移到当前版本）：
+
+  ```bash
+  cd backend
+  go run ./cmd/tenant promote-platform --email ops@example.com --tenant acme
+  # 解除
+  go run ./cmd/tenant demote-platform --email ops@example.com --tenant acme
+  # 查看哪些租户已有平台管理员（PLATFORM_ADMIN 列）
+  go run ./cmd/tenant list
+  ```
+
+  按租户内 email 定位；省略 `--tenant` 时若 email 命中多个租户会报歧义并列出候选 slug（需补 `--tenant`）。命令输出不含邮箱/密码。平台标记在数据库读取、JWT 不携带，因此**下一次请求立即生效**（不需要重启或重新登录）。**既有账号的 email 关联**：G2 之前的存量账号（含 bootstrap 管理员、早期 CLI 创建的管理员）没有保存 email，因此按 email 无法定位；请先用 `create-admin --tenant <slug> --email <ops@example.com>`（G2 起会把该 email 关联到首个账号，且 email 在租户内唯一）创建一个专用运维管理员，再执行 `promote-platform --email <ops@example.com>`；OIDC/LDAP 自动开通的账号已带可信邮箱。同一租户内若对同一 email 多次 `create-admin`，仅第一个账号保存该 email（后续账号仍可登录，但不会被 email 定位），这是 email 作为唯一身份关联键的既有语义。
+- **最小权限**：只给确实负责跨租户开通/停用的运维账号授予平台管理员；平台管理员同时仍是某个租户内的普通账号，建议单独使用一个专用运维账号并纳入密钥/账号管理。不要用共享账号，不要把平台管理员当作「超级用户」宣传——它不放大租户内权限。
+- **防自锁**：平台管理员不能停用**自己所属的租户**（服务端 409 `self_suspend_forbidden`，控制台按钮同时禁用），避免一次操作撤销自身会话。停用其他租户会立即使其登录、refresh 与既有 access token 失效（可恢复）；请确认该租户的业务窗口与通知流程后再操作。
+- **恢复路径**：若平台管理员账号被禁用/离职，运维可用同一 CLI 为另一个本地账号 `promote-platform`；若平台管理员所属租户被误停用，可通过 CLI `enable --tenant <slug>` 恢复（CLI 不受平台 API 权限限制，只要求数据库访问）。**不要**直接改库代替 CLI；如需人工修库，必须同时记录变更单并确认审计（平台操作审计写在 actor 所属租户）。
+- **暴露面**：平台 API 与普通业务 API 同一端口/同一 HTTPS 入口，没有额外监听；访问控制完全依赖 `is_platform_admin` 标记（每次请求实时校验）与既有 Origin/Cookie/Bearer 约定。入口代理无需新增配置。
+- **升级**：schema v20 只新增 `auth_users.is_platform_admin`（NOT NULL DEFAULT false）与部分索引，属于**纯加法迁移**，可按「滚动升级」逐副本替换；这与 v18→v19（NOT NULL 回填、必须全停）不同。v20 迁移完成后旧二进制会拒绝启动（迁移账本版本高于代码支持范围），回退仍需恢复升级前备份 + 旧二进制。
+
 ## 前端静态资源
 
 前端是 Vite 构建的 SPA，生产由 TLS 入口同源托管（[nginx-tls.example.conf](nginx-tls.example.conf) 的 `root /usr/share/nginx/html` 与 `try_files ... /index.html`）；本地开发继续用 `npm run dev`（Vite 代理 `/api` 到 8080 入口），开发服务器不要对外提供服务。
@@ -98,7 +121,7 @@ nginx -t && nginx -s reload
 - 扫描结果与防御事件回写（可选，P5 剩余模块批次 A）：设置 `AEGIS_INGEST_WEBHOOK_SECRET`（16–256 字节，与审查回写密钥独立）后启用 `POST /api/v1/projects/{id}/scans` 与 `POST /api/v1/security-events`，外部扫描/检测工具使用相同的 `X-AegisFlow-Timestamp`/`X-AegisFlow-Signature`/`X-AegisFlow-Delivery` 约定回写（delivery 幂等，`Content-Type: application/json`）；未设置时两个入站接口返回 503，扫描读取接口与防御事件 admin 读取/确认接口仍可用。平台不自研扫描或检测引擎，扫描结果按项目可见性只读展示，防御事件仅管理员可确认（同事务写审计）。
 - 部署审查门禁（可选，P5-A E2）：`AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 未设置或为空（默认）时不启用，部署创建/回滚行为与之前完全一致。用逗号分隔填写 `development`/`staging`/`production` 后，这些环境的部署创建与回滚必须引用**同一项目**已批准审查的 `reviewId`；缺失、跨项目或未批准统一返回 400 `validation_failed`，请求不会进入审批队列。审查门禁与 `AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS` **叠加**：先校验审查，再走审批状态机。部署行会快照 `deployments.review_id`（schema v12，可空），审计 detail 追加 `review=<id>`。启用前先确认全部副本都升级到包含 v13 的版本：迁移账本不允许数据库版本高于代码支持范围，因此**升级后不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。
 - 项目自动化策略（P5 剩余模块批次 C，schema v16）：策略是**数据库配置**，不新增环境变量；在项目「策略」页由全局 admin 或项目 maintainer 写入 `requireReview`/`requiredScanVerdict`。策略叠加在 `AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 之上，只会加严：`requireReview=true` 时任何目标环境都要求同项目已批准审查，`requiredScanVerdict=passed` 时项目最新一条扫描必须存在且结论为 passed；无策略行 = 默认关闭，既有部署行为不变。创建与回滚走同一套门禁（审查 → 最新扫描 → 审批），命中策略时审计 detail 追加 `policy=<projectId>`。与既有门禁一样，迁移账本不允许数据库版本高于代码支持范围：升级到包含 v16 的版本后**不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。审计 CSV 导出（admin-only）只读 `auth_audit`，不改变任何部署状态，也不存在额外的数据面依赖。
-- 多租户（阶段 F1–F2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户创建/列出/禁用只通过 `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`），没有 HTTP 开通入口；升级到 schema v19 后不能直接回退旧二进制，回退需同时恢复数据库备份；**v18→v19 升级与回滚都必须全停窗口，不支持滚动升级**（旧代码写入不兼容、旧二进制拒绝启动）。尚无子域/路径路由、租户切换、平台控制台与每租户配额。其余业务对象级权限按 TODO 推进。
+- 多租户（阶段 F1–F2 + 批次 G2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户开通有两种入口——运维 CLI `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`）与批次 G2 的平台控制台 HTTP API（仅 `is_platform_admin` 账号可用，前端 `/platform/tenants`）。平台控制台只做租户级元数据管理，不读取其他租户业务数据；租户停用/激活走 `PATCH`（停用自己所属租户被拒绝）。升级到 schema v20 后不能直接回退旧二进制，回退需同时恢复数据库备份；**v18→v19 升级与回滚都必须全停窗口，不支持滚动升级**（旧代码写入不兼容、旧二进制拒绝启动），**v19→v20 为纯加法迁移，可按「滚动升级」逐副本替换**。`/t/{tenantSlug}` 租户路径深链已交付；子域/自定义域名路由、租户切换、每租户品牌、租户配额与计费仍为后续。其余业务对象级权限按 TODO 推进。
 - 部署目标 endpoint 由 admin 配置，admin 是可信配置者，目标 endpoint 属于受信配置面：允许私网/回环（自托管内网场景），拒绝 link-local 与云元数据地址（169.254.0.0/16、fe80::/10、100.100.100.200、fd00:ec2::254）；创建/更新返回 400，运行时在连接建立前按解析后的 IP 再校验一次（防 DNS rebinding）。
 
 ## 备份与恢复
@@ -215,7 +238,7 @@ go run ./cmd/rekey
 
 ## 生产化运维（升级/回滚/备份/租户级迁移）
 
-本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。多租户阶段的 schema 版本是 v19：从 v19 起迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"。
+本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。当前 schema 版本是 v20（批次 G2 为 `auth_users` 增加 `is_platform_admin`，纯加法）；迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"。
 
 **本版本的硬限制：v18→v19 必须全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列（迁移后仍写入会失败），旧二进制看到 schema 19 会拒绝启动（实测 exit 1，`unsupported schema migration version 19`）。因此不能按“滚动升级/先起新副本”执行；回滚同样需要停全部副本。以下升级步骤即按全停窗口编写。
 
@@ -247,12 +270,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 1. **停写/摘流（全停）**：入口摘流后**停掉全部旧版本副本与 worker**，不要保留任何旧进程；用 `pg_stat_activity` 确认没有旧应用连接在写库。停 worker 时正在运行的构建会被标记 `interrupted`（不是业务失败，可重试），排空或接受该状态。
 2. **备份**：按上一节执行全库备份并校验归档（`pg_restore --list` 失败不得继续）；记录 `schema_migrations` 当前最大版本。升级前 v18 基线另用 psql 记录（见 [scripts/ops/README.md](../scripts/ops/README.md) 第 5 节）：账本 18、默认租户行、14 张业务表 `tenant_id` 查询返回 0 行、关键表行数；`verify-schema.ps1` 只适用于 v19+，对 v18 会 `[SKIP]`/exit 2，这是预期而不是失败。
-3. **起单个新版本实例完成迁移**：只启动**一个** v19 实例（多副本虽由 advisory 锁串行迁移，但窗口期保持单实例便于定位），等待 `/readyz` 返回 200，观察启动日志确认 `schema_migrations` 已推进到目标版本；**迁移校验通过前不要启动其余副本**。
+3. **起单个新版本实例完成迁移**：只启动**一个**目标版本实例（当前发布目标 schema v20；若从 v18 起跳，迁移链包含 v19 的全停变更，必须按全停窗口执行；从 v19 升级到 v20 则是纯加法、可按「滚动升级」逐副本替换），等待 `/readyz` 返回 200，观察启动日志确认 `schema_migrations` 已推进到目标版本；**迁移校验通过前不要启动其余副本**。
 4. **校验 schema**：
 
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/verify-schema.ps1 `
-     -Database aegisflow -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 19
+     -Database aegisflow -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 20
    ```
 
    要求 48/48 `[PASS]`：`schema_migrations` 连续、24 张表齐全、14 张业务表 `tenant_id` NOT NULL 且外键/唯一索引存在。再用 psql 抽查回填：14 张表 `tenant_id` 全部非空并回填到默认租户（如 `SELECT count(*) FROM projects WHERE tenant_id IS NULL` 应为 0；单租户部署中 `SELECT DISTINCT tenant_id FROM projects` 只有默认租户）。
@@ -267,15 +290,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 两种方式影响不同：只轮换 JWT 密钥会让在线 access token 立即 401、前端触发重新登录，但未清理的 refresh 会话仍可换取新 access token；清理 refresh 会话则所有用户必须重新登录。请在变更单记录所选策略与执行时间。
 
-### 回滚策略（v19 起不可 down migrate）
+### 回滚策略（v19+ 起不可 down migrate）
 
-迁移账本没有 down migration，且 v13/v16/v19 之后旧二进制无法读取更高版本 schema（启动时拒绝）。因此：
+迁移账本没有 down migration，且 v13/v16/v19/v20 之后旧二进制无法读取更高版本 schema（启动时拒绝）。因此：
 
 - **回滚 = 恢复升级前备份 + 回退旧二进制**，不是执行反向 SQL。升级前备份是唯一可信回滚点，没有可用备份就不应在生产执行不可逆迁移。
 - **v18→v19 回滚同样需要全停窗口**：停掉**全部** v19 副本与 worker → 在**新库**恢复升级前 dump（`restore-postgres.ps1` 默认拒绝覆盖；建议恢复到新库；脚本会打印恢复库的 `schema version X / 表数 / 行数摘要`）→ 校验恢复库：v18 版本时 `verify-schema.ps1` 会 `[SKIP]`/exit 2（预期行为），改用 psql 基线检查（账本 18、默认租户行、14 张业务表 `tenant_id` 返回 0 行、关键表行数与升级前一致）→ 用旧版本二进制指向恢复库启动 → `/readyz`+登录+关键列表冒烟 → 切流量。不要用 `pg_restore --clean` 直接覆盖在线库（会与在线连接/迁移锁冲突）。
 - 恢复出的库同样需要备份时点的 `AEGIS_SECRET_KEY`（及轮换期旧钥）。**不要用单钥 `cmd/rekey` 校验**：rekey 是轮换工具（要求 `AEGIS_SECRET_KEY_PREVIOUS` 且与当前钥不同）；可做“轮换模拟”dry run（新随机钥当当前钥、备份时点钥当 previous，`failed=0`）或用临时实例登录 + 部署目标探测路径验证，见「备份与恢复」。
 - 前端静态资源可独立回滚到上一版 `dist/` 并 `nginx -s reload`；API 与前端允许分开回退，但 schema 只能通过恢复备份回退。
-- 若只是应用版本问题而 schema 未变，可以只回退二进制；一旦迁移已应用，回退二进制前必须确认它兼容当前 schema 版本（v19 迁移后旧 v18 二进制会拒绝启动）。
+- 若只是应用版本问题而 schema 未变，可以只回退二进制；一旦迁移已应用，回退二进制前必须确认它兼容当前 schema 版本（v19/v20 迁移后旧 v18 二进制会拒绝启动）。
 
 ### 租户级备份/恢复（tenant 迁移）
 

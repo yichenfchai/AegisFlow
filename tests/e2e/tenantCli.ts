@@ -32,6 +32,8 @@ export interface TenantRow {
   name: string
   status: string
   users: number
+  /** 该租户是否至少有一个平台管理员（批次 G2 新增标记列）。 */
+  platformAdmin: boolean
   createdAt: string
 }
 
@@ -172,7 +174,8 @@ function parseCreatedAdmin(output: string): CreatedAdmin {
 
 /**
  * `tenant list`：解析 tabwriter 表格（列为 ID/SLUG/NAME/STATUS/USERS/
- * CREATED_AT，用 2+ 空格分隔）。用于断言 CLI 与部署视角一致。
+ * PLATFORM_ADMIN/CREATED_AT，用 2+ 空格分隔）。用于断言 CLI 与部署视角一致。
+ * PLATFORM_ADMIN 是批次 G2 新增的标记列（yes 表示该租户至少有一个平台管理员）。
  */
 export async function listTenants(): Promise<TenantRow[]> {
   const output = await runTenantCLI(['list'])
@@ -185,13 +188,21 @@ export async function listTenants(): Promise<TenantRow[]> {
   }
   return lines.slice(1).map((line) => {
     const columns = line.trim().split(/\s{2,}/)
-    if (columns.length < 6) {
+    if (columns.length < 7) {
       throw new Error('tenant CLI list row is malformed')
     }
     const users = Number.parseInt(columns[4], 10)
     if (!Number.isFinite(users)) {
       throw new Error('tenant CLI list carried an invalid user count')
     }
-    return { id: columns[0], slug: columns[1], name: columns[2], status: columns[3], users, createdAt: columns[5] }
+    return {
+      id: columns[0],
+      slug: columns[1],
+      name: columns[2],
+      status: columns[3],
+      users,
+      platformAdmin: columns[5] === 'yes',
+      createdAt: columns[6],
+    }
   })
 }

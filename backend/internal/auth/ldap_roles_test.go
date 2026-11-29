@@ -123,11 +123,11 @@ func TestLDAPRoleSyncMapping(t *testing.T) {
 	if tokens.User.Role != "viewer" {
 		t.Fatalf("viewer mapping role = %q", tokens.User.Role)
 	}
-	if err = db.QueryRow(`SELECT detail FROM auth_audit WHERE action=$1 AND object_id=$2 ORDER BY id DESC LIMIT 1`, ActionRoleChange, user.ID).Scan(&detail); err != nil {
-		t.Fatal(err)
-	}
-	if detail != "admin -> viewer method=ldap" {
-		t.Fatalf("demote audit = %q", detail)
+	// Audit row ids are random tokens, so scan every role_change detail for this
+	// account instead of assuming the newest insertion has the highest id.
+	details := auditDetails(t, db, ActionRoleChange, user.ID)
+	if !containsDetail(details, "admin -> viewer method=ldap") {
+		t.Fatalf("demote audit rows = %v", details)
 	}
 
 	// No matching group at all: member.
@@ -371,4 +371,38 @@ func TestLDAPRoleMappingRoleFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// auditDetails returns the detail column of every audit row for one action and
+// object, in physical insertion order (audit ids are random tokens, so ordering
+// by id does not reflect chronology).
+func auditDetails(t *testing.T, db *sql.DB, action, objectID string) []string {
+	t.Helper()
+	rows, err := db.Query(`SELECT detail FROM auth_audit WHERE action=$1 AND object_id=$2 ORDER BY ctid`, action, objectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	details := make([]string, 0, 2)
+	for rows.Next() {
+		var detail string
+		if err = rows.Scan(&detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return details
+}
+
+// containsDetail reports whether one audit detail exactly matches want.
+func containsDetail(details []string, want string) bool {
+	for _, detail := range details {
+		if detail == want {
+			return true
+		}
+	}
+	return false
 }

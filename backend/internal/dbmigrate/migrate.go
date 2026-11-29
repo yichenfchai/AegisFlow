@@ -571,6 +571,20 @@ var Migrations = [][]string{{
 	`ALTER TABLE secrets DROP CONSTRAINT secrets_name_key`,
 	`ALTER TABLE secrets ADD CONSTRAINT secrets_tenant_name_key UNIQUE (tenant_id, name)`,
 	`CREATE INDEX secrets_tenant_created_idx ON secrets(tenant_id, created_at DESC, id)`,
+}, {
+	// Platform administration (batch G2). is_platform_admin is a deployment-wide
+	// capability of one local account, deliberately orthogonal to the tenant
+	// role: a platform administrator may be an admin/member/viewer inside their
+	// own tenant, and the flag does not widen any tenant-scoped read or write.
+	// It is stored on the user row (not in the JWT) so every request reads the
+	// current value from the database; promoting or demoting an account takes
+	// effect on the next request without waiting for token expiry. The default
+	// false keeps every existing account and every deployment unchanged.
+	`ALTER TABLE auth_users ADD COLUMN is_platform_admin BOOLEAN NOT NULL DEFAULT false`,
+	// The platform tenant list counts and tenant listing marker only need to
+	// find flagged accounts per tenant; the partial index keeps that cheap
+	// without indexing the common false rows.
+	`CREATE INDEX auth_users_platform_admin_idx ON auth_users(tenant_id) WHERE is_platform_admin`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

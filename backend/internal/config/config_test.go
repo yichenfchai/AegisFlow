@@ -35,6 +35,7 @@ func setup(t *testing.T) {
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
 	t.Setenv("AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS", "")
 	t.Setenv("AEGIS_JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "")
 	t.Setenv("AEGIS_DATABASE_URL", "postgres://test:test@localhost:5432/aegis_test?sslmode=disable")
 	t.Setenv("AEGIS_REDIS_URL", "redis://localhost:6379/0")
 	for _, key := range []string{"AEGIS_DB_MAX_OPEN", "AEGIS_DB_MAX_IDLE", "AEGIS_TRUSTED_PROXIES", "AEGIS_REDIS_NAMESPACE", "AEGIS_LOGIN_RATE_LIMIT"} {
@@ -70,6 +71,44 @@ func TestCookieSecureConfig(t *testing.T) {
 		})
 	}
 }
+func TestBootstrapPlatformAdminConfig(t *testing.T) {
+	// Default: off, so no deployment changes its bootstrap behavior implicitly.
+	setup(t)
+	if c, err := Load(); err != nil || c.BootstrapPlatformAdmin {
+		t.Fatalf("default bootstrap platform admin = %v, %v", c.BootstrapPlatformAdmin, err)
+	}
+	// Explicit true is accepted together with the bootstrap credential pair.
+	setup(t)
+	t.Setenv("AEGIS_BOOTSTRAP_USERNAME", "admin")
+	t.Setenv("AEGIS_BOOTSTRAP_PASSWORD", "a-strong-password")
+	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "true")
+	if c, err := Load(); err != nil || !c.BootstrapPlatformAdmin {
+		t.Fatalf("enabled bootstrap platform admin = %v, %v", c.BootstrapPlatformAdmin, err)
+	}
+	// Explicit false with credentials is the production default.
+	setup(t)
+	t.Setenv("AEGIS_BOOTSTRAP_USERNAME", "admin")
+	t.Setenv("AEGIS_BOOTSTRAP_PASSWORD", "a-strong-password")
+	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "false")
+	if c, err := Load(); err != nil || c.BootstrapPlatformAdmin {
+		t.Fatalf("disabled bootstrap platform admin = %v, %v", c.BootstrapPlatformAdmin, err)
+	}
+	// A flag that can never take effect fails closed instead of being ignored.
+	setup(t)
+	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "true")
+	if _, err := Load(); err == nil {
+		t.Fatal("platform-admin bootstrap flag without bootstrap credentials accepted")
+	}
+	// Only the documented boolean spellings are accepted.
+	setup(t)
+	t.Setenv("AEGIS_BOOTSTRAP_USERNAME", "admin")
+	t.Setenv("AEGIS_BOOTSTRAP_PASSWORD", "a-strong-password")
+	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "yes")
+	if _, err := Load(); err == nil {
+		t.Fatal("non-boolean bootstrap platform admin value accepted")
+	}
+}
+
 func TestRejectUnsafeConfig(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{{"AEGIS_DATABASE_URL", ""}, {"AEGIS_DATABASE_URL", "sqlite://data/file.db"}, {"AEGIS_DATABASE_URL", "postgres://localhost"}, {"AEGIS_DATABASE_PATH", "data/old.db"}, {"AEGIS_REDIS_URL", ""}, {"AEGIS_REDIS_URL", "https://localhost"}, {"AEGIS_DB_MAX_OPEN", "0"}, {"AEGIS_DB_MAX_IDLE", "1001"}, {"AEGIS_DB_MAX_IDLE", "30"}, {"AEGIS_LOGIN_RATE_LIMIT", "0"}, {"AEGIS_LOGIN_RATE_LIMIT", "1001"}, {"AEGIS_LOGIN_RATE_LIMIT", "ten"}, {"AEGIS_TRUSTED_PROXIES", "any"}, {"AEGIS_JWT_SECRET", "short"}, {"AEGIS_ACCESS_TTL", "0s"}, {"AEGIS_ACCESS_TTL", "2h"}, {"AEGIS_REFRESH_TTL", "1m"}, {"AEGIS_BOOTSTRAP_USERNAME", "admin"}, {"AEGIS_ALLOWED_ORIGINS", "*"}, {"AEGIS_ALLOWED_ORIGINS", "https://example.com/path"}, {"AEGIS_HTTP_ADDR", "bad"}} {
 		t.Run(tc.key+tc.value, func(t *testing.T) {

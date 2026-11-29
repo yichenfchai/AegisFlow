@@ -21,6 +21,8 @@ interface PaletteResult {
   to: string
   /** 与 Sidebar 一致：管理员入口只对 admin 展示；路由守卫与 API 仍会再校验。 */
   adminOnly?: boolean
+  /** 平台控制台入口只对平台管理员展示；路由守卫与服务端 403 仍会再校验。 */
+  platformAdminOnly?: boolean
 }
 
 /** ⌘K 全局命令面板：跨实体搜索跳转 */
@@ -65,12 +67,16 @@ export function CommandPalette() {
       { group: '页面', label: '安全扫描', to: '/scans' },
       { group: '页面', label: '知识库', to: '/knowledge' },
       { group: '页面', label: '密钥管理 · 管理员', to: '/keys', adminOnly: true },
+      { group: '页面', label: '平台控制台 · 平台管理员', to: '/platform/tenants', platformAdminOnly: true },
     ],
     [],
   )
 
   const filtered = results.filter(
-    (r) => (!r.adminOnly || user?.role === 'admin') && r.label.toLowerCase().includes(query.toLowerCase()),
+    (r) =>
+      (!r.adminOnly || user?.role === 'admin') &&
+      (!r.platformAdminOnly || user?.isPlatformAdmin) &&
+      r.label.toLowerCase().includes(query.toLowerCase()),
   )
 
   if (!open) return null

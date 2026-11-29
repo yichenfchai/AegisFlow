@@ -494,3 +494,59 @@ func TestBusinessTenantMigrationUpgradesExistingDeployment(t *testing.T) {
 		}
 	}
 }
+
+// TestPlatformAdminMigrationUpgradesExistingDeployment replays the schema up to
+// v19 (the state every deployment of this batch runs before the upgrade), adds
+// the account rows an existing deployment would have, then applies v20 and
+// asserts the additive platform-administration column: boolean NOT NULL with a
+// false default, every existing account unchanged (no implicit promotion) and
+// the partial tenant index present.
+func TestPlatformAdminMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 19; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,tenant_id,username,password_hash,display_name,role,disabled,created_at,email)
+		VALUES('legacyadmin0000001',$1,'legacy-admin','hash','Legacy Admin','admin',0,100,'legacy@example.com')`, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply platform-admin migration over existing rows: %v", err)
+	}
+
+	info, ok := columnState(t, db, "auth_users", "is_platform_admin")
+	if !ok || info.dataType != "boolean" || info.isNullable != "NO" {
+		t.Fatalf("auth_users.is_platform_admin = %+v (exists=%v), want NOT NULL boolean", info, ok)
+	}
+	var defaultValue string
+	if err := db.QueryRow(`SELECT column_default FROM information_schema.columns
+		WHERE table_schema=current_schema() AND table_name='auth_users' AND column_name='is_platform_admin'`).Scan(&defaultValue); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(defaultValue, "false") {
+		t.Fatalf("is_platform_admin default = %q, want false", defaultValue)
+	}
+	// Existing administrators are never implicitly promoted by the upgrade.
+	var flagged int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_users WHERE is_platform_admin`).Scan(&flagged); err != nil || flagged != 0 {
+		t.Fatalf("existing accounts flagged = %d, %v", flagged, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE auth_users SET is_platform_admin=true WHERE id='legacyadmin0000001'`); err != nil {
+		t.Fatalf("platform flag is not writable: %v", err)
+	}
+	if definition, ok := indexDefinition(t, db, "auth_users_platform_admin_idx"); !ok || !strings.Contains(definition, "WHERE is_platform_admin") {
+		t.Fatalf("platform-admin partial index = %q (exists=%v)", definition, ok)
+	}
+}

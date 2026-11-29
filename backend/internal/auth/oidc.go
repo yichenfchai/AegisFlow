@@ -124,7 +124,7 @@ func (s *Service) loginVerifiedUser(ctx context.Context, user User, requestID, d
 	var tenantStatus, tenantSlug, tenantName string
 	err = tx.QueryRowContext(ctx, `SELECT `+qualifiedUserColumns+`,t.status,t.slug,t.name FROM auth_users u
 		JOIN tenants t ON t.id=u.tenant_id WHERE u.id=$1 FOR SHARE OF u, t`, user.ID).
-		Scan(&current.TenantID, &current.ID, &current.Username, &current.DisplayName, &current.Role, &disabled, &current.CreatedAt, &tenantStatus, &tenantSlug, &tenantName)
+		Scan(&current.TenantID, &current.ID, &current.Username, &current.DisplayName, &current.Role, &current.IsPlatformAdmin, &disabled, &current.CreatedAt, &tenantStatus, &tenantSlug, &tenantName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
