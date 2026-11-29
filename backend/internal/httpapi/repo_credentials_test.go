@@ -268,9 +268,15 @@ func TestRepoCredentialAuditActionContract(t *testing.T) {
 	if err = rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"project.repo_credential.set", "project.repo_credential.clear"}
-	if len(actions) != len(want) || actions[0] != want[0] || actions[1] != want[1] {
-		t.Fatalf("audit actions = %v, want %v", actions, want)
+	// The two audit rows may share one second-sized created_at (the ledger
+	// stores Unix seconds), so their relative order is not defined; compare the
+	// multiset instead of the row order.
+	got := make(map[string]int, len(actions))
+	for _, action := range actions {
+		got[action]++
+	}
+	if len(actions) != 2 || got[repoauth.ActionSet] != 1 || got[repoauth.ActionClear] != 1 {
+		t.Fatalf("audit actions = %v, want one %s and one %s", actions, repoauth.ActionSet, repoauth.ActionClear)
 	}
 }
 
