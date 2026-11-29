@@ -8,6 +8,7 @@ import {
   Input,
   PageHeader,
   Select,
+  Textarea,
 } from '@/components/ui/DataTable'
 import { StatusBadge } from '@/components/ui/Badge'
 import {
@@ -25,7 +26,15 @@ import { ApiError } from '@/api/http'
 import { errorText } from '@/api/errors'
 import { fmtRel } from '@/api/format'
 import { useSession } from '@/stores/session'
-import { projectFormError, projectWriteError, type ProjectFormValues } from './projectForm'
+import {
+  MAX_PROJECT_STAGES,
+  projectFormError,
+  projectWriteError,
+  serializeStages,
+  stagesEqual,
+  type ProjectFormValues,
+  type ProjectStageValue,
+} from './projectForm'
 
 function formValues(project: Project): ProjectFormValues {
   return {
@@ -34,6 +43,7 @@ function formValues(project: Project): ProjectFormValues {
     repoUrl: project.repoUrl,
     defaultBranch: project.defaultBranch,
     buildCommand: project.buildCommand,
+    stages: (project.stages ?? []).map((stage) => ({ name: stage.name, command: stage.command })),
     visibility: project.visibility,
   }
 }
@@ -46,6 +56,8 @@ function buildPatch(project: Project, values: ProjectFormValues): ProjectPatch {
   if (values.repoUrl.trim() !== project.repoUrl) patch.repoUrl = values.repoUrl.trim()
   if (values.defaultBranch.trim() !== project.defaultBranch) patch.defaultBranch = values.defaultBranch.trim()
   if (values.buildCommand.trim() !== project.buildCommand) patch.buildCommand = values.buildCommand.trim()
+  const stages = serializeStages(values.stages)
+  if (!stagesEqual(project.stages ?? [], stages)) patch.stages = stages
   if (values.visibility !== project.visibility) patch.visibility = values.visibility
   return patch
 }
@@ -203,7 +215,7 @@ function ProjectEditForm({
     <>
       <PageHeader
         title={`编辑项目 · ${project.name}`}
-        subtitle="保存后写入项目审计；构建命令的改动只影响之后的构建（已触发构建保留命令快照）"
+        subtitle="保存后写入项目审计；构建命令与构建阶段的改动只影响之后的构建（已触发构建保留快照）"
         actions={
           <Link to="/" className="text-body-md text-primary hover:underline">
             返回项目列表
@@ -284,7 +296,7 @@ function ProjectEditForm({
         </Field>
         <Field
           label="构建命令"
-          hint="单行 shell 命令，最多 512 字节；在临时目录执行。选填，未配置的项目不能触发构建"
+          hint="单行 shell 命令，最多 512 字节；在临时目录执行。选填：无构建阶段时，未配置构建命令的项目不能触发构建"
           htmlFor="project-build-command"
         >
           <Input
@@ -296,6 +308,11 @@ function ProjectEditForm({
             placeholder="echo hello"
           />
         </Field>
+        <StagesEditor
+          stages={values.stages}
+          disabled={busy || archived}
+          onChange={(stages) => setValues((prev) => ({ ...prev, stages }))}
+        />
         {error && (
           <p role="alert" className="text-body-sm text-error bg-error/10 rounded px-space-lg py-space-md">
             {error}
@@ -319,6 +336,134 @@ function ProjectEditForm({
         archived={archived}
       />
     </>
+  )
+}
+
+/**
+ * 构建阶段编辑器（批次 H2）：有序列表，支持添加/删除/上移/下移。留空表示沿用
+ * 单条「构建命令」模式；阶段模式下「构建命令」可为空。字段级校验在保存时由
+ * projectFormError 统一执行（非空、长度、名称唯一），这里只负责编辑。
+ */
+function StagesEditor({
+  stages,
+  disabled,
+  onChange,
+}: {
+  stages: ProjectStageValue[]
+  disabled: boolean
+  onChange: (stages: ProjectStageValue[]) => void
+}) {
+  const update = (index: number, key: 'name' | 'command', value: string) =>
+    onChange(stages.map((stage, i) => (i === index ? { ...stage, [key]: value } : stage)))
+  const move = (index: number, delta: number) => {
+    const target = index + delta
+    if (target < 0 || target >= stages.length) return
+    const next = [...stages]
+    const [moved] = next.splice(index, 1)
+    next.splice(target, 0, moved)
+    onChange(next)
+  }
+  return (
+    <section aria-labelledby="build-stages-heading" className="space-y-space-md">
+      <div>
+        <h2 id="build-stages-heading" className="text-title-md font-semibold text-on-surface">
+          构建阶段
+        </h2>
+        <p className="mt-space-xs text-label-sm text-outline">
+          按顺序执行的多阶段构建（最多 {MAX_PROJECT_STAGES} 个，0 个表示不使用）。留空则使用上方「构建命令」的单命令模式；阶段模式下「构建命令」可以为空。名称 1-64
+          字节单行且项目内唯一（区分大小写），命令 1-4096 字节、可多行。
+        </p>
+      </div>
+      {stages.length === 0 ? (
+        <p
+          role="status"
+          className="text-body-sm text-on-surface-variant rounded border border-surface-container-highest bg-surface-container-low px-space-lg py-space-md"
+        >
+          当前没有构建阶段：构建会执行单条「构建命令」。
+        </p>
+      ) : (
+        <ol className="space-y-space-lg">
+          {stages.map((stage, index) => (
+            <li
+              key={index}
+              className="rounded-lg border border-surface-container-highest bg-surface-container p-space-lg space-y-space-md"
+            >
+              <div className="flex items-center justify-between gap-space-md">
+                <span className="text-body-sm font-medium text-on-surface-variant">阶段 {index + 1}</span>
+                <div className="flex gap-space-sm">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    ariaLabel={`上移阶段 ${index + 1}`}
+                    disabled={disabled || index === 0}
+                    onClick={() => move(index, -1)}
+                  >
+                    上移
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    ariaLabel={`下移阶段 ${index + 1}`}
+                    disabled={disabled || index === stages.length - 1}
+                    onClick={() => move(index, 1)}
+                  >
+                    下移
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="danger"
+                    size="sm"
+                    ariaLabel={`删除阶段 ${index + 1}`}
+                    disabled={disabled}
+                    onClick={() => onChange(stages.filter((_, i) => i !== index))}
+                  >
+                    删除
+                  </Button>
+                </div>
+              </div>
+              <Field
+                label={`阶段 ${index + 1} 名称`}
+                hint="1-64 字节，单行，项目内唯一（区分大小写）"
+                htmlFor={`stage-${index}-name`}
+              >
+                <Input
+                  id={`stage-${index}-name`}
+                  value={stage.name}
+                  onChange={(event) => update(index, 'name', event.target.value)}
+                  disabled={disabled}
+                  placeholder="build"
+                />
+              </Field>
+              <Field
+                label={`阶段 ${index + 1} 命令`}
+                hint="1-4096 字节；可多行（例如 npm ci 与 npm run build 分两行）"
+                htmlFor={`stage-${index}-command`}
+              >
+                <Textarea
+                  id={`stage-${index}-command`}
+                  mono
+                  rows={2}
+                  value={stage.command}
+                  onChange={(event) => update(index, 'command', event.target.value)}
+                  disabled={disabled}
+                  placeholder="npm run build"
+                />
+              </Field>
+            </li>
+          ))}
+        </ol>
+      )}
+      <Button
+        type="button"
+        variant="secondary"
+        disabled={disabled || stages.length >= MAX_PROJECT_STAGES}
+        onClick={() => onChange([...stages, { name: '', command: '' }])}
+      >
+        添加阶段
+      </Button>
+    </section>
   )
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -66,14 +67,133 @@ func (s *Service) claimNext(ctx context.Context) (*Build, error) {
 	return build, err
 }
 
-// execute runs one claimed build to a terminal state. System log lines record
-// the lifecycle so the timeline survives even without process output.
+// stageStop classifies why a build must stop before its stage list completes.
+// The order of the checks matters: a disk breach or the overall deadline is the
+// reason the process was killed, not whatever signal the kill happened to
+// surface. The build-level terminal state (cancelled/timeout/failed/interrupted)
+// still follows the existing single-command semantics.
+type stageStop int
+
+const (
+	stopNone stageStop = iota
+	stopDisk
+	stopTimeout
+	stopShutdown
+	stopCancelled
+)
+
+// stopReason reports why the build must stop now (stopNone means keep going). It
+// is consulted before every stage and again after every stage command exits, so
+// a cancellation, timeout, shutdown or disk breach that lands between two
+// commands aborts the loop instead of starting the next command.
+func (s *Service) stopReason(ctx context.Context, execCtx context.Context, buildID string, disk *atomic.Pointer[diskStopReason]) stageStop {
+	switch {
+	case disk.Load() != nil:
+		return stopDisk
+	case execCtx.Err() == context.DeadlineExceeded:
+		return stopTimeout
+	case ctx.Err() != nil:
+		return stopShutdown
+	case s.cancelled(buildID):
+		return stopCancelled
+	default:
+		return stopNone
+	}
+}
+
+// abortBuild logs the external stop reason, records the terminal stage states
+// and finalizes the parent build. The operator-cancel path has already moved the
+// parent row to cancelled (the API owns that transition), so it only writes the
+// stage rows and returns; the other stops fail/interrupt the build as before.
+func (s *Service) abortBuild(build *Build, writer *logWriter, stop stageStop, disk *diskStopReason) {
+	switch stop {
+	case stopDisk:
+		writer.systemf("%s", diskStopMessage(disk, s.diskLimit, ""))
+		s.stopStages(build.ID)
+		s.finish(build, StatusFailed)
+	case stopTimeout:
+		writer.systemf("build timed out after %s", s.timeout)
+		s.stopStages(build.ID)
+		s.finish(build, StatusFailed)
+	case stopShutdown:
+		writer.systemf("interrupted by server shutdown")
+		s.stopStages(build.ID)
+		s.finish(build, StatusInterrupted)
+	case stopCancelled:
+		writer.systemf("build cancelled")
+		s.stopStages(build.ID)
+	}
+}
+
+// stageUpdate applies one stage state change with a fresh short-lived context:
+// bookkeeping must land even when the build's own context is cancelled, and a
+// database hiccup is logged rather than allowed to wedge the worker.
+func (s *Service) stageUpdate(query string, args ...any) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+		slog.Default().Error("build stage state update failed", "error", err)
+	}
+}
+
+// markStageRunning records the stage start before its command is launched, so
+// the timeline shows which stage was executing even if the process dies.
+func (s *Service) markStageRunning(buildID string, position int) {
+	s.stageUpdate(`UPDATE build_stages SET status=$3, started_at=$4 WHERE build_id=$1 AND position=$2`,
+		buildID, position, StageRunning, time.Now().Unix())
+}
+
+// succeedStage records a stage that exited zero.
+func (s *Service) succeedStage(buildID string, position int) {
+	s.stageUpdate(`UPDATE build_stages SET status=$3, finished_at=$4, exit_code=0 WHERE build_id=$1 AND position=$2`,
+		buildID, position, StageSucceeded, time.Now().Unix())
+}
+
+// failStage records a stage whose command failed or could not start. exitCode is
+// nil when no process exit status exists (start failure).
+func (s *Service) failStage(buildID string, position int, exitCode *int) {
+	var code any
+	if exitCode != nil {
+		code = *exitCode
+	}
+	s.stageUpdate(`UPDATE build_stages SET status=$3, finished_at=$4, exit_code=$5 WHERE build_id=$1 AND position=$2`,
+		buildID, position, StageFailed, time.Now().Unix(), code)
+}
+
+// skipQueuedStages marks every stage that never started as skipped after the
+// build already failed/was stopped.
+func (s *Service) skipQueuedStages(buildID string) {
+	s.stageUpdate(`UPDATE build_stages SET status=$2 WHERE build_id=$1 AND status=$3`, buildID, StageSkipped, StageQueued)
+}
+
+// stopStages marks the in-flight stage cancelled (its process was killed from
+// outside: cancel, timeout, shutdown or disk watchdog) and every stage that
+// never started skipped. Finished stages keep their outcome.
+func (s *Service) stopStages(buildID string) {
+	s.stageUpdate(`UPDATE build_stages SET status=$2, finished_at=$3 WHERE build_id=$1 AND status=$4`,
+		buildID, StageCancelled, time.Now().Unix(), StageRunning)
+	s.skipQueuedStages(buildID)
+}
+
+// execute runs one claimed build to a terminal state. The workspace is prepared
+// once (sandbox ownership and, when configured, the repository clone) and the
+// build's stage snapshots then execute in position order in it. Stage state plus
+// system log lines make the timeline readable; the first failing stage stops the
+// build and marks the remaining stages skipped. A project without stages runs
+// one implicit stage named "build" built from the legacy command snapshot, so
+// the pre-v22 single-command behavior (logs, timings, terminal states, audit)
+// is preserved.
+//
+// The execution deadline (AEGIS_BUILD_TIMEOUT) stays the budget of the whole
+// build: all stages share it, and it is checked between stages, so one slow
+// stage cannot extend the run past the configured limit.
 func (s *Service) execute(ctx context.Context, build *Build) {
 	execCtx, stopTimeout := context.WithTimeout(ctx, s.timeout)
 	defer stopTimeout()
 
 	workDir, err := newBuildWorkDir()
 	if err != nil {
+		s.skipQueuedStages(build.ID)
 		s.finish(build, StatusFailed)
 		return
 	}
@@ -86,6 +206,21 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	writer := newLogWriter(s, build.ID, s.maxEvents)
 	defer writer.close()
 	writer.systemf("build #%d started (branch=%q)", build.BuildNumber, build.Branch)
+
+	// Read the snapshot written by the trigger in the same transaction as the
+	// build row. A build created before schema v22 (for example one queued when
+	// the server was upgraded) has no rows; it runs as the implicit single stage
+	// derived from the legacy command snapshot.
+	stages, err := loadBuildStages(ctx, s.db, build.ID)
+	if err != nil {
+		writer.systemf("load build stages failed: %v", err)
+		s.skipQueuedStages(build.ID)
+		s.finish(build, StatusFailed)
+		return
+	}
+	if len(stages) == 0 {
+		stages = []BuildStage{{Position: 0, Name: "build", Command: build.Command, Status: StageQueued}}
+	}
 
 	// runCtx ends on the wall-clock timeout, server shutdown, a cancelling
 	// operator, or a disk-limit breach; the watchdog and clone share it.
@@ -103,9 +238,14 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	}
 
 	execDir := workDir
-	// A cancel or shutdown must also interrupt a long clone: the command
-	// watchdog below only starts once the shell has been launched.
+	// A cancel or shutdown must also interrupt a long clone: the per-stage
+	// command watchdog below only starts once a shell has been launched. This
+	// clone watchdog is stopped as soon as the clone finishes (or when there is
+	// no repository to clone).
 	cloneWatchDone := make(chan struct{})
+	var cloneWatchOnce sync.Once
+	stopCloneWatch := func() { cloneWatchOnce.Do(func() { close(cloneWatchDone) }) }
+	defer stopCloneWatch()
 	go func() {
 		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
@@ -126,6 +266,7 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	if s.sandbox.Mode == SandboxUser {
 		if err = s.sandbox.prepareUserWorkspace(workDir); err != nil {
 			writer.systemf("execution sandbox unavailable: %v", err)
+			s.skipQueuedStages(build.ID)
 			s.finish(build, StatusFailed)
 			return
 		}
@@ -146,15 +287,18 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 					writer.systemf("build timed out after %s during clone", s.timeout)
 				case ctx.Err() != nil:
 					writer.systemf("interrupted by server shutdown")
+					s.skipQueuedStages(build.ID)
 					s.finish(build, StatusInterrupted)
 					return
 				case s.cancelled(build.ID):
 					writer.systemf("build cancelled")
+					s.skipQueuedStages(build.ID)
 					return
 				default:
 					slog.Default().Error("repository credential unavailable", "build_id", build.ID, "project_id", build.ProjectID, "error", credentialErr)
 					writer.systemf("repository credential unavailable; the private repository cannot be cloned without it")
 				}
+				s.skipQueuedStages(build.ID)
 				s.finish(build, StatusFailed)
 				return
 			}
@@ -167,14 +311,17 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 					writer.systemf("build timed out after %s during clone", s.timeout)
 				case ctx.Err() != nil:
 					writer.systemf("interrupted by server shutdown")
+					s.skipQueuedStages(build.ID)
 					s.finish(build, StatusInterrupted)
 					return
 				case s.cancelled(build.ID):
 					writer.systemf("build cancelled")
+					s.skipQueuedStages(build.ID)
 					return
 				default:
 					writer.systemf("git clone failed: %v", err)
 				}
+				s.skipQueuedStages(build.ID)
 				s.finish(build, StatusFailed)
 				return
 			}
@@ -182,13 +329,63 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 			writer.systemf("repository cloned; running the build command in repo/")
 		}
 	}
+	stopCloneWatch()
 
-	containerName := "aegis-build-" + build.ID
-	cmd, err := s.sandbox.commandForBuild(runCtx, containerName, workDir, execDir, build.Command)
+	for index, stage := range stages {
+		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+			s.abortBuild(build, writer, stop, diskStopped.Load())
+			return
+		}
+		writer.systemf("stage %d/%d %q started", index+1, len(stages), stage.Name)
+		s.markStageRunning(build.ID, stage.Position)
+		exitCode, hasExit, startErr, waitErr := s.runStage(runCtx, build, writer, workDir, execDir, stage)
+		// Terminal classification wins over the command outcome, exactly like the
+		// single-command pipeline: a timeout/shutdown/cancel/disk breach that
+		// raced the exit decides the build status.
+		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+			s.abortBuild(build, writer, stop, diskStopped.Load())
+			return
+		}
+		if startErr != nil {
+			writer.systemf("stage %d/%d %q start failed: %v", index+1, len(stages), stage.Name, startErr)
+			s.failStage(build.ID, stage.Position, nil)
+			writer.systemf("build failed: %v", startErr)
+			s.skipQueuedStages(build.ID)
+			s.finish(build, StatusFailed)
+			return
+		}
+		if waitErr != nil {
+			var exitCodeValue *int
+			if hasExit {
+				exitCodeValue = &exitCode
+			}
+			writer.systemf("stage %d/%d %q failed: %v", index+1, len(stages), stage.Name, waitErr)
+			s.failStage(build.ID, stage.Position, exitCodeValue)
+			writer.systemf("build failed: %v", waitErr)
+			s.skipQueuedStages(build.ID)
+			s.finish(build, StatusFailed)
+			return
+		}
+		s.succeedStage(build.ID, stage.Position)
+		writer.systemf("stage %d/%d %q succeeded", index+1, len(stages), stage.Name)
+	}
+	writer.systemf("build succeeded")
+	s.finish(build, StatusSucceeded)
+}
+
+// runStage launches one stage command and waits for it to finish. It is the
+// single-command executor extracted for the stage loop: fresh process group,
+// whole-tree cancellation policy, bounded pipe drain and a 300ms status watchdog
+// that kills the tree when the API cancelled the build. startErr reports a
+// command that could not be constructed or started (no exit status exists);
+// waitErr reports a launched command that did not exit zero.
+func (s *Service) runStage(runCtx context.Context, build *Build, writer *logWriter, workDir, execDir string, stage BuildStage) (exitCode int, hasExit bool, startErr, waitErr error) {
+	// A distinct container name per stage keeps cleanup precise: the sandbox
+	// stop below only ever targets the container of the current stage.
+	containerName := fmt.Sprintf("aegis-build-%s-%d", build.ID, stage.Position)
+	cmd, err := s.sandbox.commandForBuild(runCtx, containerName, workDir, execDir, stage.Command)
 	if err != nil {
-		writer.systemf("execution sandbox unavailable: %v", err)
-		s.finish(build, StatusFailed)
-		return
+		return 0, false, err, nil
 	}
 	// The command owns a fresh process group and a cancellation policy that
 	// kills the whole group: a shell can background grandchildren that a plain
@@ -199,20 +396,15 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	cmd.WaitDelay = 10 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		s.finish(build, StatusFailed)
-		return
+		return 0, false, err, nil
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		s.finish(build, StatusFailed)
-		return
+		return 0, false, err, nil
 	}
 	if err = cmd.Start(); err != nil {
-		writer.systemf("start failed: %v", err)
-		s.finish(build, StatusFailed)
-		return
+		return 0, false, err, nil
 	}
-	close(cloneWatchDone)
 	// Closing the parent read ends unblocks the stream readers. Cancelling a
 	// shell command may leave grandchildren (on Windows `cmd /c ping` does)
 	// holding the pipes open, so shutdown must not wait for them.
@@ -283,38 +475,24 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	// Drain both pipes before Wait: Wait closes the parent ends of the pipes,
 	// so reaping first would drop output that a fast command already wrote.
 	streamWG.Wait()
-	waitErr := cmd.Wait()
+	waitErr = cmd.Wait()
 	stopWatch()
 	watchWG.Wait()
-
-	switch {
-	case diskStopped.Load() != nil:
-		s.sandbox.stop(containerName)
-		writer.systemf("%s", diskStopMessage(diskStopped.Load(), s.diskLimit, ""))
-		s.finish(build, StatusFailed)
-	case execCtx.Err() == context.DeadlineExceeded:
-		s.sandbox.stop(containerName)
-		writer.systemf("build timed out after %s", s.timeout)
-		s.finish(build, StatusFailed)
-	case ctx.Err() != nil:
-		// Server shutdown killed the command; the record must not look
-		// healthy on the next boot.
-		s.sandbox.stop(containerName)
-		writer.systemf("interrupted by server shutdown")
-		s.finish(build, StatusInterrupted)
-	default:
-		if current, err := s.getByID(context.Background(), build.ID); err == nil && current.Status == StatusCancelled {
-			writer.systemf("build cancelled")
-			return
-		}
-		if waitErr != nil {
-			writer.systemf("build failed: %v", waitErr)
-			s.finish(build, StatusFailed)
-			return
-		}
-		writer.systemf("build succeeded")
-		s.finish(build, StatusSucceeded)
+	if waitErr == nil {
+		return 0, false, nil, nil
 	}
+	// A command killed because the deadline/shutdown/disk watchdog cancelled
+	// runCtx leaves the docker CLI client dead but the container alive; stop it
+	// explicitly. An operator cancellation is already cleaned up by the status
+	// watchdog above.
+	if runCtx.Err() != nil {
+		s.sandbox.stop(containerName)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		return exitErr.ExitCode(), true, nil, waitErr
+	}
+	return 0, false, nil, waitErr
 }
 
 // finish writes the terminal state; it uses a fresh context so the final

@@ -1,9 +1,20 @@
 import { ApiError } from '@/api/http'
 import { errorText } from '@/api/errors'
-import type { ProjectVisibility } from '@/api/projects'
+import type { ProjectStage, ProjectVisibility } from '@/api/projects'
 
 export function byteLength(value: string): number {
   return new TextEncoder().encode(value).length
+}
+
+/** 多阶段构建的字段边界，与后端 projects.validateStages 保持一致。 */
+export const MAX_PROJECT_STAGES = 20
+export const MAX_STAGE_NAME_BYTES = 64
+export const MAX_STAGE_COMMAND_BYTES = 4096
+
+/** 项目编辑页里一个阶段的可编辑值（原始输入，提交前统一 trim）。 */
+export interface ProjectStageValue {
+  name: string
+  command: string
 }
 
 /** 项目创建/编辑表单的字段值（均为原始输入，提交前统一 trim）。 */
@@ -13,6 +24,7 @@ export interface ProjectFormValues {
   repoUrl: string
   defaultBranch: string
   buildCommand: string
+  stages: ProjectStageValue[]
   visibility: ProjectVisibility
 }
 
@@ -26,6 +38,51 @@ const repoURLPatterns = [
   /^\/[^\s]*$/,
   /^[A-Za-z]:[\\/][^\s]*$/,
 ]
+
+/**
+ * 阶段列表校验：返回首条中文错误，空字符串表示通过。顺序即执行顺序；名称是
+ * 单行标签且在同一项目内唯一（大小写敏感、按原值比较），命令允许换行但 trim 后
+ * 不能为空。列表为空时不校验，项目回退到单条 buildCommand 模式。
+ */
+export function projectStagesError(stages: ProjectStageValue[]): string {
+  if (stages.length > MAX_PROJECT_STAGES) {
+    return `构建阶段最多 ${MAX_PROJECT_STAGES} 个`
+  }
+  const names = new Set<string>()
+  for (let index = 0; index < stages.length; index++) {
+    const position = index + 1
+    const name = stages[index].name
+    if (name === '' || byteLength(name) > MAX_STAGE_NAME_BYTES) {
+      return `阶段 ${position} 名称需为 1-${MAX_STAGE_NAME_BYTES} 字节`
+    }
+    if (/[\r\n]/.test(name)) {
+      return `阶段 ${position} 名称需为单行`
+    }
+    if (name !== name.trim()) {
+      return `阶段 ${position} 名称不能有首尾空白`
+    }
+    if (names.has(name)) {
+      return '阶段名称在同一项目内必须唯一（区分大小写）'
+    }
+    names.add(name)
+    const command = stages[index].command
+    if (command.trim() === '' || byteLength(command) > MAX_STAGE_COMMAND_BYTES) {
+      return `阶段 ${position} 命令需为 1-${MAX_STAGE_COMMAND_BYTES} 字节且不能为空`
+    }
+  }
+  return ''
+}
+
+/** 把表单阶段序列化为 create/PATCH 载荷：名称与命令去掉首尾空白。 */
+export function serializeStages(stages: ProjectStageValue[]): ProjectStage[] {
+  return stages.map((stage) => ({ name: stage.name.trim(), command: stage.command.trim() }))
+}
+
+/** 比较两份阶段列表（顺序敏感）；用于只把真正变化的 stages 放进 PATCH。 */
+export function stagesEqual(left: ProjectStage[], right: ProjectStage[]): boolean {
+  if (left.length !== right.length) return false
+  return left.every((stage, index) => stage.name === right[index].name && stage.command === right[index].command)
+}
 
 /** 表单前置校验：返回首条中文错误，空字符串表示通过。 */
 export function projectFormError(values: ProjectFormValues): string {
@@ -61,14 +118,14 @@ export function projectFormError(values: ProjectFormValues): string {
   if (/[\r\n]/.test(values.buildCommand) || byteLength(values.buildCommand) > 512) {
     return '构建命令需为单行，最多 512 字节'
   }
-  return ''
+  return projectStagesError(values.stages)
 }
 
 /** 把项目创建/保存失败的响应映射为中文提示。 */
 export function projectWriteError(cause: unknown, action: '创建' | '保存'): string {
   if (cause instanceof ApiError) {
     if (cause.status === 400) {
-      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/git@ URL 或绝对路径；分支为普通 git 引用名；构建命令为单行且不超过 512 字节'
+      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/git@ URL 或绝对路径；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空'
     }
     if (cause.status === 403) return `没有${action}权限：私有项目需要是维护者`
     if (cause.status === 404) return '项目不存在或不可见（私有项目需要是成员）'

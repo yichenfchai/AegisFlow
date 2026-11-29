@@ -616,6 +616,40 @@ var Migrations = [][]string{{
 	 updated_by TEXT NOT NULL,
 	 created_at BIGINT NOT NULL,
 	 updated_at BIGINT NOT NULL)`,
+}, {
+	// Multi-stage builds (batch H2). A project may configure an ordered list of
+	// commands (0-20); the trigger snapshots it into build_stages in the same
+	// transaction as the build row, so editing a project never rewrites what a
+	// historical build ran. Projects without stages keep a single implicit
+	// stage derived from the legacy build_command column, which therefore stays
+	// in place for backward compatibility.
+	//
+	// Both tables intentionally omit tenant_id: the project/build foreign key
+	// (ON DELETE CASCADE) is the parent row that carries the tenant, and every
+	// read goes through the same visibility predicate as the parent, like
+	// build_log_events and project_members. Position is part of the primary key
+	// and therefore never null; the two tables share the same contiguous
+	// 0-based positions. Stage status adds terminal "skipped" for stages after
+	// the first failure, while a cancellation/timeout marks the in-flight stage
+	// "cancelled". started_at/finished_at/exit_code stay nullable because a
+	// queued or skipped stage has no process outcome at all (a successful stage
+	// stores exit_code 0).
+	`CREATE TABLE project_build_stages (
+	 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	 position INTEGER NOT NULL,
+	 name TEXT NOT NULL,
+	 command TEXT NOT NULL,
+	 PRIMARY KEY (project_id, position))`,
+	`CREATE TABLE build_stages (
+	 build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+	 position INTEGER NOT NULL,
+	 name TEXT NOT NULL,
+	 command TEXT NOT NULL,
+	 status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','cancelled','skipped')),
+	 started_at BIGINT,
+	 finished_at BIGINT,
+	 exit_code INTEGER,
+	 PRIMARY KEY (build_id, position))`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

@@ -5,14 +5,26 @@ import type { Page } from '@/api/account'
 export type ProjectVisibility = 'public' | 'private'
 export type ProjectMemberRole = 'maintainer' | 'viewer'
 
+/**
+ * 一个多阶段构建阶段（批次 H2）。数组顺序即执行顺序；name 是单行标签且在
+ * 同一项目内唯一（大小写敏感、按原值比较），command 最多 4096 字节且允许换行。
+ * 阶段列表为空时项目走兼容的单条 buildCommand 模式。
+ */
+export interface ProjectStage {
+  name: string
+  command: string
+}
+
 export interface Project {
   id: string
   name: string
   description: string
   repoUrl: string
   defaultBranch: string
-  /** 构建命令快照来源；为空的项目不能触发构建 */
+  /** 构建命令快照来源；为空且无 stages 的项目不能触发构建 */
   buildCommand: string
+  /** 多阶段构建配置，按 position 排序；空数组表示单条 buildCommand 模式 */
+  stages: ProjectStage[]
   status: 'active' | 'archived'
   /** public 对所有角色可见；private 仅 admin、创建者与项目成员可见 */
   visibility: ProjectVisibility
@@ -36,14 +48,16 @@ export type ProjectInput = {
   description?: string
   repoUrl?: string
   defaultBranch?: string
-  /** 单行 shell 命令，最多 512 字节；触发构建时固化到构建行 */
+  /** 单行 shell 命令，最多 512 字节；无 stages 时触发构建需要它 */
   buildCommand?: string
+  /** 可选多阶段配置（最多 20 条）；非空时触发构建以 stages 为准，buildCommand 可为空 */
+  stages?: ProjectStage[]
   /** 省略时后端按 public 处理 */
   visibility?: ProjectVisibility
 }
 
 export type ProjectPatch = Partial<
-  Pick<Project, 'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'visibility'>
+  Pick<Project, 'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'stages' | 'visibility'>
 > & {
   archived?: boolean
 }

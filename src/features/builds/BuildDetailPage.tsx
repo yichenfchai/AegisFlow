@@ -8,7 +8,10 @@ import {
   buildsAPI,
   BUILD_STATUS_TEXT,
   BUILD_STATUS_TONE,
+  BUILD_STAGE_STATUS_TEXT,
+  BUILD_STAGE_STATUS_TONE,
   type Build,
+  type BuildStage,
   type BuildStatus,
   type LogEvent,
 } from '@/api/builds'
@@ -31,6 +34,72 @@ const LOG_POLL_MS = 1000
 const LOG_TAIL_GRACE_MS = 6000
 
 const isTerminal = (status: BuildStatus) => TERMINAL_STATUSES.includes(status)
+
+/**
+ * 阶段耗时：未开始显示 —，运行中显示「进行中」，已结束按秒展示（与构建时间戳
+ * 一致，数据库只存 Unix 秒，所以亚秒阶段会显示 0s）。
+ */
+function stageDuration(stage: BuildStage): string {
+  if (stage.startedAt === undefined) return '—'
+  if (stage.finishedAt === undefined) return '进行中'
+  return `${Math.max(0, stage.finishedAt - stage.startedAt)}s`
+}
+
+/**
+ * 构建阶段时间线（批次 H2）：按 position 展示名称、状态徽章、耗时、退出码与
+ * 命令快照；运行中的阶段高亮。构建详情随既有轮询/SSE 状态帧刷新，阶段状态因此
+ * 自动更新。没有阶段快照的旧构建（schema v22 之前）不渲染该区块。
+ */
+function BuildStagesTimeline({ stages }: { stages: BuildStage[] }) {
+  return (
+    <section
+      aria-labelledby="build-stages-heading"
+      className="mb-space-lg rounded-lg border border-surface-container-highest bg-surface-container p-space-xl"
+    >
+      <div className="mb-space-md flex items-center justify-between gap-space-md">
+        <h2 id="build-stages-heading" className="text-title-md font-semibold">
+          构建阶段
+        </h2>
+        <span className="text-body-sm text-outline">共 {stages.length} 个，按顺序执行</span>
+      </div>
+      <ol className="space-y-space-sm">
+        {stages.map((stage) => (
+          <li
+            key={stage.position}
+            data-testid="build-stage"
+            className={`rounded-lg border px-space-lg py-space-md ${
+              stage.status === 'running'
+                ? 'border-brand/60 bg-brand/10'
+                : 'border-surface-container-highest bg-surface-container-low'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-space-sm">
+              <div className="flex items-center gap-space-md">
+                <span className="font-mono text-label-sm text-outline">{stage.position + 1}</span>
+                <span className="text-body-sm font-medium text-on-surface">{stage.name}</span>
+                <span data-testid="stage-status" className="inline-flex">
+                  <StatusBadge tone={BUILD_STAGE_STATUS_TONE[stage.status]}>
+                    {BUILD_STAGE_STATUS_TEXT[stage.status]}
+                  </StatusBadge>
+                </span>
+              </div>
+              <div className="flex items-center gap-space-lg text-body-sm text-on-surface-variant">
+                <span data-testid="stage-duration">耗时 {stageDuration(stage)}</span>
+                {stage.exitCode !== undefined && <span data-testid="stage-exit-code">退出码 {stage.exitCode}</span>}
+                {stage.startedAt !== undefined && (
+                  <span className="text-outline">开始 {fmtRel(stage.startedAt * 1000)}</span>
+                )}
+              </div>
+            </div>
+            <p className="mt-space-sm whitespace-pre-wrap break-all font-mono text-label-sm text-outline">
+              {stage.command}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </section>
+  )
+}
 
 function opError(cause: unknown, conflict = '构建状态不允许该操作'): string {
   if (cause instanceof ApiError) {
@@ -333,7 +402,9 @@ export function BuildDetailPage() {
         subtitle={`${project?.name ?? build.projectId.slice(0, 8)} · 分支 ${build.branch || '—'} · ${fmtRel(build.createdAt * 1000)}`}
         actions={
           <>
-            <StatusBadge tone={BUILD_STATUS_TONE[build.status]}>{BUILD_STATUS_TEXT[build.status]}</StatusBadge>
+            <span data-testid="build-status" className="inline-flex">
+              <StatusBadge tone={BUILD_STATUS_TONE[build.status]}>{BUILD_STATUS_TEXT[build.status]}</StatusBadge>
+            </span>
             {build.status === 'queued' || build.status === 'running' ? (
               canWrite ? (
                 <Button variant="danger" icon="stop_circle" disabled={cancelling} onClick={() => void cancel()}>
@@ -356,6 +427,8 @@ export function BuildDetailPage() {
         </p>
       )}
 
+      {build.stages !== undefined && build.stages.length > 0 && <BuildStagesTimeline stages={build.stages} />}
+
       <div className="grid grid-cols-[340px_1fr] gap-gutter">
         <div className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl space-y-space-lg self-start">
           <MetaRow label="项目">
@@ -368,8 +441,7 @@ export function BuildDetailPage() {
           </MetaRow>
           <MetaRow label="构建命令">
             <span className="font-mono break-all">{build.command}</span>
-          </MetaRow>
-          <MetaRow label="触发者">
+          </MetaRow>          <MetaRow label="触发者">
             <span className="font-mono" title={build.triggeredBy}>
               {build.triggeredBy.slice(0, 8)}
             </span>
@@ -379,7 +451,7 @@ export function BuildDetailPage() {
           <MetaRow label="结束时间">{build.finishedAt ? fmtRel(build.finishedAt * 1000) : '—'}</MetaRow>
           <MetaRow label="耗时">{duration}</MetaRow>
           <p className="text-label-sm text-outline pt-space-md border-t border-surface-container-highest">
-            命令快照在触发时固化，之后修改项目命令不影响本次构建。
+            阶段与命令快照在触发时固化，之后修改项目配置不影响本次构建。
           </p>
         </div>
 

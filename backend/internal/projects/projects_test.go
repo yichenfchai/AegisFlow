@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/dbmigrate"
 	"github.com/yichenfchai/AegisFlow/backend/internal/tenants"
@@ -548,5 +549,154 @@ func TestConcurrentRenameMapsUniqueViolationToConflict(t *testing.T) {
 	current, err := s.Get(ctx, testActor, alpha.ID)
 	if err != nil || current.Name != "alpha" {
 		t.Fatalf("project after lost rename = %+v err=%v", current, err)
+	}
+}
+
+// TestBuildStagesValidationAndLifecycle covers the batch H2 project-side stage
+// configuration: field bounds, name uniqueness (case-sensitive), the
+// create/update replacement semantics, ordered reads (including list pages),
+// the empty list meaning "legacy single buildCommand mode", archived-project
+// read-only behavior, and that no stage command text reaches the audit detail.
+func TestBuildStagesValidationAndLifecycle(t *testing.T) {
+	s, db := testService(t)
+	ctx := context.Background()
+
+	invalid := [][]ProjectStage{
+		{{Name: "", Command: "echo one"}},
+		{{Name: "trailing ", Command: "echo one"}},
+		{{Name: "line\nbreak", Command: "echo one"}},
+		{{Name: strings.Repeat("n", 65), Command: "echo one"}},
+		{{Name: "build", Command: ""}},
+		{{Name: "build", Command: " \n\t "}},
+		{{Name: "build", Command: strings.Repeat("c", 4097)}},
+		{{Name: "build", Command: string([]byte{0xff, 0xfe})}},
+		{{Name: "dup", Command: "echo one"}, {Name: "dup", Command: "echo two"}},
+	}
+	for i, stages := range invalid {
+		if _, err := s.Create(ctx, testActor, Input{Name: fmt.Sprintf("invalid-stage-%d", i), Stages: stages}); !errors.Is(err, ErrValidation) {
+			t.Fatalf("Create with invalid stages[%d] error = %v", i, err)
+		}
+	}
+	tooMany := make([]ProjectStage, maxProjectStages+1)
+	for i := range tooMany {
+		tooMany[i] = ProjectStage{Name: fmt.Sprintf("stage-%d", i), Command: "echo x"}
+	}
+	if _, err := s.Create(ctx, testActor, Input{Name: "too-many-stages", Stages: tooMany}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("21 stages error = %v", err)
+	}
+	// The stage command limit is deliberately larger than the 512-byte legacy
+	// buildCommand: 600 bytes is valid for a stage.
+	longCommand := "echo " + strings.Repeat("a", 600)
+	if _, err := s.Create(ctx, testActor, Input{Name: "long-stage-command", Stages: []ProjectStage{{Name: "build", Command: longCommand}}}); err != nil {
+		t.Fatalf("600-byte stage command rejected: %v", err)
+	}
+
+	// Names are unique case-sensitively on the raw value, so "Build" and
+	// "build" may coexist, and a multi-line command is preserved verbatim.
+	project, err := s.Create(ctx, testActor, Input{Name: "staged-project", Stages: []ProjectStage{
+		{Name: "Build", Command: "echo build"},
+		{Name: "build", Command: "echo lower"},
+		{Name: "multi-line", Command: "echo one\necho two"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(project.Stages) != 3 || project.Stages[0].Name != "Build" || project.Stages[1].Name != "build" || project.Stages[2].Command != "echo one\necho two" {
+		t.Fatalf("created project stages = %+v", project.Stages)
+	}
+
+	// Reads return the stages ordered by position. A project without stages
+	// serializes an empty array (never null) so clients can rely on it.
+	got, err := s.Get(ctx, testActor, project.ID)
+	if err != nil || len(got.Stages) != 3 || got.Stages[2].Name != "multi-line" {
+		t.Fatalf("Get stages = %+v err=%v", got, err)
+	}
+	legacy, err := s.Create(ctx, testActor, Input{Name: "legacy-stage-project", BuildCommand: "echo legacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Stages == nil || len(legacy.Stages) != 0 {
+		t.Fatalf("legacy project stages = %#v, want empty non-nil", legacy.Stages)
+	}
+	list, total, err := s.List(ctx, testActor, "", 100, 0)
+	if err != nil || total < 2 {
+		t.Fatalf("list = %d/%d err=%v", len(list), total, err)
+	}
+	found := false
+	for _, item := range list {
+		if item.ID == project.ID {
+			found = len(item.Stages) == 3 && item.Stages[0].Name == "Build"
+		}
+	}
+	if !found {
+		t.Fatalf("list did not return the project's ordered stages: %+v", list)
+	}
+
+	// A stage-only patch replaces the whole ordered list inside one transaction
+	// and does not require touching the other project fields.
+	replaced := []ProjectStage{{Name: "first", Command: "echo first"}, {Name: "second", Command: "echo second"}}
+	updated, err := s.Update(ctx, testActor, project.ID, Patch{Stages: &replaced})
+	if err != nil || len(updated.Stages) != 2 || updated.Stages[0].Name != "first" || updated.Stages[1].Name != "second" {
+		t.Fatalf("stage replacement = %+v err=%v", updated.Stages, err)
+	}
+	reloaded, err := s.Get(ctx, testActor, project.ID)
+	if err != nil || len(reloaded.Stages) != 2 || reloaded.Stages[1].Command != "echo second" {
+		t.Fatalf("reloaded stages = %+v err=%v", reloaded.Stages, err)
+	}
+	// An invalid replacement is rejected before anything is written.
+	duplicate := []ProjectStage{{Name: "same", Command: "echo one"}, {Name: "same", Command: "echo two"}}
+	if _, err = s.Update(ctx, testActor, project.ID, Patch{Stages: &duplicate}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("duplicate stage update error = %v", err)
+	}
+	if reloaded, err = s.Get(ctx, testActor, project.ID); err != nil || len(reloaded.Stages) != 2 || reloaded.Stages[0].Name != "first" {
+		t.Fatalf("failed update changed stages: %+v err=%v", reloaded.Stages, err)
+	}
+
+	// [] clears the stage configuration and restores the legacy mode.
+	empty := []ProjectStage{}
+	cleared, err := s.Update(ctx, testActor, project.ID, Patch{Stages: &empty})
+	if err != nil || len(cleared.Stages) != 0 || cleared.Stages == nil {
+		t.Fatalf("clear stages = %+v err=%v", cleared.Stages, err)
+	}
+
+	// An archived project is read-only; stage edits are rejected like field edits.
+	if _, err = s.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Update(ctx, testActor, project.ID, Patch{Stages: &replaced}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stage edit on archived project error = %v", err)
+	}
+	if _, err = s.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Audit detail never contains command text (stage names/commands are not
+	// secrets, but the established project audit style records only that fields
+	// changed).
+	var details []string
+	rows, err := db.QueryContext(ctx, `SELECT detail FROM auth_audit WHERE action='project.update'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var detail string
+		if err = rows.Scan(&detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(details) == 0 {
+		t.Fatal("no project.update audit rows")
+	}
+	for _, detail := range details {
+		for _, command := range []string{"echo", "one", "two", "first", "second"} {
+			if strings.Contains(detail, command) {
+				t.Fatalf("project audit detail leaked stage command text: %q", detail)
+			}
+		}
 	}
 }
