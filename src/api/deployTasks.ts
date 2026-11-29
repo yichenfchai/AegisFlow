@@ -1,6 +1,7 @@
 /** Real deployment-task and approval APIs; project-scoped reads and writes. */
-import { apiRequest } from '@/stores/session'
+import { apiBlobRequest, apiRequest } from '@/stores/session'
 import type { Page } from '@/api/account'
+import { artifactDownloadFilename, type BuildArtifactDownload } from '@/api/builds'
 
 export type DeploymentStatus =
   | 'queued'
@@ -14,6 +15,20 @@ export type DeploymentStatus =
 
 export type DeploymentEnvironment = 'development' | 'staging' | 'production'
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired'
+
+/**
+ * 部署关联的构建产物快照（批次 H4）。元数据在创建部署时从 build_artifacts
+ * 复制到部署行，之后产物行被删除也不改写历史记录；此时 `id` 为空串，其余快照
+ * 字段仍可读（详情页提示“历史产物记录已清理”，无法下载）。
+ */
+export interface DeploymentArtifact {
+  /** 仍存在的产物行 id；产物行已清理时为空串 */
+  id: string
+  name: string
+  path: string
+  size: number
+  sha256: string
+}
 
 export interface Deployment {
   id: string
@@ -35,6 +50,8 @@ export interface Deployment {
   createdAt: number
   startedAt: number
   finishedAt: number
+  /** 关联的构建产物快照；未关联时为 null（字段始终存在）。 */
+  artifact: DeploymentArtifact | null
 }
 
 export interface DeploymentEvent {
@@ -70,8 +87,31 @@ export interface DeployInput {
   targetId: string
   version: string
   buildId?: string
+  /**
+   * 可选关联的构建产物 id（批次 H4）。必须是同项目成功构建收集到的产物；只传
+   * 产物时后端会自动采用其所属构建作为部署的 buildId 快照。
+   */
+  artifactId?: string
   /** Optional unless the target environment is in AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS. */
   reviewId?: string
+}
+
+/**
+ * 下载部署关联的构建产物（批次 H4）：复用既有 build artifacts 下载接口
+ * `GET /builds/{buildId}/artifacts/{artifactId}`，走带 Authorization 的
+ * fetch→Blob（token 不进 URL）。无关联产物、产物行已清理（id 为空）或部署缺少
+ * 构建快照时返回 null，由页面显示不可下载的原因。
+ */
+export async function downloadDeploymentArtifact(
+  deployment: Pick<Deployment, 'buildId' | 'artifact'>,
+): Promise<BuildArtifactDownload | null> {
+  const artifact = deployment.artifact
+  if (!artifact || artifact.id === '' || deployment.buildId === '') return null
+  const { blob } = await apiBlobRequest(
+    `/builds/${encodeURIComponent(deployment.buildId)}/artifacts/${encodeURIComponent(artifact.id)}`,
+    { headers: { Accept: 'application/octet-stream' } },
+  )
+  return { blob, filename: artifactDownloadFilename(artifact.name) }
 }
 
 /**

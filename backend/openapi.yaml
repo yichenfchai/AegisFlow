@@ -93,7 +93,7 @@ tags:
   - name: DeploymentTargets
     description: Admin-only deployment targets with encrypted credentials and connectivity probes
   - name: Deployments
-    description: Deployment tasks, lifecycle events, cancellation and rollback; every route is authorized against the project write overlay and filtered by project visibility
+    description: Deployment tasks with an optional build-artifact association, lifecycle events, cancellation and rollback; every route is authorized against the project write overlay and filtered by project visibility
   - name: Approvals
     description: Admin-only deployment approval queue (approve, reject, expiry)
   - name: Reviews
@@ -1927,6 +1927,14 @@ paths:
         semantic version (1-64 chars of A-Z a-z 0-9 . _ + -). buildId is
         optional and must reference a succeeded build of the same project.
         deploymentNumber is allocated per project under the project row lock.
+        artifactId is optional (batch H4): it must reference an artifact
+        collected by a succeeded build of the same project and tenant, and its
+        metadata (name, path, size, sha256) is snapshotted into the deployment so
+        a later artifact/file cleanup never rewrites the historical record. When
+        buildId is omitted the artifact's build becomes the deployment's buildId
+        snapshot; when both are supplied they must agree. A missing, foreign
+        project/tenant or non-succeeded-build artifact is 400 validation_failed,
+        so artifact ids cannot be enumerated across projects or tenants.
         reviewId is optional and records an approved review of the same project
         as the deployment's review snapshot. When the target environment is
         listed in AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS (empty by default,
@@ -1939,8 +1947,8 @@ paths:
         production) the new deployment starts in awaiting_approval instead of
         queued; a pending approval is created in the same transaction, approvalId
         is set and approving moves it to queued. Every create writes a
-        deployment.create audit row, and approval.request when approval is
-        required, in the same transaction.
+        deployment.create audit row (artifact link appended as artifact=<id>),
+        and approval.request when approval is required, in the same transaction.
       security:
         - bearerAuth: []
       parameters:
@@ -2123,10 +2131,18 @@ paths:
         otherwise). A new deployment is created (queued, or awaiting_approval
         when the target environment requires approval) with rollbackOf set to
         the source id and version set to the version being restored; the source
-        row is unchanged. reviewId follows the same review gate as a fresh
-        deployment: it is required when the target environment is in
-        AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS and must always reference an
-        approved review of the same project (400 validation_failed otherwise).
+        row is unchanged. When the source deployment carries an artifact
+        snapshot (batch H4), the rollback deployment inherits the same artifact
+        snapshot: the metadata is copied from the source deployment row and the
+        live artifact id is carried over while the artifact row still exists
+        (an artifact row cleaned up after the source was created leaves the id
+        empty and the snapshot readable); the source buildId snapshot is kept
+        when the build row still exists so the artifact stays addressable. The
+        artifact file itself is not re-distributed: the deploy-target payload
+        and execution semantics are unchanged. reviewId follows the same review
+        gate as a fresh deployment: it is required when the target environment
+        is in AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS and must always reference
+        an approved review of the same project (400 validation_failed otherwise).
         Repeated rollbacks create multiple rows: deployment is not idempotent,
         and the audit trail records each attempt.
       security:
@@ -4357,10 +4373,23 @@ components:
         total: { type: integer, minimum: 0 }
         limit: { type: integer, minimum: 1, maximum: 100 }
         offset: { type: integer, minimum: 0 }
+    DeploymentArtifact:
+      type: object
+      additionalProperties: false
+      required: [id, name, path, size, sha256]
+      description: Build-artifact snapshot recorded on a deployment at creation time (batch H4). The metadata is copied out of build_artifacts, so a later artifact row/file cleanup never rewrites what the deployment history says; the server-side storage key is never exposed.
+      properties:
+        id:
+          type: string
+          description: Live artifact id; empty when the artifact row was deleted after the deployment was created (the foreign key is ON DELETE SET NULL) and only the snapshot remains
+        name: { type: string, description: Base file name recorded in the snapshot }
+        path: { type: string, description: Slash-separated path inside the build workspace recorded in the snapshot }
+        size: { type: integer, format: int64, minimum: 0, description: Byte length recorded in the snapshot }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: Hex SHA-256 recorded in the snapshot; also the download ETag }
     Deployment:
       type: object
       additionalProperties: false
-      required: [id, projectId, targetId, targetName, targetEndpoint, targetEnvironment, deploymentNumber, status, version, buildId, rollbackOf, approvalId, reviewId, triggeredBy, detail, createdAt, startedAt, finishedAt]
+      required: [id, projectId, targetId, targetName, targetEndpoint, targetEnvironment, deploymentNumber, status, version, buildId, rollbackOf, approvalId, reviewId, triggeredBy, detail, createdAt, startedAt, finishedAt, artifact]
       properties:
         id: { type: string }
         projectId: { type: string }
@@ -4371,7 +4400,7 @@ components:
         deploymentNumber: { type: integer, format: int64, minimum: 1, description: Per-project monotonic sequence }
         status: { type: string, enum: [queued, awaiting_approval, running, succeeded, failed, cancelled, interrupted, rejected], description: awaiting_approval means a pending approval blocks execution; rejected is terminal and set by a rejection or approval expiry }
         version: { type: string }
-        buildId: { type: string, description: Optional succeeded build snapshot; empty when not linked }
+        buildId: { type: string, description: Optional succeeded build snapshot; empty when not linked. When an artifact is linked and buildId was omitted, this is the artifact's build }
         rollbackOf: { type: string, description: Source deployment id when this is a rollback; empty otherwise }
         approvalId: { type: string, description: Approval request id when the target environment required approval; empty otherwise }
         reviewId: { type: string, description: Approved review snapshot when the deployment was gated on a review; empty when the review gate was disabled and no review was supplied }
@@ -4380,6 +4409,11 @@ components:
         createdAt: { type: integer, format: int64, description: Unix seconds }
         startedAt: { type: integer, format: int64, description: Unix seconds; 0 while queued }
         finishedAt: { type: integer, format: int64, description: Unix seconds; 0 while unfinished }
+        artifact:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/DeploymentArtifact'
+          description: Build-artifact snapshot linked at creation time (all created/rolled-back/read deployments return the field); null when the deployment has no associated artifact. A non-null snapshot with an empty id means the artifact row was cleaned up after the deployment was recorded
     DeploymentPage:
       type: object
       additionalProperties: false
@@ -4416,7 +4450,8 @@ components:
       properties:
         targetId: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
         version: { type: string, pattern: '^[A-Za-z0-9._+-]{1,64}$' }
-        buildId: { type: string, description: Optional; must be a succeeded build of the same project }
+        buildId: { type: string, description: 'Optional; must be a succeeded build of the same project. When artifactId is supplied and buildId is omitted, the artifact''s build is adopted; when both are supplied they must match.' }
+        artifactId: { type: string, description: 'Optional (batch H4): must reference an artifact collected by a succeeded build of the same project and tenant. Its metadata is snapshotted into the deployment and the linked artifact is returned as artifact. Missing/foreign/non-succeeded-build artifacts are 400 validation_failed. The artifact file is not distributed to the deployment target.' }
         reviewId: { type: string, description: 'Optional unless the target environment is in AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS; must reference an approved review of the same project. Recorded as the deployment review snapshot.' }
     RollbackDeploymentInput:
       type: object

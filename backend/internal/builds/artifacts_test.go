@@ -463,7 +463,9 @@ func TestWorkerArtifactDatabaseFailureCleansFiles(t *testing.T) {
 	project := createArtifactProject(t, s, "artifact-db-failure", artifactCommand("hello-artifact"), []string{"out/**"})
 	// Remove the target table after migration so the insert fails. The test's
 	// isolated schema makes this safe and the build row/log tables stay usable.
-	if _, err := s.db.ExecContext(context.Background(), `DROP TABLE build_artifacts`); err != nil {
+	// CASCADE also drops the schema-v24 deployments.artifact_id foreign key that
+	// references build_artifacts; deployments are unrelated to this worker test.
+	if _, err := s.db.ExecContext(context.Background(), `DROP TABLE build_artifacts CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	build, err := s.Trigger(context.Background(), testActor, project.ID, "")

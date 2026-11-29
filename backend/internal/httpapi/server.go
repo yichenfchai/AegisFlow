@@ -1452,7 +1452,7 @@ func (s *Server) checkDeploymentTarget(c *gin.Context) {
 func (s *Server) deploymentError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, deployments.ErrValidation):
-		s.fail(c, 400, "validation_failed", "project, target, version, buildId, reviewId or approval reason is invalid, the target is disabled, an approved review of this project is required (environment or project policy), the project policy may require the latest scan verdict to be passed, no earlier succeeded version can be rolled back to, or the request is not acceptable")
+		s.fail(c, 400, "validation_failed", "project, target, version, buildId, artifactId, reviewId or approval reason is invalid, the target is disabled, artifactId must reference an artifact collected by a succeeded build of the same project (and buildId must match that artifact's build when both are supplied), an approved review of this project is required (environment or project policy), the project policy may require the latest scan verdict to be passed, no earlier succeeded version can be rolled back to, or the request is not acceptable")
 	case errors.Is(err, deployments.ErrConflict):
 		s.fail(c, 409, "conflict", "deployment or approval is already terminal, is not in the expected state for this operation, or the deployment is no longer awaiting approval")
 	case errors.Is(err, deployments.ErrNotFound):
@@ -1471,16 +1471,17 @@ func (s *Server) createDeployment(c *gin.Context) {
 		return
 	}
 	var input struct {
-		TargetID string `json:"targetId"`
-		Version  string `json:"version"`
-		BuildID  string `json:"buildId"`
-		ReviewID string `json:"reviewId"`
+		TargetID   string `json:"targetId"`
+		Version    string `json:"version"`
+		BuildID    string `json:"buildId"`
+		ReviewID   string `json:"reviewId"`
+		ArtifactID string `json:"artifactId"`
 	}
 	if !s.decode(c, &input) {
 		return
 	}
 	deployment, err := s.deployments.CreateDeployment(c.Request.Context(), actorFrom(c), c.Param("id"), deployments.DeployInput{
-		TargetID: input.TargetID, Version: input.Version, BuildID: input.BuildID, ReviewID: input.ReviewID,
+		TargetID: input.TargetID, Version: input.Version, BuildID: input.BuildID, ReviewID: input.ReviewID, ArtifactID: input.ArtifactID,
 	})
 	if err != nil {
 		s.deploymentError(c, err)

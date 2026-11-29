@@ -32,9 +32,27 @@ const (
 	ActionDeployRollback = "deployment.rollback"
 )
 
+// buildSucceeded is the only build status a deployment may reference; it is a
+// literal because this package deliberately does not import internal/builds.
+const buildSucceeded = "succeeded"
+
 // versionPattern accepts a tag, short SHA or semantic version, and rejects
 // whitespace and path separators (design §7).
 var versionPattern = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
+
+// DeploymentArtifact is the build-artifact snapshot a deployment records at
+// creation time (batch H4). The five fields are copied out of build_artifacts so
+// a later artifact/file cleanup never rewrites what the deployment history says.
+// ID stays empty when the artifact row was deleted afterwards (the foreign key
+// is ON DELETE SET NULL) while the snapshot fields keep the historical record
+// readable; BuildID on the deployment is the snapshot of the artifact's build.
+type DeploymentArtifact struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
 
 // Deployment is one deploy attempt. Target fields are the snapshot taken at
 // trigger time; history stays explainable after the target is edited. TenantID
@@ -60,18 +78,25 @@ type Deployment struct {
 	CreatedAt         int64  `json:"createdAt"`
 	StartedAt         int64  `json:"startedAt"`
 	FinishedAt        int64  `json:"finishedAt"`
+	// Artifact is the build-artifact snapshot linked at creation time; nil
+	// serializes as null when the deployment has no associated artifact.
+	Artifact *DeploymentArtifact `json:"artifact"`
 }
 
 // DeployInput creates a deployment. BuildID is optional; when present it must
-// reference a succeeded build of the same project. ReviewID is optional unless
-// the target environment is in the configured review-required set; when present
-// it must reference an approved review of the same project and is recorded on
-// the deployment as a snapshot.
+// reference a succeeded build of the same project. ArtifactID is optional; when
+// present it must reference an artifact collected by a succeeded build of the
+// same project, its build is adopted into BuildID when BuildID is empty, and
+// both must agree when supplied together. ReviewID is optional unless the target
+// environment is in the configured review-required set; when present it must
+// reference an approved review of the same project and is recorded on the
+// deployment as a snapshot.
 type DeployInput struct {
-	TargetID string
-	Version  string
-	BuildID  string
-	ReviewID string
+	TargetID   string
+	Version    string
+	BuildID    string
+	ReviewID   string
+	ArtifactID string
 }
 
 // DeploymentEvent is one lifecycle (system) or upstream response line.
@@ -83,18 +108,32 @@ type DeploymentEvent struct {
 	CreatedAt    int64  `json:"createdAt"`
 }
 
-const deploymentColumns = `id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,started_at,finished_at`
+const deploymentColumns = `id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,started_at,finished_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256`
 
 func scanDeployment(row rowScanner) (Deployment, error) {
 	var d Deployment
 	var reviewID sql.NullString
+	var artifactID sql.NullString
+	var artifactName, artifactPath, artifactSHA256 string
+	var artifactSize int64
 	if err := row.Scan(&d.ID, &d.TenantID, &d.ProjectID, &d.TargetID, &d.TargetName, &d.TargetEndpoint, &d.TargetEnvironment,
 		&d.DeploymentNumber, &d.Status, &d.Version, &d.BuildID, &d.RollbackOf, &d.ApprovalID, &reviewID, &d.TriggeredBy,
-		&d.Detail, &d.CreatedAt, &d.StartedAt, &d.FinishedAt); err != nil {
+		&d.Detail, &d.CreatedAt, &d.StartedAt, &d.FinishedAt,
+		&artifactID, &artifactName, &artifactPath, &artifactSize, &artifactSHA256); err != nil {
 		return Deployment{}, err
 	}
 	if reviewID.Valid {
 		d.ReviewID = reviewID.String
+	}
+	// The snapshot columns are the association marker: an artifact id may be
+	// NULL after the artifact row was deleted (ON DELETE SET NULL) while the
+	// snapshot stays populated, and a legacy row has all of them empty.
+	if artifactID.Valid || artifactName != "" || artifactPath != "" || artifactSHA256 != "" {
+		artifact := &DeploymentArtifact{Name: artifactName, Path: artifactPath, Size: artifactSize, SHA256: artifactSHA256}
+		if artifactID.Valid {
+			artifact.ID = artifactID.String
+		}
+		d.Artifact = artifact
 	}
 	return d, nil
 }
@@ -145,6 +184,85 @@ func validVersion(version string) error {
 	return nil
 }
 
+// artifactSnapshot is the artifact state captured into a deployment row (batch
+// H4): the four build_artifacts metadata fields plus the build that collected
+// the file. ID is the live artifact row; a rollback inheriting a snapshot whose
+// row was cleaned up keeps the snapshot with an empty ID.
+type artifactSnapshot struct {
+	ID      string
+	BuildID string
+	Name    string
+	Path    string
+	Size    int64
+	SHA256  string
+}
+
+// deploymentArtifact converts the capture into the API snapshot shape.
+func (a *artifactSnapshot) deploymentArtifact() *DeploymentArtifact {
+	if a == nil {
+		return nil
+	}
+	return &DeploymentArtifact{ID: a.ID, Name: a.Name, Path: a.Path, Size: a.Size, SHA256: a.SHA256}
+}
+
+// resolveArtifactForDeployment loads an artifact a create request references
+// inside the deployment transaction. The artifact must have been collected by a
+// succeeded build of the same project and tenant; a missing artifact, another
+// project's artifact, a foreign tenant's artifact and an artifact of a
+// non-succeeded build are all one ErrValidation (400 validation_failed), so the
+// endpoint cannot be used to enumerate artifacts across projects or tenants.
+func resolveArtifactForDeployment(ctx context.Context, tx *sql.Tx, tenantID, projectID, artifactID string) (artifactSnapshot, error) {
+	invalid := fmt.Errorf("%w: artifactId must reference an artifact collected by a succeeded build of this project", ErrValidation)
+	var artifact artifactSnapshot
+	var buildStatus string
+	err := tx.QueryRowContext(ctx, `SELECT a.id,a.build_id,a.name,a.path,a.size,a.sha256,b.status
+	 FROM build_artifacts a JOIN builds b ON b.id=a.build_id
+	 WHERE a.id=$1 AND b.project_id=$2 AND b.tenant_id=$3`, artifactID, projectID, tenantID).
+		Scan(&artifact.ID, &artifact.BuildID, &artifact.Name, &artifact.Path, &artifact.Size, &artifact.SHA256, &buildStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return artifactSnapshot{}, invalid
+	}
+	if err != nil {
+		return artifactSnapshot{}, err
+	}
+	if buildStatus != buildSucceeded {
+		return artifactSnapshot{}, invalid
+	}
+	return artifact, nil
+}
+
+// inheritedArtifactForRollback builds the snapshot a rollback deployment inherits
+// from its source deployment. The snapshot fields always come from the source
+// deployment row (the trigger-time record); the artifact id is carried over only
+// while the row still exists in the same project/tenant and its build is still a
+// succeeded build, because the foreign key would otherwise turn the insert into
+// a 500 instead of a 400. The artifact file itself is never touched: a rollback
+// keeps the same deploy-target execution semantics and only records the
+// traceability link.
+func inheritedArtifactForRollback(ctx context.Context, tx *sql.Tx, tenantID, projectID string, source *Deployment) (*artifactSnapshot, error) {
+	if source.Artifact == nil {
+		return nil, nil
+	}
+	artifact := &artifactSnapshot{Name: source.Artifact.Name, Path: source.Artifact.Path, Size: source.Artifact.Size, SHA256: source.Artifact.SHA256}
+	if source.Artifact.ID == "" {
+		return artifact, nil
+	}
+	var found int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM build_artifacts a JOIN builds b ON b.id=a.build_id
+	 WHERE a.id=$1 AND b.project_id=$2 AND b.tenant_id=$3 AND b.status=$4`,
+		source.Artifact.ID, projectID, tenantID, buildSucceeded).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The artifact row was cleaned up after the source deployment was
+		// created: keep the snapshot, drop only the live id.
+		return artifact, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	artifact.ID = source.Artifact.ID
+	return artifact, nil
+}
+
 func validDeploymentStatus(status string) bool {
 	switch status {
 	case DeployQueued, DeployAwaitingApproval, DeployRunning, DeploySucceeded, DeployFailed, DeployCancelled, DeployInterrupted, DeployRejected:
@@ -182,7 +300,10 @@ func requireActiveProjectForDeployment(ctx context.Context, tx *sql.Tx, projectI
 // CreateDeployment enqueues one deploy attempt. The project row lock allocates
 // deployment_number from projects.deploy_count (the build_count pattern), the
 // target snapshot is captured inside the same transaction, and the audit row
-// commits with the deployment.
+// commits with the deployment. An optional artifactId is resolved and
+// snapshotted in the same transaction: it must be an artifact of a succeeded
+// build of this project, and its build becomes the deployment's buildId snapshot
+// when buildId was omitted (or must agree when both are supplied).
 func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projectID string, input DeployInput) (Deployment, error) {
 	if !auth.ValidID(projectID) {
 		return Deployment{}, fmt.Errorf("%w: invalid project id", ErrValidation)
@@ -195,6 +316,9 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 	}
 	if input.BuildID != "" && !auth.ValidID(input.BuildID) {
 		return Deployment{}, fmt.Errorf("%w: invalid build id", ErrValidation)
+	}
+	if input.ArtifactID != "" && !auth.ValidID(input.ArtifactID) {
+		return Deployment{}, fmt.Errorf("%w: invalid artifact id", ErrValidation)
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -213,6 +337,22 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 	if err = validateSecretTransport(target.Endpoint, target.HasSecret); err != nil {
 		return Deployment{}, err
 	}
+	// Artifact resolution happens before the gates so every input reference is
+	// validated in the same transaction; it does not change the gate order
+	// (review/scan policy, then the approval state machine).
+	buildID := input.BuildID
+	var artifact *artifactSnapshot
+	if input.ArtifactID != "" {
+		resolved, resolveErr := resolveArtifactForDeployment(ctx, tx, actor.TenantID, projectID, input.ArtifactID)
+		if resolveErr != nil {
+			return Deployment{}, resolveErr
+		}
+		if buildID != "" && buildID != resolved.BuildID {
+			return Deployment{}, fmt.Errorf("%w: buildId must match the artifact's build", ErrValidation)
+		}
+		buildID = resolved.BuildID
+		artifact = &resolved
+	}
 	// The review gate runs before the approval state machine: a required or
 	// supplied review must already be approved, so a deployment can never be
 	// enqueued (or await approval) without its change review. The project policy
@@ -221,7 +361,7 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 	if err != nil {
 		return Deployment{}, err
 	}
-	deployment, err := s.enqueueDeployment(ctx, tx, actor, projectID, target, input.Version, input.BuildID, input.ReviewID, "", policyApplied, ActionDeployCreate)
+	deployment, err := s.enqueueDeployment(ctx, tx, actor, projectID, target, input.Version, buildID, input.ReviewID, "", artifact, policyApplied, ActionDeployCreate)
 	if err != nil {
 		return Deployment{}, err
 	}
@@ -239,14 +379,17 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 // the same transaction, approval_id is set, and both the deployment action and
 // approval.request are audited. reviewID is the approved review that gated the
 // deployment (already validated by the caller) and is snapshotted on the row.
+// artifact is the already-validated artifact snapshot (nil when none) and is
+// copied into the deployment's snapshot columns in the same insert.
 // policyApplied reports that the project automation policy contributed a
 // requirement, which the detail records as policy=<projectId> so an audit reader
 // can tell why a deployment was gated even when the environment gate is off.
 // Detail follows design §8: create records approval=required|none, rollback
-// records the source and version; both append review=<id> when gated and
-// policy=<projectId> when the project policy applied.
+// records the source and version; both append review=<id> when gated,
+// artifact=<id> when an artifact is linked and policy=<projectId> when the
+// project policy applied.
 func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.Actor, projectID string, target targetSnapshot,
-	version, buildID, reviewID, rollbackOf string, policyApplied bool, action string) (Deployment, error) {
+	version, buildID, reviewID, rollbackOf string, artifact *artifactSnapshot, policyApplied bool, action string) (Deployment, error) {
 	var count int64
 	var projectStatus, projectTenantID string
 	err := tx.QueryRowContext(ctx, `SELECT deploy_count,status,tenant_id FROM projects WHERE id=$1 AND tenant_id=$2 FOR UPDATE`, projectID, actor.TenantID).Scan(&count, &projectStatus, &projectTenantID)
@@ -290,18 +433,28 @@ func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.
 		ID: id, TenantID: projectTenantID, ProjectID: projectID, TargetID: target.ID, TargetName: target.Name,
 		TargetEndpoint: target.Endpoint, TargetEnvironment: target.Environment, DeploymentNumber: count + 1,
 		Status: status, Version: version, BuildID: buildID, RollbackOf: rollbackOf, ApprovalID: approvalID,
-		ReviewID: reviewID, TriggeredBy: actor.ID, CreatedAt: now,
+		ReviewID: reviewID, TriggeredBy: actor.ID, CreatedAt: now, Artifact: artifact.deploymentArtifact(),
 	}
-	// review_id is nullable: an ungated deployment stores NULL rather than an
-	// empty string, which would violate the review foreign key.
+	// review_id and artifact_id are nullable: an ungated/unsourced row stores
+	// NULL rather than an empty string, which would violate the foreign keys.
 	var reviewValue any
 	if reviewID != "" {
 		reviewValue = reviewID
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at)
-	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'',$16)`,
+	var artifactValue any
+	artifactName, artifactPath, artifactSHA256 := "", "", ""
+	var artifactSize int64
+	if artifact != nil && artifact.ID != "" {
+		artifactValue = artifact.ID
+	}
+	if artifact != nil {
+		artifactName, artifactPath, artifactSize, artifactSHA256 = artifact.Name, artifact.Path, artifact.Size, artifact.SHA256
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256)
+	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'',$16,$17,$18,$19,$20,$21)`,
 		deployment.ID, projectTenantID, projectID, deployment.TargetID, deployment.TargetName, deployment.TargetEndpoint, deployment.TargetEnvironment,
-		deployment.DeploymentNumber, status, version, buildID, rollbackOf, approvalID, reviewValue, actor.ID, now); err != nil {
+		deployment.DeploymentNumber, status, version, buildID, rollbackOf, approvalID, reviewValue, actor.ID, now,
+		artifactValue, artifactName, artifactPath, artifactSize, artifactSHA256); err != nil {
 		return Deployment{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE projects SET deploy_count=$2 WHERE id=$1 AND tenant_id=$3`, projectID, deployment.DeploymentNumber, projectTenantID); err != nil {
@@ -320,6 +473,12 @@ func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.
 	}
 	if reviewID != "" {
 		detail += " review=" + reviewID
+	}
+	if artifact != nil && artifact.ID != "" {
+		// The audit trail stores only the artifact id (never file content or a
+		// storage location); a snapshot whose row was cleaned up has no id, so
+		// there is nothing safe to append.
+		detail += " artifact=" + artifact.ID
 	}
 	if policyApplied {
 		detail += " policy=" + projectID
@@ -564,6 +723,34 @@ func (s *Service) RollbackDeployment(ctx context.Context, actor auth.Actor, id, 
 	if err = validateSecretTransport(target.Endpoint, target.HasSecret); err != nil {
 		return Deployment{}, err
 	}
+	// A rollback deployment inherits its source deployment's artifact snapshot
+	// so the rollback record stays traceable to the artifact the source attempt
+	// carried (the live id is kept only while the artifact row still exists).
+	// The artifact file itself is not re-distributed: the deploy-target payload
+	// and execution semantics stay unchanged.
+	artifact, err := inheritedArtifactForRollback(ctx, tx, source.TenantID, source.ProjectID, &source)
+	if err != nil {
+		return Deployment{}, err
+	}
+	buildID := ""
+	if artifact != nil && source.BuildID != "" {
+		// The source build snapshot is what the inherited artifact belongs to;
+		// keeping it lets the detail page download the artifact while the row
+		// still exists (an empty buildId would make the download unaddressable).
+		// A build row that was cleaned up manually is dropped from the snapshot
+		// instead of turning the rollback into a 400: the artifact snapshot is
+		// the traceability record, the build link is best effort.
+		var found int
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM builds WHERE id=$1 AND project_id=$2 AND tenant_id=$3 AND status=$4`,
+			source.BuildID, source.ProjectID, source.TenantID, buildSucceeded).Scan(&found)
+		switch {
+		case err == nil:
+			buildID = source.BuildID
+		case errors.Is(err, sql.ErrNoRows):
+		default:
+			return Deployment{}, err
+		}
+	}
 	// A rollback is a second deploy attempt of the same project, so it passes
 	// the same review and project-policy gates as a fresh deployment before the
 	// approval machine.
@@ -571,7 +758,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, actor auth.Actor, id, 
 	if err != nil {
 		return Deployment{}, err
 	}
-	deployment, err := s.enqueueDeployment(ctx, tx, actor, source.ProjectID, target, version, "", reviewID, source.ID, policyApplied, ActionDeployRollback)
+	deployment, err := s.enqueueDeployment(ctx, tx, actor, source.ProjectID, target, version, buildID, reviewID, source.ID, artifact, policyApplied, ActionDeployRollback)
 	if err != nil {
 		return Deployment{}, err
 	}

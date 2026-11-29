@@ -5,14 +5,19 @@ import { Button, ConfirmDialog, PageHeader } from '@/components/ui/DataTable'
 import { StatusBadge } from '@/components/ui/Badge'
 import {
   deployTasksAPI,
+  downloadDeploymentArtifact,
   isDeploymentTerminal,
   DEPLOY_ENVIRONMENT_TEXT,
   DEPLOY_ENVIRONMENT_TONE,
   DEPLOYMENT_STATUS_TEXT,
   DEPLOYMENT_STATUS_TONE,
+  type Deployment,
   type DeploymentEvent,
   type DeploymentStatus,
 } from '@/api/deployTasks'
+import { artifactShortSha, artifactSizeText } from '@/features/builds/buildArtifacts'
+import { downloadBlob } from '@/api/audit'
+import { artifactDownloadHint } from './deployArtifact'
 import { projectsAPI } from '@/api/projects'
 import { ApiError } from '@/api/http'
 import { errorText } from '@/api/errors'
@@ -100,6 +105,106 @@ function useDeploymentEvents(
   return state.deploymentId === deploymentId
     ? { lines: state.lines, error: state.error }
     : { lines: [], error: '' }
+}
+
+/** 部署产物下载失败的中文映射：404 表示文件已被清理，不渲染后端英文 message。 */
+function deploymentArtifactError(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.status === 404) return '产物文件或记录已被清理，无法下载。'
+    if (cause.status === 403) return '当前账号没有下载该产物的权限。'
+    if (cause.status === 401) return '登录状态已失效，请重新登录后重试。'
+  }
+  return errorText(cause, '下载产物失败，请稍后重试')
+}
+
+/**
+ * 部署产物卡片（批次 H4）：展示创建部署时的产物快照（名称、路径、大小、
+ * sha256 前 12 位）与下载按钮。下载复用既有 build artifacts 下载接口
+ * `GET /builds/{deployment.buildId}/artifacts/{artifact.id}`，走带 Bearer 的
+ * fetch→Blob（token 不进 URL）。产物行已被清理（快照 id 为空）或部署缺少构建
+ * 快照时按钮禁用并说明原因，历史记录仍可读。
+ */
+function DeploymentArtifactCard({ deployment }: { deployment: Deployment }) {
+  const artifact = deployment.artifact
+  const [downloading, setDownloading] = useState(false)
+  const [downloadError, setDownloadError] = useState('')
+  if (!artifact) return null
+  const hint = artifactDownloadHint(deployment)
+
+  const download = async () => {
+    if (downloading) return
+    setDownloadError('')
+    setDownloading(true)
+    try {
+      const result = await downloadDeploymentArtifact(deployment)
+      if (!result) {
+        setDownloadError('产物记录已清理或缺少构建记录，无法下载。')
+        return
+      }
+      downloadBlob(result.blob, result.filename)
+    } catch (cause) {
+      setDownloadError(deploymentArtifactError(cause))
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="deployment-artifacts-heading"
+      data-testid="deployment-artifact"
+      className="mb-space-lg rounded-lg border border-surface-container-highest bg-surface-container p-space-xl"
+    >
+      <div className="mb-space-md flex flex-wrap items-center justify-between gap-space-md">
+        <h2 id="deployment-artifacts-heading" className="text-title-md font-semibold">
+          部署产物
+        </h2>
+        <span className="text-body-sm text-outline">创建部署时记录的构建产物快照</span>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-space-md rounded border border-surface-container-highest bg-surface-container-low px-space-lg py-space-md">
+        <div className="min-w-0 space-y-space-xs">
+          <div className="flex flex-wrap items-center gap-space-md">
+            <span data-testid="deployment-artifact-name" className="break-all font-mono text-body-sm text-on-surface">
+              {artifact.name}
+            </span>
+            <span data-testid="deployment-artifact-size" className="text-label-sm text-outline">
+              {artifactSizeText(artifact.size)}
+            </span>
+            <span
+              data-testid="deployment-artifact-sha"
+              className="font-mono text-label-sm text-outline"
+              title={`sha256: ${artifact.sha256}`}
+            >
+              sha256 {artifactShortSha(artifact.sha256)}
+            </span>
+          </div>
+          <p className="break-all font-mono text-label-sm text-outline" title={artifact.path}>
+            {artifact.path || '历史产物记录已清理'}
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          ariaLabel={`下载部署产物 ${artifact.name}`}
+          disabled={downloading || hint !== ''}
+          onClick={() => void download()}
+        >
+          {downloading ? '下载中...' : '下载产物'}
+        </Button>
+      </div>
+      {hint && (
+        <p role="status" className="mt-space-md text-body-sm text-on-surface-variant">
+          {hint}
+        </p>
+      )}
+      {downloadError && (
+        <p role="alert" className="mt-space-md text-body-sm text-error">
+          {downloadError}
+        </p>
+      )}
+    </section>
+  )
 }
 
 /** 部署详情（真实接口）：状态、审批、事件与取消/回滚。 */
@@ -313,34 +418,37 @@ export function DeploymentDetailPage() {
           </p>
         </aside>
 
-        <section className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl self-start">
-          <div className="flex items-center justify-between mb-space-md">
-            <h2 className="text-headline-md font-semibold">事件</h2>
-            <span className="text-label-sm text-outline">
-              {terminal ? '部署已结束' : '每 1.5 秒轮询'}
-            </span>
-          </div>
-          <div className="bg-surface-container-lowest border border-surface-container-highest rounded max-h-[460px] overflow-y-auto p-space-lg font-mono text-body-sm">
-            {events.lines.length === 0 && !events.error ? (
-              <p className="text-outline">等待事件...</p>
-            ) : (
-              events.lines.map((line) => (
-                <div key={line.id} className="whitespace-pre-wrap break-all leading-relaxed">
-                  <span className="text-outline">[{line.stream}]</span>{' '}
-                  <span className={line.stream === 'system' ? 'text-on-surface-variant' : 'text-on-surface'}>
-                    {line.message}
-                  </span>
-                </div>
-              ))
+        <div className="min-w-0 space-y-space-lg">
+          <DeploymentArtifactCard deployment={deployment} />
+          <section className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl self-start">
+            <div className="flex items-center justify-between mb-space-md">
+              <h2 className="text-headline-md font-semibold">事件</h2>
+              <span className="text-label-sm text-outline">
+                {terminal ? '部署已结束' : '每 1.5 秒轮询'}
+              </span>
+            </div>
+            <div className="bg-surface-container-lowest border border-surface-container-highest rounded max-h-[460px] overflow-y-auto p-space-lg font-mono text-body-sm">
+              {events.lines.length === 0 && !events.error ? (
+                <p className="text-outline">等待事件...</p>
+              ) : (
+                events.lines.map((line) => (
+                  <div key={line.id} className="whitespace-pre-wrap break-all leading-relaxed">
+                    <span className="text-outline">[{line.stream}]</span>{' '}
+                    <span className={line.stream === 'system' ? 'text-on-surface-variant' : 'text-on-surface'}>
+                      {line.message}
+                    </span>
+                  </div>
+                ))
+              )}
+              <div ref={endRef} />
+            </div>
+            {events.error && (
+              <p role="alert" className="mt-space-md text-body-sm text-error">
+                {events.error}
+              </p>
             )}
-            <div ref={endRef} />
-          </div>
-          {events.error && (
-            <p role="alert" className="mt-space-md text-body-sm text-error">
-              {events.error}
-            </p>
-          )}
-        </section>
+          </section>
+        </div>
       </div>
 
       <ConfirmDialog
