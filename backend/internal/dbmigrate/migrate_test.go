@@ -995,3 +995,104 @@ func TestDeploymentArtifactMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("build artifacts after build delete = %d err=%v (ON DELETE CASCADE missing)", artifacts, err)
 	}
 }
+
+// TestRepoCredentialURLBindingMigrationUpgradesExistingDeployment replays the
+// schema up to v24 (the state every deployment of the previous release runs
+// before the security upgrade), seeds existing projects and their credential
+// rows, then applies v25 and asserts the security fix: the new
+// project_repo_credentials.repo_url column is NOT NULL TEXT with an empty-string
+// default, every existing row is backfilled from its project's repo_url, other
+// credential columns are untouched, and a legacy row whose project repoUrl is
+// empty upgrades too (the documented reason there is no CHECK constraint: the
+// write path and the worker enforce a non-empty binding instead of aborting a
+// production upgrade on historical data).
+func TestRepoCredentialURLBindingMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 24; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const boundProjectID = "credential-url-project-1"
+	const unboundProjectID = "credential-url-project-2"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,repo_url,status,created_at,updated_at)
+		VALUES($1,$2,'credential-url-project','https://git.example.com/team/app.git','active',100,100)`, boundProjectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	// A v24 deployment could have a credential row whose project repoUrl was
+	// cleared after the credential was saved; the backfill must not abort.
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,repo_url,status,created_at,updated_at)
+		VALUES($1,$2,'credential-url-legacy-project','','active',100,100)`, unboundProjectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	sealed := []byte{1, 2, 3, 4}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,username,ciphertext,key_version,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token','deploy-bot',$2,3,'u1','u2',100,200)`, boundProjectID, sealed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token',$2,'u1','u1',100,100)`, unboundProjectID, sealed); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply repository-credential URL binding migration over existing rows: %v", err)
+	}
+
+	info, ok := columnState(t, db, "project_repo_credentials", "repo_url")
+	if !ok || info != (columnInfo{dataType: "text", isNullable: "NO"}) {
+		t.Fatalf("project_repo_credentials.repo_url = %+v (exists=%v)", info, ok)
+	}
+	var columnDefault string
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(column_default,'') FROM information_schema.columns
+		WHERE table_schema=current_schema() AND table_name='project_repo_credentials' AND column_name='repo_url'`).Scan(&columnDefault); err != nil {
+		t.Fatal(err)
+	}
+	if columnDefault != "''::text" {
+		t.Fatalf("repo_url default = %q, want an empty-string default", columnDefault)
+	}
+
+	// Existing rows are backfilled from their project and otherwise untouched.
+	var boundURL, boundUsername string
+	var boundCipher []byte
+	var boundKeyVersion int
+	if err := db.QueryRowContext(ctx, `SELECT repo_url,username,ciphertext,key_version FROM project_repo_credentials WHERE project_id=$1`, boundProjectID).
+		Scan(&boundURL, &boundUsername, &boundCipher, &boundKeyVersion); err != nil {
+		t.Fatalf("existing credential disappeared: %v", err)
+	}
+	if boundURL != "https://git.example.com/team/app.git" || boundUsername != "deploy-bot" || boundKeyVersion != 3 || string(boundCipher) != string(sealed) {
+		t.Fatalf("existing credential after v25 = url=%q username=%q version=%d cipher=%v", boundURL, boundUsername, boundKeyVersion, boundCipher)
+	}
+	var legacyURL string
+	if err := db.QueryRowContext(ctx, `SELECT repo_url FROM project_repo_credentials WHERE project_id=$1`, unboundProjectID).Scan(&legacyURL); err != nil {
+		t.Fatalf("legacy credential disappeared: %v", err)
+	}
+	if legacyURL != "" {
+		t.Fatalf("legacy credential repo_url = %q, want the honest empty backfill", legacyURL)
+	}
+
+	// New writes carry an explicit binding; the column default keeps an explicit
+	// column list from the previous release working during a rolling upgrade.
+	const newProjectID = "credential-url-project-3"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,repo_url,status,created_at,updated_at)
+		VALUES($1,$2,'credential-url-project-3','https://git.example.com/team/new.git','active',100,100)`, newProjectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,repo_url,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token',$2,'https://git.example.com/team/new.git','u1','u1',100,100)`, newProjectID, sealed); err != nil {
+		t.Fatalf("insert with explicit repo_url: %v", err)
+	}
+	var newURL string
+	if err := db.QueryRowContext(ctx, `SELECT repo_url FROM project_repo_credentials WHERE project_id=$1`, newProjectID).Scan(&newURL); err != nil || newURL != "https://git.example.com/team/new.git" {
+		t.Fatalf("new credential repo_url = %q err=%v", newURL, err)
+	}
+}

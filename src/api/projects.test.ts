@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   projectsAPI,
   repoCredentialsAPI,
+  repoURLIsNonLoopbackHTTP,
   repoURLSupportsCredential,
   REPO_CREDENTIAL_KIND_TEXT,
   type RepoCredentialMetadata,
@@ -102,20 +103,45 @@ describe('repoCredentialsAPI', () => {
 })
 
 describe('repoURLSupportsCredential', () => {
-  it('accepts only http(s) repository URLs', () => {
+  it('accepts https everywhere and plain http only on a loopback host', () => {
     expect(repoURLSupportsCredential('https://github.com/example/private.git')).toBe(true)
-    expect(repoURLSupportsCredential('http://git.internal.example/team/app.git')).toBe(true)
     expect(repoURLSupportsCredential('  https://github.com/example/private.git  ')).toBe(true)
+    expect(repoURLSupportsCredential('http://localhost:8080/team/app.git')).toBe(true)
+    expect(repoURLSupportsCredential('http://LOCALHOST/team/app.git')).toBe(true)
+    expect(repoURLSupportsCredential('http://127.0.0.1:3000/team/app.git')).toBe(true)
+    expect(repoURLSupportsCredential('http://127.200.1.9/team/app.git')).toBe(true)
+    expect(repoURLSupportsCredential('http://[::1]:8080/team/app.git')).toBe(true)
+  })
+
+  it('rejects non-loopback plain http, other schemes and inline credentials', () => {
     for (const unsupported of [
       '',
+      'http://git.internal.example/team/app.git',
+      'http://localhost.evil.example/team/app.git',
+      'http://127.0.0.1.example.com/team/app.git',
+      'https://user:pass@github.com/example/private.git',
       'git@github.com:example/private.git',
       'file:///srv/repos/app',
       '/srv/repos/app',
       'D:\\repos\\app',
       'ftp://example.com/app.git',
+      'https://',
     ]) {
       expect(repoURLSupportsCredential(unsupported)).toBe(false)
     }
+  })
+})
+
+describe('repoURLIsNonLoopbackHTTP', () => {
+  it('flags exactly the plain-http URLs that may not carry a credential', () => {
+    expect(repoURLIsNonLoopbackHTTP('http://git.internal.example/team/app.git')).toBe(true)
+    expect(repoURLIsNonLoopbackHTTP('http://example.com/app.git')).toBe(true)
+    expect(repoURLIsNonLoopbackHTTP('http://localhost:8080/app.git')).toBe(false)
+    expect(repoURLIsNonLoopbackHTTP('http://127.0.0.1:8080/app.git')).toBe(false)
+    expect(repoURLIsNonLoopbackHTTP('http://[::1]:8080/app.git')).toBe(false)
+    expect(repoURLIsNonLoopbackHTTP('https://git.internal.example/app.git')).toBe(false)
+    expect(repoURLIsNonLoopbackHTTP('git@github.com:example/app.git')).toBe(false)
+    expect(repoURLIsNonLoopbackHTTP('')).toBe(false)
   })
 })
 

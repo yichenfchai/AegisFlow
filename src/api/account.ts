@@ -108,6 +108,8 @@ export const AUDIT_ACTION_TEXT: Record<string, string> = {
   'project.member_add': '添加项目成员',
   'project.member_update': '变更成员角色',
   'project.member_remove': '移除项目成员',
+  'project.repo_credential.set': '设置私有仓库凭据',
+  'project.repo_credential.clear': '清除私有仓库凭据',
   'build.trigger': '触发构建',
   'build.cancel': '取消构建',
   'deployment.create': '创建部署',

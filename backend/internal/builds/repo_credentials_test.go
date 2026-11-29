@@ -12,15 +12,20 @@ import (
 
 // fakeRepoCredentials is the test double of RepoCredentialProvider: builds tests
 // can inject credentials or failures without a credential-store database row.
+// repoURL is the URL binding the real store persists with the credential.
 type fakeRepoCredentials struct {
 	username string
 	token    string
+	repoURL  string
 	ok       bool
 	err      error
 }
 
-func (f fakeRepoCredentials) ForBuild(context.Context, string) (string, string, bool, error) {
-	return f.username, f.token, f.ok, f.err
+func (f fakeRepoCredentials) ForBuild(context.Context, string) (RepoCredential, bool, error) {
+	if f.err != nil {
+		return RepoCredential{}, false, f.err
+	}
+	return RepoCredential{Username: f.username, Token: f.token, RepoURL: f.repoURL}, f.ok, nil
 }
 
 func envValue(t *testing.T, env []string, key string) string {
@@ -113,11 +118,12 @@ func TestRedactLiteralValuesFailClosed(t *testing.T) {
 // the stored credential is used only when the snapshot repo URL is http(s), so
 // SSH and local clones keep their pre-H1 behavior.
 func TestRepositoryCredentialOnlyAppliesToHTTPSRepositories(t *testing.T) {
-	provider := fakeRepoCredentials{username: "bot", token: "token-value", ok: true}
+	const repoURL = "https://git.example.com/team/app.git"
+	provider := fakeRepoCredentials{username: "bot", token: "token-value", repoURL: repoURL, ok: true}
 	service := &Service{repoCredentials: provider}
-	build := &Build{ProjectID: "projectcredential00001", RepoURL: "https://git.example.com/team/app.git"}
+	build := &Build{ProjectID: "projectcredential00001", RepoURL: repoURL}
 	credential, err := service.repositoryCredential(context.Background(), build)
-	if err != nil || credential == nil || credential.Token != "token-value" || credential.Username != "bot" {
+	if err != nil || credential == nil || credential.Token != "token-value" || credential.Username != "bot" || credential.RepoURL != repoURL {
 		t.Fatalf("https credential = %+v err=%v", credential, err)
 	}
 	for _, repoURL := range []string{"git@github.com:example/app.git", "file:///srv/repos/app", "/srv/repos/app", ""} {
@@ -132,10 +138,41 @@ func TestRepositoryCredentialOnlyAppliesToHTTPSRepositories(t *testing.T) {
 	}
 	// An empty stored username falls back to the token placeholder the worker
 	// will put in the Basic header.
-	service = &Service{repoCredentials: fakeRepoCredentials{token: "token-value", ok: true}}
+	service = &Service{repoCredentials: fakeRepoCredentials{token: "token-value", repoURL: repoURL, ok: true}}
 	credential, err = service.repositoryCredential(context.Background(), build)
 	if err != nil || credential == nil || credential.Username != defaultCredentialUsername {
 		t.Fatalf("default username credential = %+v err=%v", credential, err)
+	}
+}
+
+// TestRepositoryCredentialIsBoundToTheRepositoryURL pins the F1 fix in the
+// worker: a credential saved for one repoUrl can never be injected for another
+// one. A different URL, a URL that only differs in untrimmed whitespace outside
+// the stored normal form, and an empty binding all fail closed with the generic
+// binding error; only a trimmed exact match returns the credential.
+func TestRepositoryCredentialIsBoundToTheRepositoryURL(t *testing.T) {
+	build := &Build{ProjectID: "projectcredential00001", RepoURL: "https://git.example.com/team/app.git"}
+	provider := fakeRepoCredentials{username: "bot", token: "token-value", repoURL: "  https://git.example.com/team/app.git  ", ok: true}
+	credential, err := (&Service{repoCredentials: provider}).repositoryCredential(context.Background(), build)
+	if err != nil || credential == nil || credential.Token != "token-value" {
+		t.Fatalf("matching trimmed URL credential = %+v err=%v", credential, err)
+	}
+	for name, bound := range map[string]string{
+		"different URL":  "https://attacker.example/evil.git",
+		"http downgrade": "http://git.example.com/team/app.git",
+		"empty binding":  "",
+		"different path": "https://git.example.com/team/other.git",
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := fakeRepoCredentials{username: "bot", token: "token-value", repoURL: bound, ok: true}
+			credential, err := (&Service{repoCredentials: provider}).repositoryCredential(context.Background(), build)
+			if credential != nil || !errors.Is(err, ErrRepoCredentialURLMismatch) {
+				t.Fatalf("credential = %+v err=%v, want the binding mismatch", credential, err)
+			}
+			if strings.Contains(err.Error(), "token-value") {
+				t.Fatalf("binding error leaked the token: %v", err)
+			}
+		})
 	}
 }
 

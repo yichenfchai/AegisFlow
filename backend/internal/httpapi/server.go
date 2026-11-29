@@ -865,10 +865,34 @@ func (s *Server) updateProject(c *gin.Context) {
 		stages := projectStages(*input.Stages)
 		patch.Stages = &stages
 	}
+	// A repoUrl change invalidates the stored repository credential: the token is
+	// bound to the URL it was saved for, so continuing to use it for the new URL
+	// is exactly the cross-host leak this batch closes. Read the current project
+	// before the update (the service still performs the authoritative visibility
+	// and write authorization inside its transaction) and compare afterwards with
+	// the committed value, so a no-op repoUrl PATCH does not clear anything. The
+	// credential removal and its audit row commit in one transaction; if that
+	// cleanup fails the worker-side URL binding still makes any build against the
+	// new URL fail closed, so the project update is reported as successful.
+	var previousRepoURL string
+	trackRepoURL := input.RepoURL != nil && s.repoCredentials != nil
+	if trackRepoURL {
+		current, getErr := s.projects.Get(c.Request.Context(), actorFrom(c), c.Param("id"))
+		if getErr != nil {
+			s.projectError(c, getErr)
+			return
+		}
+		previousRepoURL = current.RepoURL
+	}
 	project, err := s.projects.Update(c.Request.Context(), actorFrom(c), c.Param("id"), patch)
 	if err != nil {
 		s.projectError(c, err)
 		return
+	}
+	if trackRepoURL && project.RepoURL != previousRepoURL {
+		if clearErr := s.repoCredentials.InvalidateForURLChange(c.Request.Context(), actorFrom(c), project.ID); clearErr != nil {
+			s.logger.ErrorContext(c.Request.Context(), "invalidating repository credential after repoUrl change failed", "requestId", requestID(c), "projectId", project.ID, "error", clearErr)
+		}
 	}
 	s.respond(c, 200, project)
 }

@@ -125,9 +125,52 @@ export interface RepoCredentialInput {
   token: string
 }
 
-/** 只有 http(s) 仓库可以保存凭据（file:///、git@、本地路径不支持）。 */
+/**
+ * 本机回环主机（与后端 repoauth 规则对齐）：localhost（不区分大小写）、
+ * 127.0.0.0/8 与 ::1。只有这类地址允许使用明文 http:// 携带凭据，因为 token
+ * 不会离开本机。
+ */
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase()
+  if (host === 'localhost') return true
+  if (host.startsWith('[') && host.endsWith(']')) {
+    return host.slice(1, -1) === '::1'
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  return ipv4 !== null && Number(ipv4[1]) === 127
+}
+
+/** 解析 http(s) 仓库地址；非 http(s)、空白或无法解析时返回 null。 */
+function parseHTTPRepoURL(repoUrl: string): URL | null {
+  const value = repoUrl.trim()
+  if (!/^https?:\/\//i.test(value)) return null
+  try {
+    const parsed = new URL(value)
+    return parsed.hostname === '' ? null : parsed
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 该仓库地址是否允许保存私有仓库凭据（与后端 repoauth.validateRepoURL 对齐）：
+ * https:// 始终允许；http:// 仅允许本机回环 host（localhost、127.0.0.0/8、::1）；
+ * file:///、git@、本地路径、内联 userinfo 与未知 scheme 均不允许。非回环
+ * http:// 的 Basic token 会明文过网，因此即使后端项目本身接受该公开仓库地址，
+ * 凭据区也必须禁用保存。
+ */
 export function repoURLSupportsCredential(repoUrl: string): boolean {
-  return /^https?:\/\//i.test(repoUrl.trim())
+  const parsed = parseHTTPRepoURL(repoUrl)
+  if (!parsed) return false
+  if (parsed.username !== '' || parsed.password !== '') return false
+  if (parsed.protocol === 'https:') return true
+  return isLoopbackHostname(parsed.hostname)
+}
+
+/** 仅用于展示/测试：该地址是否为「非回环 http」——凭据因明文传输被禁止。 */
+export function repoURLIsNonLoopbackHTTP(repoUrl: string): boolean {
+  const parsed = parseHTTPRepoURL(repoUrl)
+  return parsed !== null && parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)
 }
 
 export const repoCredentialsAPI = {

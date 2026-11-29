@@ -294,6 +294,13 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 					writer.systemf("build cancelled")
 					s.skipQueuedStages(build.ID)
 					return
+				case errors.Is(credentialErr, ErrRepoCredentialURLMismatch):
+					// The stored token is bound to a different URL than this
+					// build's repo_url snapshot (or to no URL at all). Fail
+					// closed without any credential-bearing network request; the
+					// message never contains the token.
+					slog.Default().Error("repository credential bound to a different repository URL", "build_id", build.ID, "project_id", build.ProjectID)
+					writer.systemf("%s", ErrRepoCredentialURLMismatch)
 				default:
 					slog.Default().Error("repository credential unavailable", "build_id", build.ID, "project_id", build.ProjectID, "error", credentialErr)
 					writer.systemf("repository credential unavailable; the private repository cannot be cloned without it")
@@ -554,24 +561,34 @@ func (s *Service) finish(build *Build, status string) {
 // pre-H1 behavior for public repositories). Only http(s) repositories can carry
 // a credential; a project whose repoUrl is SSH or a local path clones without
 // one. The returned credential lives in memory for the clone only.
+//
+// The credential is bound to the project repo_url it was saved for: when the
+// stored snapshot (or the build snapshot) differs after trimming, or the binding
+// is empty, the build must fail closed instead of sending the token to the new
+// URL. This is the defense-in-depth layer behind the HTTP layer, which clears
+// the credential when a project repoUrl changes.
 func (s *Service) repositoryCredential(ctx context.Context, build *Build) (*RepoCredential, error) {
 	if s.repoCredentials == nil || !httpRepoURL(build.RepoURL) {
 		return nil, nil
 	}
-	username, token, ok, err := s.repoCredentials.ForBuild(ctx, build.ProjectID)
+	credential, ok, err := s.repoCredentials.ForBuild(ctx, build.ProjectID)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, nil
 	}
-	if token == "" {
+	if credential.Token == "" {
 		return nil, errors.New("stored repository credential is empty")
 	}
-	if username == "" {
-		username = defaultCredentialUsername
+	boundRepoURL := strings.TrimSpace(credential.RepoURL)
+	if boundRepoURL == "" || boundRepoURL != strings.TrimSpace(build.RepoURL) {
+		return nil, ErrRepoCredentialURLMismatch
 	}
-	return &RepoCredential{Username: username, Token: token}, nil
+	if credential.Username == "" {
+		credential.Username = defaultCredentialUsername
+	}
+	return &credential, nil
 }
 
 // cancelled reports whether an operator moved the build out of running while a

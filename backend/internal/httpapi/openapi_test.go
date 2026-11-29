@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/goccy/go-yaml"
+	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 )
 
 // openAPIMethods are the path-item keys that declare an operation. Anything
@@ -117,6 +118,42 @@ func TestOpenAPIContractReferencesAndRoutes(t *testing.T) {
 	if len(expiresIn) != 4 || expiresIn["description"] != "Access lifetime in seconds, capped by the absolute session deadline" {
 		t.Fatalf("invalid expiresIn schema: %+v", expiresIn)
 	}
+	// The audit contract must list every action the credential store writes: the
+	// frontend label map and the audit filter dropdown are generated from this
+	// enum, so a new action without a contract entry is an observable bug.
+	auditEntry := schemas["AuditEntry"].(map[string]any)
+	auditProperties := auditEntry["properties"].(map[string]any)
+	actionSchema := auditProperties["action"].(map[string]any)
+	actionEnum, ok := actionSchema["enum"].([]any)
+	if !ok {
+		t.Fatal("AuditEntry.action has no enum")
+	}
+	documentedActions := make(map[string]bool, len(actionEnum))
+	for _, action := range actionEnum {
+		if name, ok := action.(string); ok {
+			documentedActions[name] = true
+		}
+	}
+	for _, action := range []string{repoauth.ActionSet, repoauth.ActionClear} {
+		if !documentedActions[action] {
+			t.Errorf("AuditEntry.action enum is missing %q", action)
+		}
+	}
+	objectTypeSchema := auditProperties["objectType"].(map[string]any)
+	objectTypeEnum, ok := objectTypeSchema["enum"].([]any)
+	if !ok {
+		t.Fatal("AuditEntry.objectType has no enum")
+	}
+	documentedTypes := make(map[string]bool, len(objectTypeEnum))
+	for _, objectType := range objectTypeEnum {
+		if name, ok := objectType.(string); ok {
+			documentedTypes[name] = true
+		}
+	}
+	if !documentedTypes[repoauth.ObjectType] {
+		t.Errorf("AuditEntry.objectType enum is missing %q", repoauth.ObjectType)
+	}
+
 	paths, ok := document["paths"].(map[string]any)
 	if !ok {
 		t.Fatal("missing paths")

@@ -32,15 +32,15 @@ type repoauthProvider struct {
 	service *repoauth.Service
 }
 
-func (p repoauthProvider) ForBuild(ctx context.Context, projectID string) (string, string, bool, error) {
+func (p repoauthProvider) ForBuild(ctx context.Context, projectID string) (RepoCredential, bool, error) {
 	credential, err := p.service.ForBuild(ctx, projectID)
 	if errors.Is(err, repoauth.ErrNotFound) {
-		return "", "", false, nil
+		return RepoCredential{}, false, nil
 	}
 	if err != nil {
-		return "", "", false, err
+		return RepoCredential{}, false, err
 	}
-	return credential.Username, credential.Token, true, nil
+	return RepoCredential{Username: credential.Username, Token: credential.Token, RepoURL: credential.RepoURL}, true, nil
 }
 
 // smartHTTPServer serves one directory of bare repositories through
@@ -283,6 +283,71 @@ func TestBuildCloneWithoutCredentialFailsForPrivateRepository(t *testing.T) {
 	assertLogHidesCredential(t, logs, "unused-token")
 	if got := server.Denied.Load(); got == 0 {
 		t.Fatal("the private repository accepted an unauthenticated clone")
+	}
+}
+
+// TestBuildFailsClosedWhenCredentialBoundToDifferentRepositoryURL is the F1
+// attack regression end to end: a credential saved for repository A must never
+// be sent to repository B after the project repoUrl is changed. The change is
+// performed by a plain global member (a public project keeps that write model
+// on purpose) through the project service directly, which is the strictest
+// variant: it simulates the HTTP-layer credential cleanup not having run (race
+// or failure), so only the worker-side URL binding protects the token. The build
+// must fail before any network request: both servers see zero requests and the
+// log contains neither the token nor the Authorization header.
+func TestBuildFailsClosedWhenCredentialBoundToDifferentRepositoryURL(t *testing.T) {
+	requireGit(t)
+	repositoryRoot := t.TempDir()
+	branch := bareRepositoryWithFile(t, repositoryRoot, "private.git", "marker.txt", "private-content")
+	const username = "deploy-bot"
+	const token = "bound-credential-token-31d0"
+	legit := newSmartHTTPServer(t, repositoryRoot, username, token)
+	attacker := newSmartHTTPServer(t, repositoryRoot, username, token)
+
+	service, registry, credentials := credentialTestService(t)
+	ctx := context.Background()
+	project, err := registry.Create(ctx, testActor, projects.Input{
+		Name:          "url-binding-project",
+		RepoURL:       legit.Server.URL + "/private.git",
+		DefaultBranch: branch,
+		BuildCommand:  readFileCommand("marker.txt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.KindHTTPSToken, username, token); err != nil {
+		t.Fatal(err)
+	}
+	// A global member who is not a maintainer of the public project may still
+	// change its repoUrl (unchanged project write model, documented).
+	attackerURL := attacker.Server.URL + "/private.git"
+	if _, err = registry.Update(ctx, outsiderActor, project.ID, projects.Patch{RepoURL: &attackerURL}); err != nil {
+		t.Fatalf("member repoUrl change: %v", err)
+	}
+	// The direct service path does not clear the credential: it is still stored
+	// and bound to the old URL, which is exactly what the worker must catch.
+	if metadata, metaErr := credentials.GetMetadata(ctx, testActor, project.ID); metaErr != nil || !metadata.Configured {
+		t.Fatalf("credential row before build = %+v err=%v (the test needs the row to survive the URL change)", metadata, metaErr)
+	}
+	startWorker(t, service)
+	build, err := service.Trigger(ctx, testActor, project.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, service, build.ID, StatusFailed)
+	logs := waitForLog(t, service, build.ID, "bound to a different repository URL")
+	assertLogHidesCredential(t, logs, token, username+":"+token,
+		base64.StdEncoding.EncodeToString([]byte(username+":"+token)))
+	// No credential-bearing request may reach the attacker URL, and the legit
+	// repository is not contacted either because the build snapshot points at B.
+	if got := attacker.Requests.Load(); got != 0 {
+		t.Fatalf("attacker repository received %d request(s): a mismatched credential was used", got)
+	}
+	if got := legit.Requests.Load(); got != 0 {
+		t.Fatalf("legit repository received %d request(s): the changed URL was not used", got)
+	}
+	if got := attacker.lastAuthorization(); got != "" {
+		t.Fatalf("attacker repository saw an Authorization header %q", got)
 	}
 }
 

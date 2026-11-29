@@ -145,20 +145,32 @@ type Service struct {
 
 // RepoCredential is the plaintext HTTPS-token credential injected into one git
 // clone. It exists only in worker memory: it is never stored, logged, audited or
-// placed on a command line.
+// placed on a command line. RepoURL is the repository URL the credential was
+// saved for (schema v25); the worker only injects the token when this value
+// equals the build's repo_url snapshot, so a project repoUrl edit can never
+// redirect an existing token to another host.
 type RepoCredential struct {
 	Username string
 	Token    string
+	RepoURL  string
 }
+
+// ErrRepoCredentialURLMismatch is the generic worker failure for a credential
+// that is bound to a different repository URL (or to no URL at all). It never
+// contains credential material and is also the message written to the build log:
+// the operator must re-save the credential for the current repository.
+var ErrRepoCredentialURLMismatch = errors.New("repository credential is bound to a different repository URL; re-save it for the current repository")
 
 // RepoCredentialProvider resolves a project's repository credential for the
 // build worker. ok is false when the project has no credential (clone without
 // one); err reports a load/decrypt failure, and the worker must fail the build
-// instead of retrying unauthenticated (no silent degradation). Implemented by
+// instead of retrying unauthenticated (no silent degradation). The returned
+// RepoURL is the URL snapshot the credential is bound to; the worker compares it
+// with the build's repo_url before injecting anything. Implemented by
 // internal/repoauth and adapted in cmd/server so builds never imports the
 // credential store.
 type RepoCredentialProvider interface {
-	ForBuild(ctx context.Context, projectID string) (username, token string, ok bool, err error)
+	ForBuild(ctx context.Context, projectID string) (credential RepoCredential, ok bool, err error)
 }
 
 // WithRepoCredentials wires the credential provider. A nil argument keeps the
