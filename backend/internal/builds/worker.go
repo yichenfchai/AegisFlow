@@ -134,8 +134,32 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		if !s.cloneEnabled {
 			writer.systemf("repository configured but cloning is disabled (AEGIS_BUILD_CLONE=false); running in an empty workspace")
 		} else {
+			// Resolve the private-repository credential before cloning. A load or
+			// decrypt failure must fail the build with a generic system line: the
+			// underlying error never contains the token, but the worker does not
+			// forward it either (no silent retry without credentials). A
+			// cancellation/deadline during the lookup is still reported as such.
+			credential, credentialErr := s.repositoryCredential(runCtx, build)
+			if credentialErr != nil {
+				switch {
+				case execCtx.Err() == context.DeadlineExceeded:
+					writer.systemf("build timed out after %s during clone", s.timeout)
+				case ctx.Err() != nil:
+					writer.systemf("interrupted by server shutdown")
+					s.finish(build, StatusInterrupted)
+					return
+				case s.cancelled(build.ID):
+					writer.systemf("build cancelled")
+					return
+				default:
+					slog.Default().Error("repository credential unavailable", "build_id", build.ID, "project_id", build.ProjectID, "error", credentialErr)
+					writer.systemf("repository credential unavailable; the private repository cannot be cloned without it")
+				}
+				s.finish(build, StatusFailed)
+				return
+			}
 			writer.systemf("cloning %s (branch %q)", displayRepoURL(build.RepoURL), build.Branch)
-			if err = s.cloneRepository(runCtx, build.RepoURL, build.Branch, workDir); err != nil {
+			if err = s.cloneRepositoryWithCredential(runCtx, build.RepoURL, build.Branch, workDir, credential); err != nil {
 				switch {
 				case diskStopped.Load() != nil:
 					writer.systemf("%s", diskStopMessage(diskStopped.Load(), s.diskLimit, " during clone"))
@@ -304,6 +328,31 @@ func (s *Service) finish(build *Build, status string) {
 		build.ID, status, time.Now().Unix(), StatusRunning); err != nil {
 		slog.Default().Error("finalize build status failed", "build_id", build.ID, "status", status, "error", err)
 	}
+}
+
+// repositoryCredential resolves the stored credential for a build's project.
+// A nil result means "no credential": the clone proceeds unauthenticated (the
+// pre-H1 behavior for public repositories). Only http(s) repositories can carry
+// a credential; a project whose repoUrl is SSH or a local path clones without
+// one. The returned credential lives in memory for the clone only.
+func (s *Service) repositoryCredential(ctx context.Context, build *Build) (*RepoCredential, error) {
+	if s.repoCredentials == nil || !httpRepoURL(build.RepoURL) {
+		return nil, nil
+	}
+	username, token, ok, err := s.repoCredentials.ForBuild(ctx, build.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	if token == "" {
+		return nil, errors.New("stored repository credential is empty")
+	}
+	if username == "" {
+		username = defaultCredentialUsername
+	}
+	return &RepoCredential{Username: username, Token: token}, nil
 }
 
 // cancelled reports whether an operator moved the build out of running while a

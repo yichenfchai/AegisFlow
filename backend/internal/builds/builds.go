@@ -95,6 +95,36 @@ type Service struct {
 	cloneEnabled   bool
 	allowLocalRepo bool
 	diskLimit      int64
+	// repoCredentials resolves the stored private-repository credential of a
+	// project for the worker. Nil keeps the credential-free behavior; the
+	// interface (primitives only) keeps this package independent of the
+	// credential store, so tests can inject a fake without PostgreSQL.
+	repoCredentials RepoCredentialProvider
+}
+
+// RepoCredential is the plaintext HTTPS-token credential injected into one git
+// clone. It exists only in worker memory: it is never stored, logged, audited or
+// placed on a command line.
+type RepoCredential struct {
+	Username string
+	Token    string
+}
+
+// RepoCredentialProvider resolves a project's repository credential for the
+// build worker. ok is false when the project has no credential (clone without
+// one); err reports a load/decrypt failure, and the worker must fail the build
+// instead of retrying unauthenticated (no silent degradation). Implemented by
+// internal/repoauth and adapted in cmd/server so builds never imports the
+// credential store.
+type RepoCredentialProvider interface {
+	ForBuild(ctx context.Context, projectID string) (username, token string, ok bool, err error)
+}
+
+// WithRepoCredentials wires the credential provider. A nil argument keeps the
+// credential-free path (public repositories and local test builds).
+func (s *Service) WithRepoCredentials(provider RepoCredentialProvider) *Service {
+	s.repoCredentials = provider
+	return s
 }
 
 // New uses the default execution timeout of ten minutes.

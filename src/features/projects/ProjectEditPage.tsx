@@ -1,18 +1,30 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button, Field, Input, PageHeader, Select } from '@/components/ui/DataTable'
+import {
+  Button,
+  ConfirmDialog,
+  Field,
+  Input,
+  PageHeader,
+  Select,
+} from '@/components/ui/DataTable'
 import { StatusBadge } from '@/components/ui/Badge'
 import {
   projectsAPI,
+  repoCredentialsAPI,
+  repoURLSupportsCredential,
   PROJECT_VISIBILITY_TEXT,
+  REPO_CREDENTIAL_KIND_TEXT,
   type Project,
   type ProjectPatch,
   type ProjectVisibility,
+  type RepoCredentialMetadata,
 } from '@/api/projects'
 import { ApiError } from '@/api/http'
 import { errorText } from '@/api/errors'
 import { fmtRel } from '@/api/format'
+import { useSession } from '@/stores/session'
 import { projectFormError, projectWriteError, type ProjectFormValues } from './projectForm'
 
 function formValues(project: Project): ProjectFormValues {
@@ -39,14 +51,59 @@ function buildPatch(project: Project, values: ProjectFormValues): ProjectPatch {
 }
 
 /**
+ * 私有仓库凭据的错误文案：只按状态码/错误码给中文提示，绝不渲染后端英文
+ * message（与 errors.ts 的统一约定一致），也绝不回显请求体里的 token。
+ */
+function repoCredentialWriteError(cause: unknown, action: string): string {
+  if (cause instanceof ApiError) {
+    if (cause.code === 'secrets_not_configured') {
+      return '服务端未配置 AEGIS_SECRET_KEY，暂时无法保存或清除私有仓库凭据；请联系管理员。'
+    }
+    if (cause.status === 400) {
+      return `${action}失败：凭据参数不合法（Token 需 1-4096 字节、用户名 ≤256 字节且不能含控制字符，仓库地址必须是 http(s)，不支持 SSH 私钥）。`
+    }
+    if (cause.status === 403) {
+      return `${action}失败：只有项目维护者或全局管理员可以管理私有仓库凭据。`
+    }
+    if (cause.status === 404) {
+      return `${action}失败：项目不存在或对你不可见。`
+    }
+    if (cause.status === 503) {
+      return `${action}失败：服务依赖暂不可用，请稍后重试。`
+    }
+  }
+  return errorText(cause, `${action}私有仓库凭据失败，请稍后重试`)
+}
+
+/**
  * 项目编辑（真实接口）：复用 PATCH /projects/{id} 修改全部可写字段。
  * 归档项目是只读的——服务端会拒绝字段修改，这里同时禁用表单并说明原因。
+ *
+ * 页面同时承载「私有仓库凭据」区块（批次 H1）：元数据只读展示
+ * （configured/kind/username/更新人/更新时间），token 永不显示；只有项目维护者
+ * 或全局管理员可以保存/清除。token 输入用非受控 ref 读取，成功保存后立即清空
+ * 输入框，不进入 React 状态、查询缓存或任何日志。
  */
 export function ProjectEditPage() {
   const { id = '' } = useParams<{ id: string }>()
+  const { user } = useSession()
   const project = useQuery({
     queryKey: ['project', id],
     queryFn: () => projectsAPI.project(id),
+    enabled: id !== '',
+    retry: false,
+  })
+  // 维护者判定需要成员列表；管理员不看成员也始终可写。
+  const members = useQuery({
+    queryKey: ['project-members', id],
+    queryFn: () => projectsAPI.members(id),
+    enabled: id !== '',
+    retry: false,
+  })
+  // 凭据元数据对项目可见者开放；未配置时 configured=false。
+  const credential = useQuery({
+    queryKey: ['project-repo-credential', id],
+    queryFn: () => repoCredentialsAPI.get(id),
     enabled: id !== '',
     retry: false,
   })
@@ -75,11 +132,34 @@ export function ProjectEditPage() {
       </>
     )
   }
+  const isAdmin = user?.role === 'admin'
+  const myRole = (members.data ?? []).find((member) => member.userId === user?.id)?.role
   // key 里带 updatedAt：数据重新拉取后表单以服务端值为准。
-  return <ProjectEditForm key={`${project.data.id}-${project.data.updatedAt}`} project={project.data} />
+  return (
+    <ProjectEditForm
+      key={`${project.data.id}-${project.data.updatedAt}`}
+      project={project.data}
+      credential={credential.data}
+      credentialLoading={credential.isPending}
+      credentialError={credential.error}
+      canEditCredential={isAdmin || myRole === 'maintainer'}
+    />
+  )
 }
 
-function ProjectEditForm({ project }: { project: Project }) {
+function ProjectEditForm({
+  project,
+  credential,
+  credentialLoading,
+  credentialError,
+  canEditCredential,
+}: {
+  project: Project
+  credential?: RepoCredentialMetadata
+  credentialLoading: boolean
+  credentialError: unknown
+  canEditCredential: boolean
+}) {
   const nav = useNavigate()
   const queryClient = useQueryClient()
   const archived = project.status === 'archived'
@@ -163,7 +243,11 @@ function ProjectEditForm({ project }: { project: Project }) {
             placeholder="主服务"
           />
         </Field>
-        <Field label="仓库地址 / 本地路径" hint="https:// 或 git@ 的 git 地址，或部署机上的绝对路径；选填" htmlFor="project-repo">
+        <Field
+          label="仓库地址 / 本地路径"
+          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；选填。只有 http(s) 仓库可以使用私有仓库凭据"
+          htmlFor="project-repo"
+        >
           <Input
             id="project-repo"
             mono
@@ -226,6 +310,238 @@ function ProjectEditForm({ project }: { project: Project }) {
           </Button>
         </div>
       </form>
+      <RepoCredentialSection
+        project={project}
+        metadata={credential}
+        loading={credentialLoading}
+        loadError={credentialError}
+        canEdit={canEditCredential}
+        archived={archived}
+      />
     </>
+  )
+}
+
+/** 私有仓库凭据区块：状态只读展示 + 维护者/管理员保存与清除。 */
+function RepoCredentialSection({
+  project,
+  metadata,
+  loading,
+  loadError,
+  canEdit,
+  archived,
+}: {
+  project: Project
+  metadata?: RepoCredentialMetadata
+  loading: boolean
+  loadError: unknown
+  canEdit: boolean
+  archived: boolean
+}) {
+  const queryClient = useQueryClient()
+  const formRef = useRef<HTMLFormElement>(null)
+  const [busy, setBusy] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  const configured = metadata?.configured === true
+  const supported = repoURLSupportsCredential(project.repoUrl)
+  const editable = canEdit && !archived
+
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ['project-repo-credential', project.id] })
+
+  const save = async (e?: React.FormEvent<HTMLFormElement>) => {
+    e?.preventDefault()
+    if (busy || !editable || !supported) return
+    const form = formRef.current
+    // token 与用户名都只从非受控输入读取到本次请求体：不进入 React 状态、
+    // 查询缓存或日志。token 成功保存后由 form.reset() 清空。
+    const data = form ? new FormData(form) : null
+    const token = data ? String(data.get('token') ?? '') : ''
+    const username = data ? String(data.get('username') ?? '') : ''
+    setError('')
+    setNotice('')
+    if (token === '') {
+      setError('请输入 Token / 密码')
+      return
+    }
+    setBusy(true)
+    try {
+      await repoCredentialsAPI.set(project.id, {
+        kind: 'https_token',
+        username: username.trim() || undefined,
+        token,
+      })
+      // 立即清空输入框：保存后 token 不再出现在页面或浏览器状态中。
+      formRef.current?.reset()
+      await refresh()
+      setNotice('私有仓库凭据已保存；token 不会回显，之后的构建会以该凭据克隆仓库。')
+    } catch (cause) {
+      setError(repoCredentialWriteError(cause, '保存'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const clear = async () => {
+    setConfirming(false)
+    if (busy || !editable) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await repoCredentialsAPI.clear(project.id)
+      formRef.current?.reset()
+      await refresh()
+      setNotice('私有仓库凭据已清除；之后的构建会以未认证方式克隆仓库（私有仓库将克隆失败）。')
+    } catch (cause) {
+      setError(repoCredentialWriteError(cause, '清除'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="repo-credential-heading"
+      className="max-w-[640px] mt-space-xl rounded-lg border border-surface-container-highest bg-surface-container p-space-xl"
+    >
+      <h2 id="repo-credential-heading" className="text-headline-md font-semibold mb-space-sm">
+        私有仓库凭据
+      </h2>
+      <p className="text-label-sm text-outline mb-space-md">
+        本批只支持 HTTPS Token：可选用户名 + token/密码，构建时以 HTTP Basic 认证注入。token 使用 AES-256-GCM
+        加密存储且永不回显；SSH 私钥不在本批范围。
+      </p>
+      {loading && <p className="text-body-sm text-outline">正在加载凭据状态...</p>}
+      {!loading && loadError != null && (
+        <p role="alert" className="text-body-sm text-error bg-error/10 rounded px-space-lg py-space-md">
+          {errorText(loadError, '加载私有仓库凭据状态失败，请刷新页面重试')}
+        </p>
+      )}
+      {!loading && loadError == null && (
+        <>
+          {configured ? (
+            <p role="status" className="text-body-sm text-on-surface">
+              已配置：
+              <span className="font-medium">
+                {REPO_CREDENTIAL_KIND_TEXT[metadata?.kind ?? 'https_token']}
+              </span>
+              <span className="ml-space-sm">
+                用户名：{metadata?.username ? metadata.username : '未填写（构建时使用 x-access-token）'}
+              </span>
+              <span className="ml-space-sm text-outline">
+                {metadata?.updatedAt ? `更新于 ${fmtRel(metadata.updatedAt * 1000)}` : ''}
+                {metadata?.updatedByUsername ? ` · 操作人 ${metadata.updatedByUsername}` : ''}
+              </span>
+            </p>
+          ) : (
+            <p role="status" className="text-body-sm text-on-surface">
+              未配置：公共仓库无需凭据；私有仓库可保存 HTTPS Token（GitHub PAT / GitLab token /
+              私有 registry 密码）。当前仓库地址：{project.repoUrl || '（空）'}
+            </p>
+          )}
+
+          {!supported && (
+            <p role="status" className="mt-space-sm text-body-sm text-on-surface-variant bg-surface-container-low rounded px-space-lg py-space-md">
+              当前仓库地址不支持凭据：只有 http:// 或 https:// 的仓库可以保存私有仓库凭据；file:///、git@ 与本地路径请保持无凭据克隆。
+            </p>
+          )}
+          {archived && (
+            <p role="status" className="mt-space-sm text-body-sm text-on-surface-variant">
+              项目已归档：恢复后才能修改仓库凭据。
+            </p>
+          )}
+          {!archived && !canEdit && (
+            <p role="status" className="mt-space-sm text-body-sm text-on-surface-variant">
+              当前角色只读：只有项目维护者或全局管理员可以管理私有仓库凭据。
+            </p>
+          )}
+
+          {editable && (
+            <>
+              {supported && (
+                // updatedAt 作为 key：元数据刷新后重建表单，非受控用户名以最新值为准，
+                // token 输入始终从空开始（永不回填）。
+                <form
+                  ref={formRef}
+                  key={metadata?.updatedAt ?? 0}
+                  onSubmit={save}
+                  className="mt-space-lg space-y-space-lg"
+                  aria-busy={busy}
+                >
+                  <Field
+                    label="用户名（可选）"
+                    hint="GitHub/GitLab 匿名 token 认证可留空（构建时使用 x-access-token）；最多 256 字节"
+                    htmlFor="repo-credential-username"
+                  >
+                    <Input
+                      id="repo-credential-username"
+                      name="username"
+                      defaultValue={metadata?.username ?? ''}
+                      autoComplete="off"
+                      disabled={busy}
+                      placeholder="deploy-bot"
+                    />
+                  </Field>
+                  <Field
+                    label="Token / 密码"
+                    hint={
+                      configured
+                        ? '输入新 token 以替换现有凭据；保存后不再显示，且无法再次查看'
+                        : '1-4096 字节，例如 GitHub PAT (ghp_/github_pat_) 或 GitLab token (glpat-)'
+                    }
+                    htmlFor="repo-credential-token"
+                  >
+                    <Input
+                      id="repo-credential-token"
+                      name="token"
+                      type="password"
+                      autoComplete="off"
+                      disabled={busy}
+                      placeholder={configured ? '输入新 Token 以替换' : '粘贴 Token'}
+                    />
+                  </Field>
+                  <div className="flex gap-space-md">
+                    <Button type="submit" disabled={busy}>
+                      {busy ? '保存中...' : '保存凭据'}
+                    </Button>
+                  </div>
+                </form>
+              )}
+              {configured && (
+                <div className="mt-space-md">
+                  <Button type="button" variant="danger" disabled={busy} onClick={() => setConfirming(true)}>
+                    清除凭据
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+
+          {notice && (
+            <p role="status" className="mt-space-md text-body-sm text-on-surface bg-surface-container-low rounded px-space-lg py-space-md">
+              {notice}
+            </p>
+          )}
+          {error && (
+            <p role="alert" className="mt-space-md text-body-sm text-error bg-error/10 rounded px-space-lg py-space-md">
+              {error}
+            </p>
+          )}
+        </>
+      )}
+      <ConfirmDialog
+        open={confirming}
+        title="清除私有仓库凭据"
+        confirmText="确认清除"
+        danger
+        onConfirm={clear}
+        onCancel={() => setConfirming(false)}
+      >
+        清除后构建会以未认证方式克隆该仓库，私有仓库将克隆失败。此操作会写入项目审计，已保存的 token 无法找回。
+      </ConfirmDialog>
+    </section>
   )
 }

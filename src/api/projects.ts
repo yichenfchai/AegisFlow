@@ -73,6 +73,58 @@ export const projectsAPI = {
     }),
 }
 
+/**
+ * 私有仓库凭据（批次 H1）。本批只支持 `https_token`：可选用户名 + token/密码，
+ * 以 HTTP Basic 认证用于 GitHub PAT、GitLab token、私有 registry 等；SSH 私钥
+ * 明确不支持（服务端返回 400）。
+ *
+ * 安全属性：token 只出现在 PUT 请求体里，服务端以 AES-256-GCM 加密存储，任何
+ * 接口都不回显；元数据只有 configured/kind/username/更新人/更新时间。本模块只
+ * 传递请求与响应，绝不把 token 写入 localStorage、全局 store 或日志。
+ */
+export type RepoCredentialKind = 'https_token'
+
+export interface RepoCredentialMetadata {
+  configured: boolean
+  /** 已配置时为 https_token；未配置时缺省 */
+  kind?: RepoCredentialKind
+  /** 可选用户名；空表示构建时使用 x-access-token 占位符 */
+  username?: string
+  /** 最近一次更新的操作人用户名（仅展示） */
+  updatedByUsername?: string
+  /** Unix 秒；未配置时为 0/缺省 */
+  updatedAt?: number
+}
+
+export interface RepoCredentialInput {
+  kind: RepoCredentialKind
+  username?: string
+  token: string
+}
+
+/** 只有 http(s) 仓库可以保存凭据（file:///、git@、本地路径不支持）。 */
+export function repoURLSupportsCredential(repoUrl: string): boolean {
+  return /^https?:\/\//i.test(repoUrl.trim())
+}
+
+export const repoCredentialsAPI = {
+  get: (projectId: string) =>
+    apiRequest<RepoCredentialMetadata>(`/projects/${encodeURIComponent(projectId)}/repo-credential`),
+  set: (projectId: string, input: RepoCredentialInput) =>
+    apiRequest<RepoCredentialMetadata>(`/projects/${encodeURIComponent(projectId)}/repo-credential`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  clear: (projectId: string) =>
+    apiRequest<{ cleared: boolean }>(`/projects/${encodeURIComponent(projectId)}/repo-credential`, {
+      method: 'DELETE',
+    }),
+}
+
+export const REPO_CREDENTIAL_KIND_TEXT: Record<RepoCredentialKind, string> = {
+  https_token: 'HTTPS Token',
+}
+
 export const PROJECT_VISIBILITY_TEXT: Record<ProjectVisibility, string> = {
   public: '公开',
   private: '私有',

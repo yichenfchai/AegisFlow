@@ -550,3 +550,102 @@ func TestPlatformAdminMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("platform-admin partial index = %q (exists=%v)", definition, ok)
 	}
 }
+
+// TestRepoCredentialMigrationUpgradesExistingDeployment replays the schema up to
+// v20 (the state every deployment of this batch runs before the upgrade), seeds
+// an existing project, then applies v21 and asserts the additive
+// project_repo_credentials table: every documented column with its type and
+// NOT NULL constraint, the project primary key, the ON DELETE CASCADE foreign
+// key, the https_token CHECK and the documented defaults. It also proves the
+// migration is purely additive: the pre-existing project row is untouched.
+func TestRepoCredentialMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const projectID = "repo-credential-project-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,repo_url,status,created_at,updated_at)
+		VALUES($1,$2,'existing-project','https://git.example.com/team/app.git','active',100,100)`, projectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply repository-credential migration over existing rows: %v", err)
+	}
+
+	// Existing project data is untouched by the additive migration.
+	var repoURL, status string
+	if err := db.QueryRowContext(ctx, `SELECT repo_url,status FROM projects WHERE id=$1`, projectID).Scan(&repoURL, &status); err != nil {
+		t.Fatalf("existing project disappeared: %v", err)
+	}
+	if repoURL != "https://git.example.com/team/app.git" || status != "active" {
+		t.Fatalf("existing project = %q/%q", repoURL, status)
+	}
+
+	for column, want := range map[string]columnInfo{
+		"project_id":  {dataType: "text", isNullable: "NO"},
+		"kind":        {dataType: "text", isNullable: "NO"},
+		"username":    {dataType: "text", isNullable: "NO"},
+		"ciphertext":  {dataType: "bytea", isNullable: "NO"},
+		"key_version": {dataType: "integer", isNullable: "NO"},
+		"created_by":  {dataType: "text", isNullable: "NO"},
+		"updated_by":  {dataType: "text", isNullable: "NO"},
+		"created_at":  {dataType: "bigint", isNullable: "NO"},
+		"updated_at":  {dataType: "bigint", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "project_repo_credentials", column)
+		if !ok || info != want {
+			t.Fatalf("project_repo_credentials.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+	// Defaults: username '' and key_version 1.
+	var username string
+	var keyVersion int
+	if err := db.QueryRowContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token',E'\\x00'::bytea,'u1','u1',100,100) RETURNING username,key_version`, projectID).Scan(&username, &keyVersion); err != nil {
+		t.Fatalf("insert without optional columns: %v", err)
+	}
+	if username != "" || keyVersion != 1 {
+		t.Fatalf("defaults username=%q key_version=%d", username, keyVersion)
+	}
+
+	// The project primary key prevents a second credential row.
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token',E'\\x01'::bytea,'u1','u1',100,100)`, projectID); err == nil {
+		t.Fatal("duplicate project credential accepted")
+	}
+	// CHECK(kind='https_token') rejects SSH and any other kind. A second, real
+	// project keeps the rejection attributable to the CHECK rather than to a
+	// missing foreign-key parent.
+	const otherProjectID = "repo-credential-project-2"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,status,created_at,updated_at)
+		VALUES($1,$2,'other-project','active',100,100)`, otherProjectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"ssh_private_key", "basic_auth"} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+			VALUES($1,$2,E'\\x02'::bytea,'u1','u1',100,100)`, otherProjectID, kind); err == nil {
+			t.Fatalf("credential kind %q accepted", kind)
+		}
+	}
+
+	// The foreign key cascades: deleting the project deletes its credential.
+	if _, err := db.ExecContext(ctx, `DELETE FROM projects WHERE id=$1`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_repo_credentials`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("credential rows after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
+	}
+}

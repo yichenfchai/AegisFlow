@@ -28,6 +28,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/policies"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 	"github.com/yichenfchai/AegisFlow/backend/internal/ratelimit"
+	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/reviews"
 	"github.com/yichenfchai/AegisFlow/backend/internal/scans"
 	"github.com/yichenfchai/AegisFlow/backend/internal/secrets"
@@ -215,6 +216,11 @@ func run(logger *slog.Logger) error {
 	// no read path for values (create/rotate answer 503 without the key).
 	knowledgeBase := knowledge.New(db)
 	secretStore := secrets.New(db, secrets.Options{SecretKey: cfg.SecretKey})
+	// Private repository credentials (batch H1): one encrypted https_token per
+	// project, resolved in plaintext only by the build worker. The same
+	// AEGIS_SECRET_KEY seals them; without it Set/Clear answer 503 while
+	// metadata reads stay available.
+	repoCredentials := repoauth.New(db, registry, repoauth.Options{SecretKey: cfg.SecretKey})
 	pipeline := builds.New(db, registry).WithSandbox(builds.Sandbox{
 		Mode:   builds.SandboxMode(cfg.BuildSandbox),
 		Image:  cfg.BuildImage,
@@ -222,7 +228,8 @@ func run(logger *slog.Logger) error {
 		Memory: cfg.BuildMemory,
 		Pids:   cfg.BuildPids,
 		User:   cfg.BuildUser,
-	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout)
+	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout).
+		WithRepoCredentials(buildRepoCredentials{service: repoCredentials})
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
 	// configured, discovery runs before the listener opens, so a misconfigured
 	// or unreachable provider refuses startup instead of failing every login.
@@ -283,7 +290,7 @@ func run(logger *slog.Logger) error {
 	// alone would wait out its 10s drain whenever an SSE client is connected.
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx})
+	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx})
 	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	if monitoring != nil {
 		mux := http.NewServeMux()
@@ -395,4 +402,24 @@ func run(logger *slog.Logger) error {
 		}
 		return nil
 	}
+}
+
+// buildRepoCredentials adapts the repository credential store to the build
+// worker's provider interface (primitives only). The adapter lives in the
+// entrypoint so internal/builds never imports the credential store, and the
+// "no credential configured" result is distinguished from a load/decrypt
+// failure: only the latter fails a build.
+type buildRepoCredentials struct {
+	service *repoauth.Service
+}
+
+func (a buildRepoCredentials) ForBuild(ctx context.Context, projectID string) (username, token string, ok bool, err error) {
+	credential, err := a.service.ForBuild(ctx, projectID)
+	if errors.Is(err, repoauth.ErrNotFound) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	return credential.Username, credential.Token, true, nil
 }

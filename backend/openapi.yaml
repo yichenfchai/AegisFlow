@@ -6,7 +6,8 @@ info:
     Machine-readable contract for the AegisFlow backend: browser authentication,
     users and audit, the project registry, builds, deployment targets, deployment
     tasks, approvals, the review center, the scan registry, defense events, the
-    knowledge base, the write-only secret store, health and metrics.
+    knowledge base, the write-only secret store, the encrypted private-repository
+    credential store, health and metrics.
 
     Multi-instance PostgreSQL backend with Redis shared rate limiting behind a same-origin reverse proxy (recommended).
     All JSON responses use data/error plus requestId envelopes. All responses include
@@ -2325,6 +2326,145 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectId}/repo-credential:
+    get:
+      tags: [Projects]
+      operationId: getProjectRepoCredential
+      summary: Read a project's private-repository credential metadata (visible projects)
+      description: |
+        Every role that can see the project may read whether it has a stored
+        repository credential; an invisible project answers 404. The response
+        never contains the token or the ciphertext — only configured, kind,
+        username, the updater username and the update timestamp. A project
+        without a stored credential reports configured=false. Reading metadata
+        does not require AEGIS_SECRET_KEY.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+      responses:
+        '200':
+          description: Credential metadata (configured=false when no credential is stored)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/RepoCredentialMetadata' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    put:
+      tags: [Projects]
+      operationId: putProjectRepoCredential
+      summary: Store a project's private-repository credential (admin or project maintainer)
+      description: |
+        Upserts the single HTTPS-token credential of a project: an optional
+        username (empty means the build worker uses x-access-token) plus a
+        token/password, validated as 1-4096 UTF-8 bytes without control
+        characters and sealed with AES-256-GCM before it reaches the database
+        (the same AEGIS_SECRET_KEY as deployment-target credentials and the
+        secret store; ciphertext layout [12-byte nonce][ciphertext+tag], AAD
+        `aegisflow:repo_credential:<projectId>`). The token is write-only: it is
+        never returned, logged, audited or placed on a clone command line — the
+        build worker injects it as a one-shot git `http.extraHeader` environment
+        variable. The project repoUrl must be an http:// or https:// URL without
+        inline credentials; SSH private keys are deliberately not supported and
+        answer 400. Visibility is checked first (invisible project = 404); the
+        caller must then be a global admin or a project maintainer (any other
+        role that can see the project = 403). The upsert and its
+        project.repo_credential.set audit row commit in the same transaction;
+        the detail records only the project id, kind and username. Without
+        AEGIS_SECRET_KEY the request answers 503 secrets_not_configured and
+        nothing is written.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RepoCredentialInput' }
+      responses:
+        '200':
+          description: Stored credential metadata (never the token)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/RepoCredentialMetadata' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: AEGIS_SECRET_KEY is not configured; nothing was written
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    delete:
+      tags: [Projects]
+      operationId: deleteProjectRepoCredential
+      summary: Clear a project's private-repository credential (admin or project maintainer)
+      description: |
+        Deletes the stored credential. The operation is idempotent: clearing an
+        absent credential still answers 200 {cleared:true} and writes no audit
+        row (there is no state change to record); a removed row is audited as
+        project.repo_credential.clear with the project id as the only detail.
+        Visibility is checked first (invisible project = 404) and the caller must
+        be a global admin or a project maintainer (403 otherwise). Without
+        AEGIS_SECRET_KEY the request answers 503 secrets_not_configured.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{16,64}$' }
+      responses:
+        '200':
+          description: Credential cleared (idempotent)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [cleared]
+                    properties:
+                      cleared: { type: boolean }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: AEGIS_SECRET_KEY is not configured; nothing was changed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /api/v1/reviews:
     get:
       tags: [Reviews]
@@ -3832,7 +3972,7 @@ components:
           description: At most 512 bytes
         repoUrl:
           type: string
-          description: https:// or git@ git URL, file:/// URL, or an absolute local path; empty allowed
+          description: http(s):// or git@ git URL, file:/// URL, or an absolute local path; empty allowed. Only http(s) URLs can carry a private-repository credential
         defaultBranch:
           type: string
           description: Plain git ref name; empty allowed
@@ -4379,6 +4519,30 @@ components:
         updatedBy: { type: string, description: 'Last updater actor id snapshot; empty when no policy row is stored' }
         updatedByName: { type: string, description: 'Last updater username resolved for display; absent when no row is stored or the account no longer resolves' }
         updatedAt: { type: integer, format: int64, description: 'Unix seconds of the last update; 0 when no policy row is stored' }
+    RepoCredentialMetadata:
+      type: object
+      additionalProperties: false
+      required: [configured]
+      description: |
+        Public view of a project's private-repository credential. There is no
+        token or ciphertext field by construction: the token is write-only and
+        is resolved in plaintext only by the build worker.
+      properties:
+        configured: { type: boolean, description: True when a credential row is stored; false reports the unconfigured state }
+        kind: { type: string, enum: [https_token], description: 'Credential kind; present only when configured. https_token is optional username + token/password sent as HTTP Basic authentication' }
+        username:
+          type: string
+          description: 'Stored Basic-auth username; empty means the build worker uses x-access-token. Optional and anonymized on purpose'
+        updatedByUsername: { type: string, description: 'Username of the last updater resolved for display; absent when unavailable' }
+        updatedAt: { type: integer, format: int64, description: 'Unix seconds of the last write; 0/absent when no credential is stored' }
+    RepoCredentialInput:
+      type: object
+      additionalProperties: false
+      required: [kind, token]
+      properties:
+        kind: { type: string, enum: [https_token], description: 'Required credential kind. SSH private keys are deliberately not supported and are rejected as 400' }
+        username: { type: string, maxLength: 256, description: 'Optional Basic-auth username (at most 256 UTF-8 bytes on one line, no control characters); empty means x-access-token' }
+        token: { type: string, writeOnly: true, minLength: 1, maxLength: 4096, description: 'Required write-only token/password: 1-4096 UTF-8 bytes without control characters; sealed with AES-256-GCM before storage and never returned, logged or audited' }
     PolicyInput:
       type: object
       additionalProperties: false

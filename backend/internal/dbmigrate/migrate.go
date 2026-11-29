@@ -585,6 +585,37 @@ var Migrations = [][]string{{
 	// find flagged accounts per tenant; the partial index keeps that cheap
 	// without indexing the common false rows.
 	`CREATE INDEX auth_users_platform_admin_idx ON auth_users(tenant_id) WHERE is_platform_admin`,
+}, {
+	// Private repository credentials (batch H1). One credential per project,
+	// stored as an HTTPS token: username (optional, empty for anonymous token
+	// auth) plus the token sealed at rest with AEGIS_SECRET_KEY. The ciphertext
+	// keeps the same layout as the deployment-target credentials and the secret
+	// store ([12-byte random nonce][ciphertext+tag], AES-256-GCM) with a
+	// project-bound AAD (aegisflow:repo_credential:<project_id>), so a sealed
+	// value copied to another project cannot be opened there. kind is limited
+	// to https_token: SSH private keys are deliberately unsupported and answer
+	// a clear 400 at the API instead of being stored. key_version counts the
+	// revisions of the row (bumped on every replace); this batch has no
+	// multi-key migration, so a changed AEGIS_SECRET_KEY makes existing
+	// ciphertexts unreadable and the credential must be saved again.
+	//
+	// The table has no tenant_id on purpose: the project foreign key (with
+	// ON DELETE CASCADE) is the parent row that carries the tenant, and every
+	// read first resolves the project through the shared visibility predicate,
+	// exactly like build_log_events and project_members. Ciphertext is never
+	// selected by a response path: the API only exposes
+	// configured/kind/username/updater/timestamp, and the build worker decrypts
+	// it in memory for one clone.
+	`CREATE TABLE project_repo_credentials (
+	 project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+	 kind TEXT NOT NULL CHECK(kind='https_token'),
+	 username TEXT NOT NULL DEFAULT '',
+	 ciphertext BYTEA NOT NULL,
+	 key_version INTEGER NOT NULL DEFAULT 1,
+	 created_by TEXT NOT NULL,
+	 updated_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 updated_at BIGINT NOT NULL)`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

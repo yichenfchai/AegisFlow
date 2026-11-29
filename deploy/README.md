@@ -16,7 +16,7 @@ docker compose up --build -d
 
 变量不要提交仓库。数据库密码在连接 URL 中需要 URL 编码；为简化样例，建议本地使用足够长的字母数字密码。首次初始化后去掉 bootstrap 配置并重建应用容器。前端仍通过 npm run dev 访问 localhost:5173，其 /api 代理到这个 8080 入口。
 
-compose 还透传了部署目标凭据密钥（`AEGIS_SECRET_KEY`、`AEGIS_SECRET_KEY_PREVIOUS`，base64 恰好 32 字节，留空表示禁用凭据存储；生成用 `openssl rand -base64 32`）、审批环境（默认 production）、构建相关开关（`AEGIS_BUILD_*`，沙箱默认 none）与独立监听地址 `AEGIS_METRICS_ADDR`（留空关闭）。要在本地验收 P4 的凭据加密与 rekey，至少设置 `AEGIS_SECRET_KEY`；变量含义见 [后端文档](../backend/README.md)。container 构建沙箱需要额外挂载宿主 Docker socket，compose 末尾以注释给出可选覆盖片段，安全边界见下文「构建沙箱部署」，默认不启用。
+compose 还透传了部署目标凭据与私有仓库凭据共用的密钥（`AEGIS_SECRET_KEY`、`AEGIS_SECRET_KEY_PREVIOUS`，base64 恰好 32 字节，留空表示禁用凭据存储；生成用 `openssl rand -base64 32`）、审批环境（默认 production）、构建相关开关（`AEGIS_BUILD_*`，沙箱默认 none）与独立监听地址 `AEGIS_METRICS_ADDR`（留空关闭）。要在本地验收 P4 的凭据加密与 rekey 或批次 H1 的私有仓库凭据，至少设置 `AEGIS_SECRET_KEY`；变量含义见 [后端文档](../backend/README.md)。container 构建沙箱需要额外挂载宿主 Docker socket，compose 末尾以注释给出可选覆盖片段，安全边界见下文「构建沙箱部署」，默认不启用。
 
 Nginx 仅信任固定地址 172.30.88.10/32，对传入 X-Forwarded-For 进行覆盖；如网段冲突，需同时调整 compose 网络、gateway 地址与 AEGIS_TRUSTED_PROXIES。网关不自动重试鉴权写请求，避免 refresh 在上游已提交后被再次执行。不能把 0.0.0.0/0 当作可信代理。本地样例的 gateway 配置同样带构建日志 SSE 专用 location（关闭缓冲、11 分钟读超时），与 TLS 样例一致。
 
@@ -113,7 +113,7 @@ nginx -t && nginx -s reload
 - **socket 组权限**：socket 属主组在宿主上通常是 `docker`（Debian/Ubuntu）或 `root`，GID 因主机而异，不能写死在镜像里。用 `stat -c '%g' /var/run/docker.sock` 取得数字 GID，在 compose 里设置 `group_add: ['<GID>']`，或 `docker run --group-add "$(stat -c '%g' /var/run/docker.sock)"`。GID 变化（重装 Docker、换宿主）后要同步更新。
 - **fail-closed**：配置 `AEGIS_BUILD_SANDBOX=container` 后，启动时会探测 docker CLI 与 daemon；缺失 CLI、socket 未挂载/权限不足或 daemon 不可达都会拒绝启动，不会静默回落到 `none`。构建镜像默认 `alpine:3.20`（`AEGIS_BUILD_IMAGE`），首次使用由宿主 daemon 拉取，离线环境要提前 `docker pull`。
 - **镜像与资源上限**：每次构建是一个一次性容器：`--network none`、`--read-only`、`--cap-drop ALL`、`no-new-privileges`，只挂载构建目录，CPU/内存/进程数由 `AEGIS_BUILD_CPU`、`AEGIS_BUILD_MEMORY`、`AEGIS_BUILD_PIDS` 限制；超时或取消会显式 kill 容器。
-- **clone**：`AEGIS_BUILD_CLONE=true` 时由 API 进程（运行在应用容器内）用 `git clone --depth 1` 浅克隆，构建命令在 clone 出的仓库目录执行；构建容器本身无网络。只支持无凭据的 https 地址，含内联凭据的 URL 直接失败。`git@` SSH 地址还需要 ssh 客户端与密钥/known_hosts，官方镜像未附带 SSH 客户端，也不提供私有仓库凭据；本批边界见 [后端文档](../backend/README.md)。
+- **clone 与私有仓库凭据**：`AEGIS_BUILD_CLONE=true` 时由 API 进程（运行在应用容器内）用 `git clone --depth 1 --single-branch` 浅克隆，构建命令在 clone 出的仓库目录执行；构建容器本身无网络。公共仓库直接克隆，含内联凭据的 URL 直接失败。**批次 H1 交付私有仓库凭据**：项目可保存一条 `https_token`（用户名可选 + token/密码），token 由 `AEGIS_SECRET_KEY` 以 AES-256-GCM 加密存储、任何接口都不回显；构建 worker 仅在 repoUrl 为 http(s) 时通过进程环境注入一次性 `http.extraHeader`（Basic 认证），命令行与日志不含 token；未配置密钥时保存/清除返回 503，解密失败会以通用错误让构建失败，不会静默重试无凭据克隆。**SSH 私钥/部署密钥不在本批范围**（设置时 400）。`git@` SSH 地址仍需要 ssh 客户端与密钥/known_hosts，官方镜像未附带 SSH 客户端。`http://` 仓库上使用凭据是明文传输，生产必须 `https://`。接口与安全细节见 [后端文档](../backend/README.md) 与 [鉴权契约](../docs/auth-contract.md)。
 - **user 模式**：仅 Linux 裸机且服务以 root 启动时可用，通过 `setpriv` 把 clone 与构建命令降权到 `AEGIS_BUILD_USER` 指定的专用账号；官方镜像是非 root 运行，不满足该模式。需要时单独构建以 root 启动的镜像，并保证该账号存在、`setpriv` 可用。
 - **none 仅开发**：以服务账号执行构建命令，启动时打印警告，不代表任何隔离。仅用于本地联调；生产不要使用默认值。
 - **后续选项（未实现）**：DinD（在独立容器内运行 dockerd，把构建流量与宿主 daemon 隔离）与专用 runner（把构建执行拆到独立服务/主机，通过队列或 API 通信）作为后续演进方向，当前版本只提供上述宿主 socket 方案，不包含这两种形态的实现或部署样例。
@@ -134,7 +134,7 @@ nginx -t && nginx -s reload
 - 扫描结果与防御事件回写（可选，P5 剩余模块批次 A）：设置 `AEGIS_INGEST_WEBHOOK_SECRET`（16–256 字节，与审查回写密钥独立）后启用 `POST /api/v1/projects/{id}/scans` 与 `POST /api/v1/security-events`，外部扫描/检测工具使用相同的 `X-AegisFlow-Timestamp`/`X-AegisFlow-Signature`/`X-AegisFlow-Delivery` 约定回写（delivery 幂等，`Content-Type: application/json`）；未设置时两个入站接口返回 503，扫描读取接口与防御事件 admin 读取/确认接口仍可用。平台不自研扫描或检测引擎，扫描结果按项目可见性只读展示，防御事件仅管理员可确认（同事务写审计）。
 - 部署审查门禁（可选，P5-A E2）：`AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 未设置或为空（默认）时不启用，部署创建/回滚行为与之前完全一致。用逗号分隔填写 `development`/`staging`/`production` 后，这些环境的部署创建与回滚必须引用**同一项目**已批准审查的 `reviewId`；缺失、跨项目或未批准统一返回 400 `validation_failed`，请求不会进入审批队列。审查门禁与 `AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS` **叠加**：先校验审查，再走审批状态机。部署行会快照 `deployments.review_id`（schema v12，可空），审计 detail 追加 `review=<id>`。启用前先确认全部副本都升级到包含 v13 的版本：迁移账本不允许数据库版本高于代码支持范围，因此**升级后不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。
 - 项目自动化策略（P5 剩余模块批次 C，schema v16）：策略是**数据库配置**，不新增环境变量；在项目「策略」页由全局 admin 或项目 maintainer 写入 `requireReview`/`requiredScanVerdict`。策略叠加在 `AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 之上，只会加严：`requireReview=true` 时任何目标环境都要求同项目已批准审查，`requiredScanVerdict=passed` 时项目最新一条扫描必须存在且结论为 passed；无策略行 = 默认关闭，既有部署行为不变。创建与回滚走同一套门禁（审查 → 最新扫描 → 审批），命中策略时审计 detail 追加 `policy=<projectId>`。与既有门禁一样，迁移账本不允许数据库版本高于代码支持范围：升级到包含 v16 的版本后**不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。审计 CSV 导出（admin-only）只读 `auth_audit`，不改变任何部署状态，也不存在额外的数据面依赖。
-- 多租户（阶段 F1–F2 + 批次 G2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户开通有两种入口——运维 CLI `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`）与批次 G2 的平台控制台 HTTP API（仅 `is_platform_admin` 账号可用，前端 `/platform/tenants`）。平台控制台只做租户级元数据管理，不读取其他租户业务数据；租户停用/激活走 `PATCH`（停用自己所属租户被拒绝）。升级到 schema v20 后不能直接回退旧二进制，回退需同时恢复数据库备份；**v18→v19 升级与回滚都必须全停窗口，不支持滚动升级**（旧代码写入不兼容、旧二进制拒绝启动），**v19→v20 为纯加法迁移，可按「滚动升级」逐副本替换**。`/t/{tenantSlug}` 租户路径深链已交付；子域/自定义域名路由、租户切换、每租户品牌、租户配额与计费仍为后续。其余业务对象级权限按 TODO 推进。
+- 多租户（阶段 F1–F2 + 批次 G2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户开通有两种入口——运维 CLI `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`）与批次 G2 的平台控制台 HTTP API（仅 `is_platform_admin` 账号可用，前端 `/platform/tenants`）。平台控制台只做租户级元数据管理，不读取其他租户业务数据；租户停用/激活走 `PATCH`（停用自己所属租户被拒绝）。升级到 schema v21 后不能直接回退旧二进制（迁移账本高于旧代码支持范围），回退需同时恢复数据库备份；**v18→v19 升级与回滚都必须全停窗口，不支持滚动升级**（旧代码写入不兼容、旧二进制拒绝启动），**v19→v20 与 v20→v21 均为纯加法迁移（后者只新增 `project_repo_credentials`），可按「滚动升级」逐副本替换**。`/t/{tenantSlug}` 租户路径深链已交付；子域/自定义域名路由、租户切换、每租户品牌、租户配额与计费仍为后续。其余业务对象级权限按 TODO 推进。
 - 部署目标 endpoint 由 admin 配置，admin 是可信配置者，目标 endpoint 属于受信配置面：允许私网/回环（自托管内网场景），拒绝 link-local 与云元数据地址（169.254.0.0/16、fe80::/10、100.100.100.200、fd00:ec2::254）；创建/更新返回 400，运行时在连接建立前按解析后的 IP 再校验一次（防 DNS rebinding）。
 
 ## 备份与恢复
@@ -143,14 +143,14 @@ nginx -t && nginx -s reload
 
 | 对象 | 说明 | 丢失的后果 |
 | --- | --- | --- |
-| PostgreSQL 数据 | 用户、密码哈希、会话/refresh 哈希、项目、构建与构建日志、部署目标（含密文 `secret_cipher`）、部署任务与部署事件、审批、审批通知 outbox、审查记录与部署的审查引用（`deployments.review_id`）、审查外部结果与审查通知 outbox、项目自动化策略（`project_policies`）、审计 | 无法恢复账号、历史、审查记录与待处理审批；未投递的通知事件丢失（审批/审查状态本身在各自业务表）；项目策略丢失后该项目回到默认关闭门禁（部署不再被策略拦截） |
-| `AEGIS_SECRET_KEY` | 部署目标凭据的 AES-256-GCM 当前密钥（base64 恰好 32 字节） | `deployment_targets.secret_cipher` 永久不可解密；受影响目标无法鉴权调用，只能重新录入凭据 |
+| PostgreSQL 数据 | 用户、密码哈希、会话/refresh 哈希、项目、构建与构建日志、部署目标（含密文 `secret_cipher`）、部署任务与部署事件、审批、审批通知 outbox、审查记录与部署的审查引用（`deployments.review_id`）、审查外部结果与审查通知 outbox、项目自动化策略（`project_policies`）、项目私有仓库凭据（`project_repo_credentials`，密文）、审计 | 无法恢复账号、历史、审查记录与待处理审批；未投递的通知事件丢失（审批/审查状态本身在各自业务表）；项目策略丢失后该项目回到默认关闭门禁（部署不再被策略拦截）；仓库凭据丢失后私有仓库构建失败，需重新保存 token |
+| `AEGIS_SECRET_KEY` | 部署目标凭据、独立密钥库与项目私有仓库凭据共用的 AES-256-GCM 当前密钥（base64 恰好 32 字节） | `deployment_targets.secret_cipher` 永久不可解密（受影响目标需重新录入凭据）；`secrets` 历史密文不可解析（无读取路径，影响有限）；`project_repo_credentials.ciphertext` 永久不可解密，相关项目的私有仓库构建失败，需在项目编辑页重新保存凭据 |
 | `AEGIS_SECRET_KEY_PREVIOUS` | 密钥轮换期间只用于解密旧密文的退役密钥 | 轮换未完成时旧密文同样不可解密，`rekey` 无法迁移；轮换完成并移除后可不备份 |
 | `AEGIS_JWT_SECRET` | 签发 access/refresh 的密钥 | 全部会话失效，用户需重新登录（数据不丢） |
 | 入口 TLS 私钥 | 证书私钥 | 需重新签发证书 |
 | 部署配置 | 环境变量清单（只写密钥存放位置，不含明文）、编排文件、外部依赖连接信息 | 灾难恢复时需要重建 |
 
-`AEGIS_SECRET_KEY`（及轮换期的 `AEGIS_SECRET_KEY_PREVIOUS`）必须与数据库备份**分开**保存：只有数据库备份而没有密钥，部署目标凭据永久不可解密；两者同时泄漏则等价于凭据泄漏。备份里同时包含 `deployment_targets`、`deployments`、`deployment_events`、`approvals`、`approval_notifications`、`reviews`、`review_external_results`、`review_notifications`、`project_policies` 等部署治理数据，恢复时整库恢复，不要单独重建这些表。
+`AEGIS_SECRET_KEY`（及轮换期的 `AEGIS_SECRET_KEY_PREVIOUS`）必须与数据库备份**分开**保存：只有数据库备份而没有密钥，部署目标凭据与项目私有仓库凭据永久不可解密；两者同时泄漏则等价于凭据泄漏。备份里同时包含 `deployment_targets`、`deployments`、`deployment_events`、`approvals`、`approval_notifications`、`reviews`、`review_external_results`、`review_notifications`、`project_policies`、`project_repo_credentials` 等部署治理数据，恢复时整库恢复，不要单独重建这些表。
 
 Redis **不需要备份**：它只保存登录限流计数与 namespace，丢失只会重置配额；重启后 readyz 短暂返回 503、新登录被拒，连接恢复即恢复。不要把 Redis 当作会话或业务存储。
 
@@ -251,7 +251,7 @@ go run ./cmd/rekey
 
 ## 生产化运维（升级/回滚/备份/租户级迁移）
 
-本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。当前 schema 版本是 v20（批次 G2 为 `auth_users` 增加 `is_platform_admin`，纯加法）；迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"。
+本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。当前 schema 版本是 v21（批次 H1 新增 `project_repo_credentials`，纯加法；批次 G2 的 v20 同为纯加法）；迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"。
 
 **本版本的硬限制：v18→v19 必须全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列（迁移后仍写入会失败），旧二进制看到 schema 19 会拒绝启动（实测 exit 1，`unsupported schema migration version 19`）。因此不能按“滚动升级/先起新副本”执行；回滚同样需要停全部副本。以下升级步骤即按全停窗口编写。
 
@@ -344,6 +344,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 - 部署目标凭据（`deployment_targets.secret_cipher`）轮换分两步：先设 `AEGIS_SECRET_KEY`=新钥、`AEGIS_SECRET_KEY_PREVIOUS`=旧钥并滚动重启（读先新后旧、写入只用新钥），再 `cmd/rekey` dry run 确认后 `-apply` 重加密，最后确认 `reencrypted=0` 再移除旧钥。详见「部署凭据密钥轮换」。
 - 独立密钥库（`secrets` 表，P5 批次 B）**没有多钥迁移**：轮换 `AEGIS_SECRET_KEY` 后旧密文不可读，且读取路径不存在，只能按运维流程重建。备份/恢复与租户迁移时，`secrets` 密文与**备份时点的当前密钥**绑定：恢复演练必须使用该时点的 `AEGIS_SECRET_KEY`，否则整库恢复后这些密文无法解密。
+- 项目私有仓库凭据（`project_repo_credentials`，批次 H1）**同样没有多钥迁移**：轮换 `AEGIS_SECRET_KEY` 后旧凭据不可解密，该项目的私有仓库构建会以通用错误失败。轮换前逐项目在编辑页重新保存凭据（一次性成本），或先接受轮换后按需重新保存；`cmd/rekey` 只重加密 `deployment_targets`，不处理仓库凭据，因此**不能**移除旧钥来“等 rekey 覆盖”。备份/恢复与租户迁移时，这些密文与备份时点的 `AEGIS_SECRET_KEY` 绑定，恢复演练必须使用该时点密钥，否则需重新保存凭据。
 - 轮换窗口内不要删除 `AEGIS_SECRET_KEY_PREVIOUS`；备份与导出包应按"需要哪把钥"记录密钥标识（不要记录密钥明文）。密钥与数据库备份必须分开保存。
 
 ### 演练记录模板
