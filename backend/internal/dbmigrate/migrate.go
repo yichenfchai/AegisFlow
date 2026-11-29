@@ -681,6 +681,24 @@ var Migrations = [][]string{{
 	 created_at BIGINT NOT NULL,
 	 UNIQUE (build_id, path))`,
 	`CREATE INDEX build_artifacts_build_idx ON build_artifacts(build_id, created_at, id)`,
+}, {
+	// Deployment artifact association (batch H4). A deployment optionally links
+	// the build artifact it deploys, as a traceability record. The five snapshot
+	// columns are copied out of build_artifacts at create time, so later artifact
+	// row/file cleanup never rewrites what the deployment history says; the
+	// nullable artifact_id keeps the live link and ON DELETE SET NULL preserves
+	// the historical row (the snapshot columns stay populated, only the id
+	// becomes NULL). Existing deployments get the empty defaults, which the API
+	// renders as artifact=null, so the upgrade changes no historical read. The
+	// partial index serves the referential action and "which deployments used
+	// this artifact" lookups without indexing the common NULL rows (the same
+	// pattern as deployments_review_idx).
+	`ALTER TABLE deployments ADD COLUMN artifact_id TEXT REFERENCES build_artifacts(id) ON DELETE SET NULL`,
+	`ALTER TABLE deployments ADD COLUMN artifact_name TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE deployments ADD COLUMN artifact_path TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE deployments ADD COLUMN artifact_size BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE deployments ADD COLUMN artifact_sha256 TEXT NOT NULL DEFAULT ''`,
+	`CREATE INDEX deployments_artifact_idx ON deployments(artifact_id) WHERE artifact_id IS NOT NULL`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

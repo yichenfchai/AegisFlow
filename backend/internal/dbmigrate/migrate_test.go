@@ -874,3 +874,124 @@ func TestBuildArtifactMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("project artifact paths after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
 	}
 }
+
+// TestDeploymentArtifactMigrationUpgradesExistingDeployment replays the schema up
+// to v23 (the state every deployment of this batch runs before the upgrade),
+// seeds an existing project/target/build/artifact/deployment, then applies v24
+// and asserts the additive deployment artifact association: the five snapshot
+// columns with their types and defaults, the nullable artifact foreign key with
+// ON DELETE SET NULL, the partial index, and that a pre-existing deployment row
+// keeps reading as "no artifact" (empty snapshot) while its other columns are
+// untouched.
+func TestDeploymentArtifactMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 23; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const projectID = "deploy-artifact-project-1"
+	const buildID = "deploy-artifact-build-1"
+	const artifactID = "deploy-artifact-artifact-1"
+	const targetID = "deploy-artifact-target-1"
+	const legacyDeploymentID = "deploy-artifact-legacy-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,status,created_at,updated_at,build_command)
+		VALUES($1,$2,'deploy-artifact-project','active',100,100,'echo ok')`, projectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO deployment_targets(id,tenant_id,name,kind,environment,endpoint,status,created_by,created_at,updated_at)
+		VALUES($1,$2,'legacy-target','http','staging','https://example.com','active','u1',100,100)`, targetID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO builds(id,tenant_id,project_id,build_number,status,command,created_at)
+		VALUES($1,$2,$3,1,'succeeded','echo ok',100)`, buildID, seedTenantID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 64)
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
+		VALUES($1,$2,'report.txt','out/report.txt',15,$3,'storage/report',100)`, artifactID, buildID, sha); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,created_at)
+		VALUES($1,$2,$3,$4,'legacy-target','https://example.com','staging',1,'succeeded','v1',$5,100)`, legacyDeploymentID, seedTenantID, projectID, targetID, buildID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply deployment-artifact migration over existing rows: %v", err)
+	}
+
+	// Existing deployments are unchanged and render as no associated artifact.
+	var version, status, artifactName, artifactPath, artifactSHA string
+	var artifactSize int64
+	var artifactIDNull sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT version,status,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256
+		FROM deployments WHERE id=$1`, legacyDeploymentID).Scan(&version, &status, &artifactIDNull, &artifactName, &artifactPath, &artifactSize, &artifactSHA); err != nil {
+		t.Fatalf("existing deployment disappeared: %v", err)
+	}
+	if version != "v1" || status != "succeeded" || artifactIDNull.Valid || artifactName != "" || artifactPath != "" || artifactSize != 0 || artifactSHA != "" {
+		t.Fatalf("existing deployment after v24 = version=%q status=%q artifact=%+v/%q/%q/%d/%q", version, status, artifactIDNull, artifactName, artifactPath, artifactSize, artifactSHA)
+	}
+
+	for column, want := range map[string]columnInfo{
+		"artifact_id":     {dataType: "text", isNullable: "YES"},
+		"artifact_name":   {dataType: "text", isNullable: "NO"},
+		"artifact_path":   {dataType: "text", isNullable: "NO"},
+		"artifact_size":   {dataType: "bigint", isNullable: "NO"},
+		"artifact_sha256": {dataType: "text", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "deployments", column)
+		if !ok || info != want {
+			t.Fatalf("deployments.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+	// The partial index serves the ON DELETE SET NULL referential action and
+	// artifact lookups without indexing the common NULL rows.
+	definition, ok := indexDefinition(t, db, "deployments_artifact_idx")
+	if !ok || !strings.Contains(definition, "(artifact_id)") || !strings.Contains(definition, "WHERE (artifact_id IS NOT NULL)") {
+		t.Fatalf("deployments_artifact_idx = %q (exists=%v)", definition, ok)
+	}
+
+	// A deployment may link an artifact and snapshot its metadata.
+	const linkedDeploymentID = "deploy-artifact-linked-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,created_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256)
+		VALUES($1,$2,$3,$4,'legacy-target','https://example.com','staging',2,'queued','v2',$5,101,$6,'report.txt','out/report.txt',15,$7)`,
+		linkedDeploymentID, seedTenantID, projectID, targetID, buildID, artifactID, sha); err != nil {
+		t.Fatalf("insert linked deployment: %v", err)
+	}
+	// The foreign key rejects an artifact id that does not exist.
+	const bogusDeploymentID = "deploy-artifact-bogus-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,deployment_number,status,version,created_at,artifact_id)
+		VALUES($1,$2,$3,$4,3,'queued','v3',102,'missing-0000000000000001')`, bogusDeploymentID, seedTenantID, projectID, targetID); err == nil {
+		t.Fatal("deployment linked to a missing artifact was accepted (foreign key missing)")
+	}
+
+	// Deleting the artifact (or its build, which cascades) sets artifact_id to
+	// NULL while the snapshot columns keep the historical record readable.
+	if _, err := db.ExecContext(ctx, `DELETE FROM builds WHERE id=$1`, buildID); err != nil {
+		t.Fatal(err)
+	}
+	var linkedName, linkedPath, linkedSHA string
+	var linkedSize int64
+	var linkedID sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256
+		FROM deployments WHERE id=$1`, linkedDeploymentID).Scan(&linkedID, &linkedName, &linkedPath, &linkedSize, &linkedSHA); err != nil {
+		t.Fatalf("linked deployment disappeared: %v", err)
+	}
+	if linkedID.Valid || linkedName != "report.txt" || linkedPath != "out/report.txt" || linkedSize != 15 || linkedSHA != sha {
+		t.Fatalf("linked deployment after artifact delete = id=%+v name=%q path=%q size=%d sha=%q", linkedID, linkedName, linkedPath, linkedSize, linkedSHA)
+	}
+	var artifacts int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM build_artifacts`).Scan(&artifacts); err != nil || artifacts != 0 {
+		t.Fatalf("build artifacts after build delete = %d err=%v (ON DELETE CASCADE missing)", artifacts, err)
+	}
+}
