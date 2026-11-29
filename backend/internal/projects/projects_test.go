@@ -52,6 +52,9 @@ func TestCreateValidationAndUniqueness(t *testing.T) {
 		{Name: "gamma-local", RepoURL: `D:\repos\gamma`},
 		{Name: "delta-local", RepoURL: "/srv/repos/delta"},
 		{Name: "epsilon-file", RepoURL: "file:///srv/repos/epsilon", DefaultBranch: "release/1.0.x"},
+		// Plain http is accepted for a trusted internal git server (and for the
+		// local smart-HTTP clone test); https stays the recommended form.
+		{Name: "zeta-http", RepoURL: "http://git.internal.example/team/zeta.git"},
 	} {
 		if _, err := s.Create(ctx, testActor, input); err != nil {
 			t.Fatalf("Create(%q) error = %v", input.Name, err)

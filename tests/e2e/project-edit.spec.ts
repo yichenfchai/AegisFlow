@@ -79,3 +79,91 @@ test('项目编辑：名称/构建命令/分支/可见性保存生效，归档�
   await expect(page.getByRole('button', { name: '保存修改' })).toBeDisabled()
   await expect(page.getByLabel('项目名称')).toBeDisabled()
 })
+
+// 私有仓库凭据（批次 H1）：创建项目（https repoUrl，不触发构建）→ 维护者在
+// 编辑页保存 token → 刷新后显示「已配置」与 username，且 DOM/接口都不回显
+// token → 普通 member 只读 → 清除后恢复「未配置」。
+test('私有仓库凭据：保存 https token 后不回显，普通成员只读，清除恢复未配置', async ({ page }) => {
+  await login(page)
+  const suffix = Date.now()
+  const name = `e2e-repo-cred-${suffix}`
+  // 固定 E2E token：断言它不会出现在页面 DOM 或凭据元数据响应里。
+  const token = 'e2e-repo-token-fixed-2026'
+  const readerName = `e2e-repo-reader-${suffix}`
+
+  // 先创建一个普通 member 账号，用于验证「可见但非维护者只读」。
+  await page.evaluate(async ({ username }) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    await apiRequest('/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password: 'Member-pass-2026', displayName: username, role: 'member' }),
+    })
+  }, { username: readerName })
+
+  await page.goto('/')
+  await page.getByRole('link', { name: '创建项目' }).click()
+  await page.getByLabel('项目名称').fill(name)
+  await page.getByLabel('仓库地址 / 本地路径').fill('https://example.com/private.git')
+  await page.getByRole('button', { name: '创建项目', exact: true }).click()
+  await expect(page).toHaveURL('/')
+
+  const row = page.getByRole('row', { name: new RegExp(name) })
+  await expect(row).toBeVisible()
+  await row.getByRole('link', { name: '编辑' }).click()
+  await expect(page).toHaveURL(/\/projects\/[A-Za-z0-9_-]{16,64}\/edit$/)
+  const projectID = page.url().match(/\/projects\/([A-Za-z0-9_-]+)\/edit$/)?.[1] ?? ''
+  expect(projectID).not.toBe('')
+
+  // 凭据区块：初始未配置，维护者可见保存表单。
+  await expect(page.getByRole('heading', { name: '私有仓库凭据' })).toBeVisible()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+  await page.getByLabel('用户名（可选）').fill('deploy-bot')
+  await page.getByLabel('Token / 密码').fill(token)
+  await page.getByRole('button', { name: '保存凭据' }).click()
+
+  // 保存成功：状态显示已配置与 username，token 输入被清空且不进入 DOM。
+  await expect(page.getByText(/已保存；token 不会回显/)).toBeVisible()
+  await expect(page.getByText(/^已配置：/)).toBeVisible()
+  await expect(page.getByText('deploy-bot')).toBeVisible()
+  await expect(page.getByLabel('Token / 密码')).toHaveValue('')
+  await expect(page.locator('body')).not.toContainText(token)
+  expect(await page.content()).not.toContain(token)
+
+  // 接口元数据只有公开字段，没有任何 token/ciphertext。
+  const metadata = await page.evaluate(async (id) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    return apiRequest<Record<string, unknown>>(`/projects/${id}/repo-credential`)
+  }, projectID)
+  expect(metadata.configured).toBe(true)
+  expect(metadata.kind).toBe('https_token')
+  expect(metadata.username).toBe('deploy-bot')
+  expect(JSON.stringify(metadata)).not.toContain(token)
+  expect(metadata).not.toHaveProperty('token')
+  expect(metadata).not.toHaveProperty('ciphertext')
+
+  // 刷新后仍然显示已配置（token 已持久化且不回显）。
+  await page.reload()
+  await expect(page.getByText(/^已配置：/)).toBeVisible()
+  await expect(page.getByText('deploy-bot')).toBeVisible()
+  await expect(page.locator('body')).not.toContainText(token)
+
+  // 可见但不是维护者的普通 member：状态只读，没有保存/清除入口。
+  const browser = page.context().browser()!
+  const readerCtx = await browser.newContext()
+  const reader = await readerCtx.newPage()
+  await login(reader, readerName, 'Member-pass-2026')
+  await reader.goto(`/projects/${projectID}/edit`)
+  await expect(reader.getByText(/当前角色只读：只有项目维护者或全局管理员可以管理私有仓库凭据/)).toBeVisible()
+  await expect(reader.getByRole('button', { name: '保存凭据' })).toHaveCount(0)
+  await expect(reader.getByRole('button', { name: '清除凭据' })).toHaveCount(0)
+  await readerCtx.close()
+
+  // 清除需要二次确认；清除后恢复未配置，且再次刷新仍是未配置。
+  await page.getByRole('button', { name: '清除凭据' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.getByRole('button', { name: '确认清除' }).click()
+  await expect(page.getByText(/已清除；之后的构建会以未认证方式克隆仓库/)).toBeVisible()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+  await page.reload()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+})

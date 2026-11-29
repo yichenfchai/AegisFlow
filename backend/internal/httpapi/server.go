@@ -28,6 +28,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/policies"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 	"github.com/yichenfchai/AegisFlow/backend/internal/ratelimit"
+	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/reviews"
 	"github.com/yichenfchai/AegisFlow/backend/internal/scans"
 	"github.com/yichenfchai/AegisFlow/backend/internal/secrets"
@@ -67,6 +68,10 @@ type Server struct {
 	// secrets is the admin-only write-only secret store; values are never
 	// returned by any handler.
 	secrets *secrets.Service
+	// repoCredentials is the encrypted private-repository credential store. It
+	// exposes metadata only; the plaintext token is resolved solely by the build
+	// worker through its own provider.
+	repoCredentials *repoauth.Service
 	// policies is the per-project automation policy store; deployment creation
 	// and rollback read it through the deployment service.
 	policies *policies.Service
@@ -144,6 +149,10 @@ type Options struct {
 	// 503. A non-nil store without an encryption key still serves metadata and
 	// answers 503 secrets_not_configured on create/rotate.
 	Secrets *secrets.Service
+	// RepoCredentials enables the per-project private-repository credential
+	// routes; nil fails closed with 503. A wired store without an encryption key
+	// keeps the metadata read working and answers 503 on set/clear.
+	RepoCredentials *repoauth.Service
 	// Policies enables the per-project automation-policy routes; nil fails
 	// closed with 503. The deployment service reads the same rows through its
 	// own injected gate, so a deployment created without this wiring simply has
@@ -195,7 +204,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		defaultTenantID = tenants.DefaultID
 	}
 	s := &Server{auth: service, projects: opts.Projects, builds: opts.Builds, deployments: opts.Deployments, reviews: opts.Reviews,
-		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, policies: opts.Policies,
+		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
 		logger:   logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
@@ -283,6 +292,12 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	// project maintainer. The service owns both checks.
 	projectRoutes.GET("/:id/policy", s.getProjectPolicy)
 	projectRoutes.PUT("/:id/policy", s.putProjectPolicy)
+	// Private repository credentials: the metadata read follows project
+	// visibility, while set/clear require a global admin or a project
+	// maintainer (the same overlay as review decisions and the policy write).
+	projectRoutes.GET("/:id/repo-credential", s.getRepoCredential)
+	projectRoutes.PUT("/:id/repo-credential", s.putRepoCredential)
+	projectRoutes.DELETE("/:id/repo-credential", s.deleteRepoCredential)
 	buildRoutes := api.Group("/builds", s.authenticate())
 	buildRoutes.GET("", s.listBuilds)
 	buildRoutes.GET("/:id", s.getBuild)
@@ -726,7 +741,7 @@ func auditBoundary(value string, endOfDay bool) (int64, error) {
 func (s *Server) projectError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, projects.ErrValidation):
-		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl https://, git@, file:/// URL or absolute path; defaultBranch a plain git ref")
+		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl http(s)://, git@, file:/// URL or absolute path; defaultBranch a plain git ref")
 	case errors.Is(err, projects.ErrConflict):
 		s.fail(c, 409, "conflict", "project name already exists or the project is archived")
 	case errors.Is(err, projects.ErrForbidden):

@@ -15,14 +15,11 @@ package secrets
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 	"unicode"
@@ -30,6 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
+	"github.com/yichenfchai/AegisFlow/backend/internal/secretbox"
 )
 
 var (
@@ -99,17 +97,18 @@ type ListFilter struct {
 }
 
 type Service struct {
-	db        *sql.DB
-	secretKey []byte
+	db  *sql.DB
+	box *secretbox.Box
 }
 
-// New builds the store. The key is copied so the caller cannot mutate it later.
+// New builds the store. The key is copied by secretbox so the caller cannot
+// mutate it later.
 func New(db *sql.DB, opts Options) *Service {
-	return &Service{db: db, secretKey: append([]byte(nil), opts.SecretKey...)}
+	return &Service{db: db, box: secretbox.New(opts.SecretKey)}
 }
 
 // secretReady reports whether encryption at rest is configured.
-func (s *Service) secretReady() bool { return len(s.secretKey) == 32 }
+func (s *Service) secretReady() bool { return s.box.Configured() }
 
 // metadataColumns is the only projection over secrets: ciphertext and
 // key_version are never selected for a response.
@@ -139,31 +138,13 @@ func newID() (string, error) {
 // row, so ciphertexts cannot be swapped between secrets.
 func secretAAD(id string) []byte { return []byte(secretAADPrefix + id) }
 
-// newGCM builds the AEAD for the configured key.
-func newGCM(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
-
 // encrypt seals value for the secret id with AES-256-GCM. The output layout is
 // [12-byte random nonce][ciphertext+tag]; a random nonce per write means two
-// equal values never produce equal ciphertext.
+// equal values never produce equal ciphertext. The shared secretbox helper owns
+// the AEAD details so deployment-target and repository credentials use exactly
+// the same construction.
 func (s *Service) encrypt(id, value string) ([]byte, error) {
-	if !s.secretReady() {
-		return nil, ErrNotConfigured
-	}
-	aead, err := newGCM(s.secretKey)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	return aead.Seal(nonce, nonce, []byte(value), secretAAD(id)), nil
+	return s.box.Seal(secretAAD(id), value)
 }
 
 // validateName trims and bounds the unique name; it must stay a single display

@@ -282,13 +282,17 @@ func requireActiveProject(ctx context.Context, tx *sql.Tx, projectID, tenantID s
 	return nil
 }
 
-// Source locations serve different deployment scenarios: https or SSH git URLs
+// Source locations serve different deployment scenarios: http/https git URLs
 // for hosted repositories, absolute local paths for single-node checkout
-// deployments. The branch keeps a light git-ref shape check; full ref
-// validation happens where refs are actually used (builds).
+// deployments. Plain http is accepted for a git server on a trusted local
+// network (and for local smart-HTTP test servers); production repositories
+// should use https, especially when they carry a repository credential. The
+// branch keeps a light git-ref shape check; full ref validation happens where
+// refs are actually used (builds).
 var (
 	repoURLPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`^https://[^\s]+$`),
+		regexp.MustCompile(`^http://[^\s]+$`),
 		regexp.MustCompile(`^git@[A-Za-z0-9._-]+:[^\s]+$`),
 		regexp.MustCompile(`^file:///[^\s]*$`),
 		regexp.MustCompile(`^/[^\s]*$`),
@@ -329,7 +333,7 @@ func validateRepoURL(repoURL string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: repoUrl must be an https:// or git@ URL, a file:/// URL, or an absolute local path", ErrValidation)
+	return fmt.Errorf("%w: repoUrl must be an http(s):// or git@ URL, a file:/// URL, or an absolute local path", ErrValidation)
 }
 
 func validateBuildCommand(command string) error {
