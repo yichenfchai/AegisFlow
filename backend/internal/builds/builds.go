@@ -32,6 +32,21 @@ const (
 	StatusInterrupted = "interrupted"
 )
 
+// Build stage statuses. A stage is created queued with the build, becomes
+// running before its command starts, and settles in exactly one terminal state:
+// succeeded (exit code 0), failed (non-zero exit or a start failure), cancelled
+// (the build was cancelled, timed out, interrupted by a shutdown or stopped by
+// the disk watchdog while the stage ran) or skipped (a previous stage already
+// failed/cancelled, so this one never started).
+const (
+	StageQueued    = "queued"
+	StageRunning   = "running"
+	StageSucceeded = "succeeded"
+	StageFailed    = "failed"
+	StageCancelled = "cancelled"
+	StageSkipped   = "skipped"
+)
+
 // Terminal reports whether a status is final, so streaming readers know when a
 // build can no longer change.
 func Terminal(status string) bool {
@@ -62,6 +77,27 @@ type Build struct {
 	CreatedAt   int64  `json:"createdAt"`
 	StartedAt   int64  `json:"startedAt"`
 	FinishedAt  int64  `json:"finishedAt"`
+	// Stages is the multi-stage snapshot taken at trigger time, ordered by
+	// position. It is only filled by reads/creations that return one build
+	// (detail, trigger, retry); list pages omit it to keep the page payload
+	// small. Builds created before schema v22 have no stage rows and therefore
+	// omit the field as well; their command field is the whole build.
+	Stages []BuildStage `json:"stages,omitempty"`
+}
+
+// BuildStage is one immutable command snapshot of a build (name and command are
+// copied from the project configuration at trigger time) plus its live execution
+// outcome. Missing timestamps/exit code mean "not started / no process
+// outcome", so they are pointers instead of the zero-value convention used by
+// the parent build row.
+type BuildStage struct {
+	Position   int    `json:"position"`
+	Name       string `json:"name"`
+	Command    string `json:"command"`
+	Status     string `json:"status"`
+	StartedAt  *int64 `json:"startedAt,omitempty"`
+	FinishedAt *int64 `json:"finishedAt,omitempty"`
+	ExitCode   *int   `json:"exitCode,omitempty"`
 }
 
 type LogEvent struct {
@@ -185,6 +221,90 @@ func scanBuild(row rowScanner) (*Build, error) {
 	return &b, nil
 }
 
+// stageColumns is the column list shared by every build_stages read.
+const stageColumns = `position,name,command,status,started_at,finished_at,exit_code`
+
+// rowsQuerier is satisfied by *sql.DB and *sql.Tx; stage reads happen both on the
+// request path (detail) and inside the trigger transaction (snapshot).
+type rowsQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func scanBuildStage(row rowScanner) (*BuildStage, error) {
+	var stage BuildStage
+	var startedAt, finishedAt, exitCode sql.NullInt64
+	if err := row.Scan(&stage.Position, &stage.Name, &stage.Command, &stage.Status, &startedAt, &finishedAt, &exitCode); err != nil {
+		return nil, err
+	}
+	if startedAt.Valid {
+		value := startedAt.Int64
+		stage.StartedAt = &value
+	}
+	if finishedAt.Valid {
+		value := finishedAt.Int64
+		stage.FinishedAt = &value
+	}
+	if exitCode.Valid {
+		value := int(exitCode.Int64)
+		stage.ExitCode = &value
+	}
+	return &stage, nil
+}
+
+// loadBuildStages reads one build's stage snapshot in position order. An empty
+// result means the build predates schema v22 (or its project had no stage rows
+// at trigger time); the worker and the detail API fall back to the legacy
+// single command then.
+func loadBuildStages(ctx context.Context, q rowsQuerier, buildID string) ([]BuildStage, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+stageColumns+` FROM build_stages WHERE build_id=$1 ORDER BY position`, buildID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stages := make([]BuildStage, 0)
+	for rows.Next() {
+		stage, err := scanBuildStage(rows)
+		if err != nil {
+			return nil, err
+		}
+		stages = append(stages, *stage)
+	}
+	return stages, rows.Err()
+}
+
+// projectStagesSnapshot reads a project's configured stages inside the trigger
+// transaction (serialized by the project row lock) and turns them into queued
+// build stage snapshots. Positions are contiguous from 0 in list order.
+func projectStagesSnapshot(ctx context.Context, tx *sql.Tx, projectID string) ([]BuildStage, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name,command FROM project_build_stages WHERE project_id=$1 ORDER BY position`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stages := make([]BuildStage, 0)
+	for rows.Next() {
+		var name, command string
+		if err := rows.Scan(&name, &command); err != nil {
+			return nil, err
+		}
+		stages = append(stages, BuildStage{Position: len(stages), Name: name, Command: command, Status: StageQueued})
+	}
+	return stages, rows.Err()
+}
+
+// insertBuildStages writes the trigger-time snapshot in the build's transaction:
+// the build row and its stages commit together, so the worker never sees one
+// without the other.
+func insertBuildStages(ctx context.Context, tx *sql.Tx, buildID string, stages []BuildStage) error {
+	for _, stage := range stages {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO build_stages(build_id,position,name,command,status) VALUES($1,$2,$3,$4,$5)`,
+			buildID, stage.Position, stage.Name, stage.Command, StageQueued); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Trigger enqueues a build. The project must exist, be active, and carry a
 // build command; the row lock serializes the per-project number sequence.
 func (s *Service) Trigger(ctx context.Context, actor auth.Actor, projectID, branch string) (*Build, error) {
@@ -245,8 +365,25 @@ func (s *Service) enqueue(ctx context.Context, actor auth.Actor, projectID, bran
 	if err = s.projects.AuthorizeWrite(ctx, tx, actor, projectID); err != nil {
 		return nil, err
 	}
-	if command == "" {
-		return nil, fmt.Errorf("%w: project has no build command configured", ErrValidation)
+	// Snapshot the project's stages in the same transaction as the build row
+	// (the project row is locked above, so a concurrent stage edit serializes
+	// against this trigger). Projects without stage rows keep the legacy
+	// single-command behavior: one implicit stage named "build". The legacy
+	// builds.command column stores the whole command in single-command mode and
+	// the first stage's command when stages are configured, so old clients and
+	// logs keep showing a meaningful command snapshot.
+	stages, err := projectStagesSnapshot(ctx, tx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	compatCommand := command
+	if len(stages) == 0 {
+		if command == "" {
+			return nil, fmt.Errorf("%w: project has no build command configured", ErrValidation)
+		}
+		stages = []BuildStage{{Position: 0, Name: "build", Command: command, Status: StageQueued}}
+	} else {
+		compatCommand = stages[0].Command
 	}
 	if branch == "" {
 		branch = defaultBranch
@@ -256,9 +393,12 @@ func (s *Service) enqueue(ctx context.Context, actor auth.Actor, projectID, bran
 		return nil, err
 	}
 	now := time.Now().Unix()
-	build := &Build{ID: id, TenantID: actor.TenantID, ProjectID: projectID, BuildNumber: count + 1, Status: StatusQueued, Branch: branch, Command: command, RepoURL: repoURL, TriggeredBy: actor.ID, CreatedAt: now}
+	build := &Build{ID: id, TenantID: actor.TenantID, ProjectID: projectID, BuildNumber: count + 1, Status: StatusQueued, Branch: branch, Command: compatCommand, RepoURL: repoURL, TriggeredBy: actor.ID, CreatedAt: now, Stages: stages}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO builds(id,tenant_id,project_id,build_number,status,branch,command,repo_url,triggered_by,created_at)
-	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, actor.TenantID, projectID, build.BuildNumber, StatusQueued, branch, command, repoURL, actor.ID, now); err != nil {
+	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, id, actor.TenantID, projectID, build.BuildNumber, StatusQueued, branch, compatCommand, repoURL, actor.ID, now); err != nil {
+		return nil, err
+	}
+	if err = insertBuildStages(ctx, tx, id, stages); err != nil {
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE projects SET build_count=$2 WHERE id=$1 AND tenant_id=$3`, projectID, build.BuildNumber, actor.TenantID); err != nil {
@@ -336,6 +476,16 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id string) (*Build,
 	}
 	if err != nil {
 		return nil, err
+	}
+	// The detail read carries the stage snapshot. List pages deliberately do
+	// not load stages (the page stays small); a build created before schema v22
+	// has no rows and therefore omits the field.
+	stages, err := loadBuildStages(ctx, s.db, build.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(stages) > 0 {
+		build.Stages = stages
 	}
 	return build, nil
 }
@@ -462,11 +612,36 @@ func (s *Service) Cancel(ctx context.Context, actor auth.Actor, id string) (*Bui
 }
 
 // RecoverInterrupted marks running builds interrupted. Call once at startup
-// before the worker starts; correct for single-instance deployments.
+// before the worker starts; correct for single-instance deployments. A stage
+// that was executing when the process died is marked cancelled (there is no
+// "interrupted" stage state; the parent build carries the interruption) and the
+// stages that never started are marked skipped, so a detail page never shows a
+// build whose stages are stuck "running" forever.
 func (s *Service) RecoverInterrupted(ctx context.Context) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE builds SET status=$1, finished_at=$2 WHERE status=$3`, StatusInterrupted, time.Now().Unix(), StatusRunning)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return 0, err
 	}
-	return result.RowsAffected()
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	if _, err = tx.ExecContext(ctx, `UPDATE build_stages SET status=$1, finished_at=$2
+	 WHERE status=$3 AND build_id IN (SELECT id FROM builds WHERE status=$4)`, StageCancelled, now, StageRunning, StatusRunning); err != nil {
+		return 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE build_stages SET status=$1
+	 WHERE status=$2 AND build_id IN (SELECT id FROM builds WHERE status=$3)`, StageSkipped, StageQueued, StatusRunning); err != nil {
+		return 0, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE builds SET status=$1, finished_at=$2 WHERE status=$3`, StatusInterrupted, now, StatusRunning)
+	if err != nil {
+		return 0, err
+	}
+	recovered, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return recovered, nil
 }

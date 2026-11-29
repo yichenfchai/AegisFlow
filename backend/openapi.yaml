@@ -1074,12 +1074,17 @@ paths:
       operationId: triggerBuild
       summary: Enqueue a build for the project (admin or member)
       description: |
-        The project must be active and have a buildCommand configured. The
-        build number is a per-project monotonic sequence; branch defaults to
-        the project defaultBranch. Execution starts in-process (single worker,
-        SKIP LOCKED claiming); a restart marks running builds interrupted.
-        A successful trigger writes a build.trigger audit entry (objectType
-        build) in the same transaction as the build row.
+        The project must be active and must have something to run: either a
+        configured stage list or the legacy single buildCommand. The build
+        number is a per-project monotonic sequence; branch defaults to
+        the project defaultBranch. The build snapshots the project's stages
+        (name and command) in the same transaction as the build row; a project
+        without stages snapshots one implicit stage named "build" from
+        buildCommand. Execution starts in-process (single worker, SKIP LOCKED
+        claiming) and runs the stages in position order; a restart marks running
+        builds interrupted. A successful trigger writes a build.trigger audit
+        entry (objectType build) in the same transaction as the build row; the
+        audit detail never contains a command.
       security:
         - bearerAuth: []
       parameters:
@@ -1101,7 +1106,7 @@ paths:
                   description: Optional branch snapshot; defaults to the project defaultBranch
       responses:
         '201':
-          description: Build enqueued
+          description: Build enqueued, with its queued stage snapshots
           content:
             application/json:
               schema:
@@ -1112,7 +1117,7 @@ paths:
                   data: { $ref: '#/components/schemas/Build' }
                   requestId: { $ref: '#/components/schemas/RequestID' }
         '400':
-          description: Project has no build command, or invalid branch (validation_failed)
+          description: Project has no build command and no stages, or invalid branch (validation_failed)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1315,6 +1320,12 @@ paths:
       tags: [Builds]
       operationId: getBuild
       summary: Build detail (all roles)
+      description: |
+        Returns the build row plus its stage snapshot (`stages`, ordered by
+        position). A build created before schema v22 has no stage rows and
+        omits `stages`; its `command` field is the whole build. Stage timing and
+        exit data are omitted until they exist (queued/skipped stages). List
+        pages (`GET /api/v1/builds`) omit the stage array to keep the page small.
       security:
         - bearerAuth: []
       parameters:
@@ -1480,10 +1491,11 @@ paths:
       operationId: retryBuild
       summary: Retry a terminal build (admin or member)
       description: |
-        Enqueues a new build for the original build's branch, using the
-        project's **current** buildCommand, so fixing the command and retrying
-        builds the fix. The original build row stays as the historical record of
-        what ran. The project must be active and still carry a build command;
+        Enqueues a new build for the original build's branch, re-snapshotting the
+        project's **current** stages (or its current buildCommand when no stages
+        are configured), so fixing a command/stage and retrying builds the fix.
+        The original build row stays as the historical record of what ran. The
+        project must be active and still have stages or a build command;
         queued or running builds cannot be retried (409). A successful retry
         writes a build.retry audit entry (objectType build) whose detail names
         the original build number, in the same transaction as the new row.
@@ -1512,7 +1524,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: Build is still queued or running, or the project is archived; error.code is conflict. A project without a build command is a 400 validation_failed instead
+          description: Build is still queued or running, or the project is archived; error.code is conflict. A project without stages and without a build command is a 400 validation_failed instead
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -3961,7 +3973,7 @@ components:
     Project:
       type: object
       additionalProperties: false
-      required: [id, name, description, repoUrl, defaultBranch, status, visibility, createdBy, createdAt, updatedAt]
+      required: [id, name, description, repoUrl, defaultBranch, buildCommand, stages, status, visibility, createdBy, createdAt, updatedAt]
       properties:
         id: { type: string }
         name:
@@ -3978,7 +3990,11 @@ components:
           description: Plain git ref name; empty allowed
         buildCommand:
           type: string
-          description: Single-line shell command executed in a temporary workdir; builds require it
+          description: Single-line shell command executed in a temporary workdir; the legacy single-command mode used when stages is empty
+        stages:
+          type: array
+          description: Ordered multi-stage build configuration (position order). Empty means the legacy single buildCommand mode
+          items: { $ref: '#/components/schemas/ProjectStage' }
         status: { type: string, enum: [active, archived] }
         visibility:
           type: string
@@ -3990,6 +4006,18 @@ components:
         createdBy: { type: string, description: Actor id snapshot of the creating user }
         createdAt: { type: integer, format: int64, description: Unix seconds }
         updatedAt: { type: integer, format: int64, description: Unix seconds }
+    ProjectStage:
+      type: object
+      additionalProperties: false
+      required: [name, command]
+      description: One configured build stage. Order in the array is the execution order (position).
+      properties:
+        name:
+          type: string
+          description: 1-64 UTF-8 bytes on one line without surrounding whitespace; unique within the project (case-sensitive raw comparison)
+        command:
+          type: string
+          description: 1-4096 UTF-8 bytes, non-empty after trimming; may contain newlines (a multi-line shell script is allowed)
     ProjectInput:
       type: object
       additionalProperties: false
@@ -4001,6 +4029,11 @@ components:
         defaultBranch: { type: string }
         buildCommand: { type: string, maxLength: 512 }
         visibility: { type: string, enum: [public, private], description: Defaults to public when omitted }
+        stages:
+          type: array
+          maxItems: 20
+          description: Ordered build stages; omitted/empty means the legacy single buildCommand mode. When non-empty, buildCommand may be empty and the stages are what a build runs
+          items: { $ref: '#/components/schemas/ProjectStage' }
     ProjectPatch:
       type: object
       additionalProperties: false
@@ -4012,6 +4045,11 @@ components:
         defaultBranch: { type: string }
         buildCommand: { type: string, maxLength: 512 }
         visibility: { type: string, enum: [public, private] }
+        stages:
+          type: array
+          maxItems: 20
+          description: Replaces the whole ordered stage list when provided; [] clears the configuration and restores the legacy single-command mode; omit to leave stages untouched
+          items: { $ref: '#/components/schemas/ProjectStage' }
         archived:
           type: boolean
           description: true archives (idempotent); false restores an archived project
@@ -4066,6 +4104,23 @@ components:
         createdAt: { type: integer, format: int64, description: Unix seconds }
         startedAt: { type: integer, format: int64, description: Unix seconds; 0 while queued }
         finishedAt: { type: integer, format: int64, description: Unix seconds; 0 while unfinished }
+        stages:
+          type: array
+          description: Stage snapshot in position order; present on build detail, trigger and retry responses. Absent on list pages and on builds created before schema v22
+          items: { $ref: '#/components/schemas/BuildStage' }
+    BuildStage:
+      type: object
+      additionalProperties: false
+      required: [position, name, command, status]
+      description: One stage snapshot of a build. Missing startedAt/finishedAt/exitCode mean the stage never produced that value.
+      properties:
+        position: { type: integer, minimum: 0, description: Zero-based execution position within the build }
+        name: { type: string, description: Stage label copied from the project configuration at trigger time }
+        command: { type: string, description: Command snapshot at trigger time }
+        status: { type: string, enum: [queued, running, succeeded, failed, cancelled, skipped], description: skipped means an earlier stage failed or the build was stopped before this stage started }
+        startedAt: { type: integer, format: int64, description: Unix seconds; omitted until the stage starts }
+        finishedAt: { type: integer, format: int64, description: Unix seconds; omitted while the stage has no terminal state }
+        exitCode: { type: integer, description: Process exit code; omitted when no process exit status exists (not started, skipped, killed by cancel/timeout) }
     LogEvent:
       type: object
       additionalProperties: false

@@ -78,7 +78,7 @@ test('构建闭环：触发、成功日志与 viewer 只读', async ({ page }) =
 
   // 详情页展示命令快照，并通过 SSE 推送到达成功终态与日志。
   await expect(page.getByText('echo e2e-build-ok').first()).toBeVisible()
-  await expect(page.getByText('成功', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('build-status')).toHaveText('成功', { timeout: 20_000 })
   // 日志按游标累积：进程输出与收尾系统行都要出现。
   await expect(page.getByText('e2e-build-ok', { exact: true })).toBeVisible({ timeout: 20_000 })
   await expect(page.getByText('build succeeded', { exact: true })).toBeVisible({ timeout: 20_000 })
@@ -88,7 +88,7 @@ test('构建闭环：触发、成功日志与 viewer 只读', async ({ page }) =
   // 终态构建可以重试：新构建沿用原分支与项目当前命令，并跳到新构建详情。
   await page.getByRole('button', { name: '重试构建' }).click()
   await expect(page.getByRole('heading', { name: '构建 #2' })).toBeVisible({ timeout: 20_000 })
-  await expect(page.getByText('成功', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('build-status')).toHaveText('成功', { timeout: 20_000 })
   await expect(page.getByRole('button', { name: '重试构建' })).toBeVisible()
 
   // 触发构建写入持久化审计，管理员可在审计页按中文动作看到。断言限定在表格内：
@@ -143,9 +143,9 @@ test('构建运行中取消：状态变为已取消并写入取消日志', async
   await openFirstBuild(page, name)
 
   // 真实 node 长任务先启动为运行中，再通过 UI 取消；不使用固定 sleep。
-  await expect(page.getByText('运行中', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('build-status')).toHaveText('运行中', { timeout: 20_000 })
   await page.getByRole('button', { name: '取消构建' }).click()
-  await expect(page.getByText('已取消', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('build-status')).toHaveText('已取消', { timeout: 20_000 })
   // worker 在取消后写入系统日志（build cancelled），SSE 尾部 flush 后可见。
   await expect(page.getByText('build cancelled', { exact: true })).toBeVisible({ timeout: 20_000 })
   // 终态构建不再提供取消入口。
@@ -158,7 +158,7 @@ test('构建失败：非零退出码记录为失败并带退出码说明', async
   await createProjectWithCommand(page, name, failingCommand)
   await openFirstBuild(page, name)
 
-  await expect(page.getByText('失败', { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('build-status')).toHaveText('失败', { timeout: 20_000 })
   // 失败日志来自真实进程退出码，不是伪造的演示文案。
   await expect(page.getByText('build failed: exit status 3', { exact: true })).toBeVisible({ timeout: 20_000 })
 })

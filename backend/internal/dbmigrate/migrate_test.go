@@ -649,3 +649,115 @@ func TestRepoCredentialMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("credential rows after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
 	}
 }
+
+// TestBuildStageMigrationUpgradesExistingDeployment replays the schema up to v21
+// (the state every deployment of this batch runs before the upgrade), seeds an
+// existing project and build, then applies v22 and asserts the additive
+// multi-stage tables: documented columns with their types and nullability, the
+// composite primary keys, the project/build foreign keys with ON DELETE CASCADE,
+// the stage status CHECK, and that the pre-existing rows are untouched.
+func TestBuildStageMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 21; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const projectID = "build-stage-project-1"
+	const buildID = "build-stage-build-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,status,created_at,updated_at,build_command)
+		VALUES($1,$2,'stage-project','active',100,100,'echo legacy')`, projectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO builds(id,tenant_id,project_id,build_number,status,command,created_at)
+		VALUES($1,$2,$3,1,'succeeded','echo legacy',100)`, buildID, seedTenantID, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply build-stage migration over existing rows: %v", err)
+	}
+
+	// The additive migration leaves existing project and build rows untouched.
+	var command, status string
+	if err := db.QueryRowContext(ctx, `SELECT build_command FROM projects WHERE id=$1`, projectID).Scan(&command); err != nil || command != "echo legacy" {
+		t.Fatalf("existing project build_command = %q err=%v", command, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT status FROM builds WHERE id=$1`, buildID).Scan(&status); err != nil || status != "succeeded" {
+		t.Fatalf("existing build status = %q err=%v", status, err)
+	}
+
+	for column, want := range map[string]columnInfo{
+		"project_id": {dataType: "text", isNullable: "NO"},
+		"position":   {dataType: "integer", isNullable: "NO"},
+		"name":       {dataType: "text", isNullable: "NO"},
+		"command":    {dataType: "text", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "project_build_stages", column)
+		if !ok || info != want {
+			t.Fatalf("project_build_stages.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+	for column, want := range map[string]columnInfo{
+		"build_id":    {dataType: "text", isNullable: "NO"},
+		"position":    {dataType: "integer", isNullable: "NO"},
+		"name":        {dataType: "text", isNullable: "NO"},
+		"command":     {dataType: "text", isNullable: "NO"},
+		"status":      {dataType: "text", isNullable: "NO"},
+		"started_at":  {dataType: "bigint", isNullable: "YES"},
+		"finished_at": {dataType: "bigint", isNullable: "YES"},
+		"exit_code":   {dataType: "integer", isNullable: "YES"},
+	} {
+		info, ok := columnState(t, db, "build_stages", column)
+		if !ok || info != want {
+			t.Fatalf("build_stages.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+
+	// A stage row may be inserted queued with no timing/exit data, and the
+	// composite primary key rejects a duplicate position.
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_build_stages(project_id,position,name,command) VALUES($1,0,'build','echo one')`, projectID); err != nil {
+		t.Fatalf("insert project stage: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_build_stages(project_id,position,name,command) VALUES($1,0,'build','echo two')`, projectID); err == nil {
+		t.Fatal("duplicate project stage position accepted")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_stages(build_id,position,name,command,status) VALUES($1,0,'build','echo one','queued')`, buildID); err != nil {
+		t.Fatalf("insert build stage: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO build_stages(build_id,position,name,command,status) VALUES($1,0,'build','echo two','queued')`, buildID); err == nil {
+		t.Fatal("duplicate build stage position accepted")
+	}
+	// The status CHECK is the documented six-value enumeration; "interrupted"
+	// and arbitrary values are rejected.
+	for _, bad := range []string{"interrupted", "pending", ""} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO build_stages(build_id,position,name,command,status) VALUES($1,1,'build','echo x',$2)`, buildID, bad); err == nil {
+			t.Fatalf("build stage status %q accepted", bad)
+		}
+	}
+
+	// Deleting the build cascades to its stage snapshots; deleting the project
+	// cascades to the configured project stages.
+	var remaining int
+	if _, err := db.ExecContext(ctx, `DELETE FROM builds WHERE id=$1`, buildID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM build_stages`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("build stages after build delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM projects WHERE id=$1`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_build_stages`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("project stages after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
+	}
+}

@@ -741,7 +741,7 @@ func auditBoundary(value string, endOfDay bool) (int64, error) {
 func (s *Server) projectError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, projects.ErrValidation):
-		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl http(s)://, git@, file:/// URL or absolute path; defaultBranch a plain git ref")
+		s.fail(c, 400, "validation_failed", "name 3-64 bytes without path or meta characters; repoUrl http(s)://, git@, file:/// URL or absolute path; defaultBranch a plain git ref; stages at most 20 with unique 1-64 byte single-line names and 1-4096 byte non-empty commands")
 	case errors.Is(err, projects.ErrConflict):
 		s.fail(c, 409, "conflict", "project name already exists or the project is archived")
 	case errors.Is(err, projects.ErrForbidden):
@@ -772,23 +772,42 @@ func (s *Server) listProjects(c *gin.Context) {
 	s.respond(c, 200, gin.H{"items": list, "total": total, "limit": limit, "offset": offset})
 }
 
+// stageRequest is one build stage in the project create/update JSON. Position is
+// implied by array order; the service validates and persists it.
+type stageRequest struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+}
+
+func projectStages(input []stageRequest) []projects.ProjectStage {
+	if input == nil {
+		return nil
+	}
+	stages := make([]projects.ProjectStage, len(input))
+	for i, stage := range input {
+		stages[i] = projects.ProjectStage{Name: stage.Name, Command: stage.Command}
+	}
+	return stages
+}
+
 func (s *Server) createProject(c *gin.Context) {
 	if s.projects == nil {
 		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
 		return
 	}
 	var input struct {
-		Name          string `json:"name"`
-		Description   string `json:"description"`
-		RepoURL       string `json:"repoUrl"`
-		DefaultBranch string `json:"defaultBranch"`
-		BuildCommand  string `json:"buildCommand"`
-		Visibility    string `json:"visibility"`
+		Name          string         `json:"name"`
+		Description   string         `json:"description"`
+		RepoURL       string         `json:"repoUrl"`
+		DefaultBranch string         `json:"defaultBranch"`
+		BuildCommand  string         `json:"buildCommand"`
+		Visibility    string         `json:"visibility"`
+		Stages        []stageRequest `json:"stages"`
 	}
 	if !s.decode(c, &input) {
 		return
 	}
-	project, err := s.projects.Create(c.Request.Context(), actorFrom(c), projects.Input{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility})
+	project, err := s.projects.Create(c.Request.Context(), actorFrom(c), projects.Input{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Stages: projectStages(input.Stages)})
 	if err != nil {
 		s.projectError(c, err)
 		return
@@ -815,22 +834,28 @@ func (s *Server) updateProject(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Name          *string `json:"name"`
-		Description   *string `json:"description"`
-		RepoURL       *string `json:"repoUrl"`
-		DefaultBranch *string `json:"defaultBranch"`
-		BuildCommand  *string `json:"buildCommand"`
-		Visibility    *string `json:"visibility"`
-		Archived      *bool   `json:"archived"`
+		Name          *string         `json:"name"`
+		Description   *string         `json:"description"`
+		RepoURL       *string         `json:"repoUrl"`
+		DefaultBranch *string         `json:"defaultBranch"`
+		BuildCommand  *string         `json:"buildCommand"`
+		Visibility    *string         `json:"visibility"`
+		Archived      *bool           `json:"archived"`
+		Stages        *[]stageRequest `json:"stages"`
 	}
 	if !s.decode(c, &input) {
 		return
 	}
-	if input.Name == nil && input.Description == nil && input.RepoURL == nil && input.DefaultBranch == nil && input.BuildCommand == nil && input.Visibility == nil && input.Archived == nil {
+	if input.Name == nil && input.Description == nil && input.RepoURL == nil && input.DefaultBranch == nil && input.BuildCommand == nil && input.Visibility == nil && input.Archived == nil && input.Stages == nil {
 		s.fail(c, 400, "invalid_request", "at least one project field is required")
 		return
 	}
-	project, err := s.projects.Update(c.Request.Context(), actorFrom(c), c.Param("id"), projects.Patch{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Archived: input.Archived})
+	patch := projects.Patch{Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Visibility: input.Visibility, Archived: input.Archived}
+	if input.Stages != nil {
+		stages := projectStages(*input.Stages)
+		patch.Stages = &stages
+	}
+	project, err := s.projects.Update(c.Request.Context(), actorFrom(c), c.Param("id"), patch)
 	if err != nil {
 		s.projectError(c, err)
 		return
@@ -930,7 +955,7 @@ func (s *Server) removeProjectMember(c *gin.Context) {
 func (s *Server) buildError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, builds.ErrValidation):
-		s.fail(c, 400, "validation_failed", "project has no build command configured, or invalid ids or branch")
+		s.fail(c, 400, "validation_failed", "project has no build command or build stages configured, or invalid ids or branch")
 	case errors.Is(err, builds.ErrConflict):
 		s.fail(c, 409, "conflict", "archived project cannot start builds, only queued or running builds can be cancelled, and only terminal builds can be retried")
 	case errors.Is(err, projects.ErrForbidden):

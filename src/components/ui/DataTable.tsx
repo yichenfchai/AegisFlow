@@ -145,6 +145,7 @@ export function Button({
   disabled,
   className = '',
   type = 'button',
+  ariaLabel,
 }: {
   variant?: 'primary' | 'secondary' | 'danger' | 'ghost'
   size?: 'sm' | 'md'
@@ -154,6 +155,8 @@ export function Button({
   disabled?: boolean
   className?: string
   type?: 'button' | 'submit'
+  /** 重复出现的按钮（如每个阶段的「上移」）用它给出唯一的可访问名称 */
+  ariaLabel?: string
 }) {
   const variants = {
     primary: 'bg-primary text-on-primary hover:brightness-110 font-medium',
@@ -167,6 +170,7 @@ export function Button({
       type={type}
       onClick={onClick}
       disabled={disabled}
+      aria-label={ariaLabel}
       className={`inline-flex items-center gap-space-sm rounded transition-all disabled:opacity-40 disabled:cursor-not-allowed ${
         size === 'sm' ? 'px-space-lg py-1 text-body-sm' : 'px-space-xl py-1.5 text-body-md'
       } ${variants[variant]} ${className}`}

@@ -92,6 +92,24 @@ const globalAdminRole = "admin"
 // may write a specific project is decided by AuthorizeWrite.
 const globalMemberRole = "member"
 
+// ProjectStage is one configured build stage of a project. The position is the
+// slice index in the project's ordered list (0-based) and is never sent: the
+// array order is the contract. The stage name is unique within the project
+// (comparison is case-sensitive and on the raw value).
+type ProjectStage struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+}
+
+// ProjectStage limits. Commands are longer than the legacy single buildCommand
+// because one stage frequently needs a multi-line shell script; names stay
+// short and single-line because they label the timeline.
+const (
+	maxProjectStages     = 20
+	maxStageNameBytes    = 64
+	maxStageCommandBytes = 4096
+)
+
 type Project struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
@@ -99,11 +117,15 @@ type Project struct {
 	RepoURL       string `json:"repoUrl"`
 	DefaultBranch string `json:"defaultBranch"`
 	BuildCommand  string `json:"buildCommand"`
-	Status        string `json:"status"`
-	Visibility    string `json:"visibility"`
-	CreatedBy     string `json:"createdBy"`
-	CreatedAt     int64  `json:"createdAt"`
-	UpdatedAt     int64  `json:"updatedAt"`
+	// Stages is the configured multi-stage build list in position order. It is
+	// always serialized (an empty array for the legacy single-command mode) so
+	// clients never need to distinguish "missing" from "no stages".
+	Stages     []ProjectStage `json:"stages"`
+	Status     string         `json:"status"`
+	Visibility string         `json:"visibility"`
+	CreatedBy  string         `json:"createdBy"`
+	CreatedAt  int64          `json:"createdAt"`
+	UpdatedAt  int64          `json:"updatedAt"`
 }
 
 // Member is one project membership row. Username is resolved from auth_users
@@ -124,6 +146,9 @@ type Input struct {
 	DefaultBranch string
 	BuildCommand  string
 	Visibility    string
+	// Stages is optional on create: nil and an empty slice both mean "no
+	// multi-stage configuration" (legacy single buildCommand mode).
+	Stages []ProjectStage
 }
 
 type Patch struct {
@@ -134,6 +159,9 @@ type Patch struct {
 	BuildCommand  *string
 	Visibility    *string
 	Archived      *bool
+	// Stages replaces the whole ordered stage list when non-nil. A pointer to
+	// an empty slice clears the stage configuration; nil leaves it untouched.
+	Stages *[]ProjectStage
 }
 
 type Service struct {
@@ -346,6 +374,50 @@ func validateBuildCommand(command string) error {
 	return nil
 }
 
+// validateStages bounds the optional multi-stage build list. Every rule is
+// checked before the write transaction opens, so a rejected request never
+// touches the project row. Commands are deliberately allowed to contain
+// newlines (a multi-line shell script is the normal case) but must be non-empty
+// after trimming; names are single-line labels that must be unique inside one
+// project, compared case-sensitively on the raw value.
+func validateStages(stages []ProjectStage) error {
+	if len(stages) > maxProjectStages {
+		return fmt.Errorf("%w: at most %d build stages are allowed", ErrValidation, maxProjectStages)
+	}
+	seen := make(map[string]struct{}, len(stages))
+	for index, stage := range stages {
+		position := index + 1
+		if !utf8.ValidString(stage.Name) || len(stage.Name) < 1 || len(stage.Name) > maxStageNameBytes {
+			return fmt.Errorf("%w: stage %d name must be 1-%d UTF-8 bytes", ErrValidation, position, maxStageNameBytes)
+		}
+		if strings.ContainsAny(stage.Name, "\r\n") {
+			return fmt.Errorf("%w: stage %d name must be a single line", ErrValidation, position)
+		}
+		if strings.TrimSpace(stage.Name) != stage.Name {
+			return fmt.Errorf("%w: stage %d name must not have surrounding whitespace", ErrValidation, position)
+		}
+		if _, duplicate := seen[stage.Name]; duplicate {
+			return fmt.Errorf("%w: stage names must be unique within a project", ErrValidation)
+		}
+		seen[stage.Name] = struct{}{}
+		if !utf8.ValidString(stage.Command) || len(stage.Command) < 1 || len(stage.Command) > maxStageCommandBytes {
+			return fmt.Errorf("%w: stage %d command must be 1-%d UTF-8 bytes", ErrValidation, position, maxStageCommandBytes)
+		}
+		if strings.TrimSpace(stage.Command) == "" {
+			return fmt.Errorf("%w: stage %d command must not be empty", ErrValidation, position)
+		}
+	}
+	return nil
+}
+
+// normalizeStages copies a stage list into a non-nil slice so responses always
+// serialize stages as an array.
+func normalizeStages(stages []ProjectStage) []ProjectStage {
+	normalized := make([]ProjectStage, len(stages))
+	copy(normalized, stages)
+	return normalized
+}
+
 func validateBranch(branch string) error {
 	if err := validateText("defaultBranch", branch, 128); err != nil {
 		return err
@@ -392,6 +464,12 @@ func validateInput(input Input) error {
 	if err := validateBuildCommand(input.BuildCommand); err != nil {
 		return err
 	}
+	// Stages are additive: a project may keep a single buildCommand (no stages)
+	// or configure stages and leave buildCommand empty. Neither field is
+	// mandatory at project level; the trigger decides what to run.
+	if err := validateStages(input.Stages); err != nil {
+		return err
+	}
 	return validateBranch(input.DefaultBranch)
 }
 
@@ -415,12 +493,77 @@ func writeAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, action, objec
 
 type rowScanner interface{ Scan(dest ...any) error }
 
+// stageQuerier is satisfied by *sql.DB and *sql.Tx; stage reads happen inside
+// the same transaction as the project write that replaces them.
+type stageQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func scanProject(row rowScanner) (*Project, error) {
 	var p Project
 	if err := row.Scan(&p.ID, &p.Name, &p.Description, &p.RepoURL, &p.DefaultBranch, &p.BuildCommand, &p.Status, &p.Visibility, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
+	p.Stages = make([]ProjectStage, 0)
 	return &p, nil
+}
+
+// loadStages reads the configured stages of the given projects in one query and
+// returns them keyed by project id, ordered by position. The dynamic IN list is
+// bounded by the project-list page size (at most 100 ids) and keeps the read
+// portable across the database/sql driver. Projects without rows are absent
+// from the map.
+func loadStages(ctx context.Context, q stageQuerier, projectIDs []string) (map[string][]ProjectStage, error) {
+	stagesByProject := make(map[string][]ProjectStage, len(projectIDs))
+	if len(projectIDs) == 0 {
+		return stagesByProject, nil
+	}
+	placeholders := make([]string, len(projectIDs))
+	args := make([]any, len(projectIDs))
+	for i, id := range projectIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	rows, err := q.QueryContext(ctx, `SELECT project_id,name,command FROM project_build_stages
+	 WHERE project_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY project_id,position`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var projectID string
+		var stage ProjectStage
+		if err := rows.Scan(&projectID, &stage.Name, &stage.Command); err != nil {
+			return nil, err
+		}
+		stagesByProject[projectID] = append(stagesByProject[projectID], stage)
+	}
+	return stagesByProject, rows.Err()
+}
+
+// attachStages copies the loaded stage lists onto the projects, always leaving a
+// non-nil slice so the JSON contract shows an array.
+func attachStages(projects []Project, stagesByProject map[string][]ProjectStage) {
+	for i := range projects {
+		projects[i].Stages = normalizeStages(stagesByProject[projects[i].ID])
+	}
+}
+
+// replaceStages rewrites the ordered stage list of one project inside the
+// caller's transaction; the primary key is (project_id, position), so the list
+// order is the position. An empty list deletes every row (legacy single-command
+// mode).
+func replaceStages(ctx context.Context, tx *sql.Tx, projectID string, stages []ProjectStage) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM project_build_stages WHERE project_id=$1`, projectID); err != nil {
+		return err
+	}
+	for position, stage := range stages {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO project_build_stages(project_id,position,name,command) VALUES($1,$2,$3,$4)`,
+			projectID, position, stage.Name, stage.Command); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Create registers a new active project; names are unique case-insensitively.
@@ -439,7 +582,7 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, err
 	}
 	now := time.Now().Unix()
-	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
+	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Stages: normalizeStages(input.Stages), Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
@@ -454,6 +597,9 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, err
 	} else if n == 0 {
 		return nil, fmt.Errorf("%w: project name already exists", ErrConflict)
+	}
+	if err = replaceStages(ctx, tx, id, input.Stages); err != nil {
+		return nil, err
 	}
 	if actor.ID != "" {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO project_members(project_id,user_id,role,created_by,created_at)
@@ -485,6 +631,11 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id string) (*Projec
 	if err != nil {
 		return nil, err
 	}
+	stagesByProject, err := loadStages(ctx, s.db, []string{project.ID})
+	if err != nil {
+		return nil, err
+	}
+	project.Stages = normalizeStages(stagesByProject[project.ID])
 	return project, nil
 }
 
@@ -517,7 +668,19 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, status string, lim
 		}
 		projects = append(projects, *project)
 	}
-	return projects, total, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	ids := make([]string, len(projects))
+	for i := range projects {
+		ids[i] = projects[i].ID
+	}
+	stagesByProject, err := loadStages(ctx, s.db, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	attachStages(projects, stagesByProject)
+	return projects, total, nil
 }
 
 // Update applies a partial update. Archived projects are read-only except for
@@ -527,7 +690,7 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	if !auth.ValidID(id) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
 	}
-	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil {
+	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil && patch.Stages == nil {
 		return nil, fmt.Errorf("%w: at least one field is required", ErrValidation)
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -552,6 +715,13 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	if err = s.AuthorizeWrite(ctx, tx, actor, id); err != nil {
 		return nil, err
 	}
+	// Stage rows are read in the same locking transaction: a concurrent update
+	// waits on the project row above, so the merge cannot mix two revisions.
+	currentStagesByProject, err := loadStages(ctx, tx, []string{id})
+	if err != nil {
+		return nil, err
+	}
+	current.Stages = normalizeStages(currentStagesByProject[current.ID])
 	updated := *current
 	fieldChange := false
 	if patch.Name != nil {
@@ -582,13 +752,17 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 		updated.Visibility = visibility
 		fieldChange = true
 	}
+	if patch.Stages != nil {
+		updated.Stages = normalizeStages(*patch.Stages)
+		fieldChange = true
+	}
 	// An archived project is read-only; only restoring it (or repeating the
 	// archive no-op) is accepted.
 	if current.Status == StatusArchived && fieldChange {
 		return nil, archivedProjectError()
 	}
 	if fieldChange {
-		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand}); err != nil {
+		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand, Stages: updated.Stages}); err != nil {
 			return nil, err
 		}
 	}
@@ -627,6 +801,13 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 			return nil, fmt.Errorf("%w: project name already exists", ErrConflict)
 		}
 		return nil, err
+	}
+	// Replacing the stage rows is part of the same transaction as the project
+	// field update and its audit row: a failed insert rolls everything back.
+	if patch.Stages != nil {
+		if err = replaceStages(ctx, tx, id, updated.Stages); err != nil {
+			return nil, err
+		}
 	}
 	action, detail := ActionUpdate, ""
 	switch {

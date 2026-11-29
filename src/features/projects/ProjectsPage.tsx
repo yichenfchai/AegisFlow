@@ -14,7 +14,7 @@ const PAGE_SIZE = 12
 
 function triggerError(cause: unknown): string {
   if (cause instanceof ApiError) {
-    if (cause.status === 400) return '该项目未配置构建命令，先补充构建命令再触发'
+    if (cause.status === 400) return '该项目未配置构建命令或构建阶段，先补充再触发'
     if (cause.status === 409) return '项目已归档，不能触发构建'
     if (cause.status === 403) return '当前角色没有触发构建的权限'
   }
@@ -130,7 +130,7 @@ export function ProjectsPage() {
             策略
           </Link>
           {canEdit &&
-            (p.buildCommand ? (
+            (p.buildCommand || (p.stages?.length ?? 0) > 0 ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -141,8 +141,8 @@ export function ProjectsPage() {
                 {triggering === p.id ? '触发中...' : '构建'}
               </Button>
             ) : (
-              <span className="text-label-sm text-outline" title="该项目未配置构建命令">
-                未配置构建命令
+              <span className="text-label-sm text-outline" title="该项目未配置构建命令或构建阶段">
+                未配置构建
               </span>
             ))}
           {canEdit ? (

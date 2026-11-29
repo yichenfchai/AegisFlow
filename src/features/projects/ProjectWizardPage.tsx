@@ -11,6 +11,7 @@ const emptyForm: ProjectFormValues = {
   repoUrl: '',
   defaultBranch: 'main',
   buildCommand: '',
+  stages: [],
   visibility: 'public',
 }
 
