@@ -699,6 +699,28 @@ var Migrations = [][]string{{
 	`ALTER TABLE deployments ADD COLUMN artifact_size BIGINT NOT NULL DEFAULT 0`,
 	`ALTER TABLE deployments ADD COLUMN artifact_sha256 TEXT NOT NULL DEFAULT ''`,
 	`CREATE INDEX deployments_artifact_idx ON deployments(artifact_id) WHERE artifact_id IS NOT NULL`,
+}, {
+	// Repository credential URL binding (review finding F1, security fix). A
+	// credential row records the project repo_url it was saved for. Without this
+	// snapshot the token was only bound to project_id, so a public project's
+	// ordinary member could PATCH repoUrl (that route keeps the documented
+	// public-project write model) and have the worker send the stored Basic
+	// token to an arbitrary host. The build worker now compares the stored URL
+	// with the build's repo_url snapshot and fails closed on a mismatch or an
+	// empty binding; project.repoUrl edits additionally clear the credential
+	// through the HTTP layer (audited as project.repo_credential.clear with
+	// reason=repo_url_changed).
+	//
+	// The column is added with a NOT NULL '' default (metadata-only on
+	// PostgreSQL, no table rewrite), then backfilled from projects. It is
+	// deliberately NOT constrained with CHECK(repo_url <> ''): on a v24
+	// deployment a project's repoUrl can have been cleared or rewritten after
+	// the credential was saved, so an honest backfill can be empty. Adding the
+	// CHECK would abort the upgrade on such legacy rows; the enforced invariant
+	// lives in the write path (repoauth.Set always stores a validated URL) and
+	// in the worker (empty binding = fail closed), not in the database.
+	`ALTER TABLE project_repo_credentials ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
+	`UPDATE project_repo_credentials c SET repo_url = p.repo_url FROM projects p WHERE p.id = c.project_id`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

@@ -14,6 +14,7 @@ import { StatusBadge } from '@/components/ui/Badge'
 import {
   projectsAPI,
   repoCredentialsAPI,
+  repoURLIsNonLoopbackHTTP,
   repoURLSupportsCredential,
   PROJECT_VISIBILITY_TEXT,
   REPO_CREDENTIAL_KIND_TEXT,
@@ -78,7 +79,7 @@ function repoCredentialWriteError(cause: unknown, action: string): string {
       return '服务端未配置 AEGIS_SECRET_KEY，暂时无法保存或清除私有仓库凭据；请联系管理员。'
     }
     if (cause.status === 400) {
-      return `${action}失败：凭据参数不合法（Token 需 1-4096 字节、用户名 ≤256 字节且不能含控制字符，仓库地址必须是 http(s)，不支持 SSH 私钥）。`
+      return `${action}失败：凭据参数不合法（Token 需 1-4096 字节、用户名 ≤256 字节且不能含控制字符；仓库地址须为 https:// 或本机回环 http://，不支持 SSH 私钥）。`
     }
     if (cause.status === 403) {
       return `${action}失败：只有项目维护者或全局管理员可以管理私有仓库凭据。`
@@ -263,7 +264,7 @@ function ProjectEditForm({
         </Field>
         <Field
           label="仓库地址 / 本地路径"
-          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；选填。只有 http(s) 仓库可以使用私有仓库凭据"
+          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；选填。私有仓库凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；修改仓库地址会清除已保存的凭据，需要重新保存"
           htmlFor="project-repo"
         >
           <Input
@@ -631,7 +632,7 @@ function RepoCredentialSection({
       // 立即清空输入框：保存后 token 不再出现在页面或浏览器状态中。
       formRef.current?.reset()
       await refresh()
-      setNotice('私有仓库凭据已保存；token 不会回显，之后的构建会以该凭据克隆仓库。')
+      setNotice('私有仓库凭据已保存；token 不会回显，之后的构建会以该凭据克隆绑定的仓库地址。')
     } catch (cause) {
       setError(repoCredentialWriteError(cause, '保存'))
     } finally {
@@ -667,7 +668,8 @@ function RepoCredentialSection({
       </h2>
       <p className="text-label-sm text-outline mb-space-md">
         本批只支持 HTTPS Token：可选用户名 + token/密码，构建时以 HTTP Basic 认证注入。token 使用 AES-256-GCM
-        加密存储且永不回显；SSH 私钥不在本批范围。
+        加密存储且永不回显；凭据绑定当前仓库地址（仅 https:// 或本机回环 http://），修改仓库地址后会失效，需要重新保存。SSH
+        私钥不在本批范围。
       </p>
       {loading && <p className="text-body-sm text-outline">正在加载凭据状态...</p>}
       {!loading && loadError != null && (
@@ -700,7 +702,9 @@ function RepoCredentialSection({
 
           {!supported && (
             <p role="status" className="mt-space-sm text-body-sm text-on-surface-variant bg-surface-container-low rounded px-space-lg py-space-md">
-              当前仓库地址不支持凭据：只有 http:// 或 https:// 的仓库可以保存私有仓库凭据；file:///、git@ 与本地路径请保持无凭据克隆。
+              {repoURLIsNonLoopbackHTTP(project.repoUrl)
+                ? '当前仓库地址是明文 http://：凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1），因此已禁用保存。请先把仓库地址改为 https:// 再保存凭据。'
+                : '当前仓库地址不支持凭据：凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；file:///、git@ 与本地路径请保持无凭据克隆。'}
             </p>
           )}
           {archived && (

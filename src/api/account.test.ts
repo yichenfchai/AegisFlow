@@ -1,5 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { auditQueryString, type AuditFilters } from './account'
+import { AUDIT_ACTION_TEXT, auditQueryString, type AuditFilters } from './account'
+
+describe('AUDIT_ACTION_TEXT', () => {
+  it('localizes the repository credential actions written by the backend', () => {
+    expect(AUDIT_ACTION_TEXT['project.repo_credential.set']).toBe('设置私有仓库凭据')
+    expect(AUDIT_ACTION_TEXT['project.repo_credential.clear']).toBe('清除私有仓库凭据')
+  })
+
+  it('keeps a label for every documented audit action', () => {
+    for (const action of [
+      'auth.login',
+      'project.create',
+      'project.repo_credential.set',
+      'project.repo_credential.clear',
+      'policy.update',
+    ]) {
+      expect(AUDIT_ACTION_TEXT[action]).toBeTruthy()
+    }
+  })
+})
 
 describe('auditQueryString', () => {
   it('always sends limit and offset when no filter is active', () => {

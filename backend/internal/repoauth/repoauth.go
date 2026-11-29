@@ -7,13 +7,20 @@
 // are deliberately not implemented: Set answers ErrValidation with a clear
 // message and the documentation lists SSH as a later boundary. A project whose
 // repoUrl is not http(s) (file:///, git@, local paths) cannot carry a
-// credential and Set answers ErrValidation.
+// credential and Set answers ErrValidation; plain http is accepted only for a
+// loopback host (localhost, 127.0.0.0/8, ::1) because the token travels as a
+// cleartext Basic header otherwise.
 //
 // Security properties:
 //   - the token is never stored in plaintext; ciphertext is AES-256-GCM with the
 //     shared secretbox layout [12-byte nonce][ciphertext+tag] and AAD
 //     aegisflow:repo_credential:<project_id>, so a blob cannot be swapped to
 //     another project;
+//   - every row stores the project repo_url it was saved for (schema v25).
+//     ForBuild returns that snapshot and the build worker refuses to inject the
+//     token when it differs from the build's repo_url (or is empty), so a later
+//     project repoUrl edit can never redirect an existing token to another
+//     host;
 //   - there is no read path that returns the token: GetMetadata exposes only
 //     configured/kind/username/updater/timestamp, and ForBuild is the internal
 //     worker path;
@@ -33,6 +40,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -54,6 +62,10 @@ const (
 	ActionSet = "project.repo_credential.set"
 	// ActionClear is audited inside the Clear transaction when a row is removed.
 	ActionClear = "project.repo_credential.clear"
+	// ClearReasonRepoURLChanged is the audit detail reason used by
+	// InvalidateForURLChange when a project repoUrl edit removes the credential:
+	// the stored token is bound to the old URL and must be saved again.
+	ClearReasonRepoURLChanged = "repo_url_changed"
 
 	// maxUsernameBytes bounds the optional username. An empty username means the
 	// worker injects the fixed x-access-token placeholder.
@@ -89,11 +101,15 @@ var (
 
 // Credential is the plaintext credential handed to the build worker. Token is
 // live memory only: it must never be logged, audited or written to the database
-// in plaintext.
+// in plaintext. RepoURL is the project repo_url the credential was saved for;
+// the worker must only inject the token for a build whose repo_url snapshot is
+// the same value (trimmed), so an existing token can never be redirected to a
+// different repository host.
 type Credential struct {
 	Kind     string
 	Username string
 	Token    string
+	RepoURL  string
 }
 
 // Metadata is the public view of one project's credential. It deliberately has
@@ -170,19 +186,36 @@ func validateToken(token string) error {
 	return nil
 }
 
-// validateRepoURL grants credentials only to http(s) project repositories and
-// refuses URLs that embed their own credentials: the stored credential would be
-// unused, and an inline credential must never become the fallback path.
+// loopbackHost reports whether host (the parsed URL hostname) points at the
+// local machine: the name localhost or any address of 127.0.0.0/8 / ::1. The
+// credential transport rule mirrors the deployment-target credential rule: a
+// plain http endpoint is allowed only when the traffic cannot leave the host.
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validateRepoURL grants credentials only to an https project repository, or to
+// a loopback http one (plain http would carry the Basic token in cleartext over
+// the network). It also refuses URLs that embed their own credentials: the
+// stored credential would be unused, and an inline credential must never become
+// the fallback path.
 func validateRepoURL(repoURL string) error {
 	if repoURL == "" {
-		return fmt.Errorf("%w: project has no repository URL; set an http(s) repoUrl before adding a credential", ErrValidation)
+		return fmt.Errorf("%w: project has no repository URL; set an https:// repoUrl (or a loopback http:// one) before adding a credential", ErrValidation)
 	}
 	parsed, err := url.Parse(repoURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("%w: repository credentials require an http:// or https:// project repoUrl (SSH and local paths are not supported)", ErrValidation)
+		return fmt.Errorf("%w: repository credentials require an https:// (or loopback http://) project repoUrl; SSH, file:/// and local paths are not supported", ErrValidation)
 	}
 	if parsed.User != nil {
 		return fmt.Errorf("%w: project repoUrl must not embed credentials; remove the userinfo part and store the token as a repository credential", ErrValidation)
+	}
+	if parsed.Scheme == "http" && !loopbackHost(parsed.Hostname()) {
+		return fmt.Errorf("%w: repository credentials require https://; plain http:// is only allowed for a loopback host (localhost, 127.0.0.0/8, ::1)", ErrValidation)
 	}
 	return nil
 }
@@ -257,7 +290,10 @@ func (s *Service) authorizeWrite(ctx context.Context, tx *sql.Tx, actor auth.Act
 // Set validates and stores (upserts) the project's https_token credential. The
 // token is sealed before it reaches the database, and project.repo_credential.set
 // is written in the same transaction; the audit detail contains only the
-// project id, kind and username.
+// project id, kind and username. The current project repo_url is read under the
+// same transaction and stored on the row (trimmed), binding the token to the
+// repository it was configured for. Only https URLs, or http URLs on a loopback
+// host, can carry a credential.
 func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, username, token string) (*Metadata, error) {
 	if !auth.ValidID(projectID) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
@@ -289,6 +325,11 @@ func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, us
 	if err = s.authorizeWrite(ctx, tx, actor, projectID); err != nil {
 		return nil, err
 	}
+	// The token is bound to the URL it is saved for. The value is trimmed so the
+	// stored snapshot and the worker's comparison share the same normal form;
+	// the comparison is otherwise exact (no scheme/host normalization that
+	// could be abused to make two different repositories compare equal).
+	repoURL = strings.TrimSpace(repoURL)
 	if err = validateRepoURL(repoURL); err != nil {
 		return nil, err
 	}
@@ -298,13 +339,16 @@ func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, us
 	}
 	now := time.Now().Unix()
 	// A replace bumps key_version: it counts how many times the stored token was
-	// rewritten, mirroring the secret store's rotation counter.
-	if _, err = tx.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,username,ciphertext,key_version,created_by,updated_by,created_at,updated_at)
-	 VALUES($1,$2,$3,$4,1,$5,$5,$6,$6)
+	// rewritten, mirroring the secret store's rotation counter. repo_url is
+	// refreshed on every write, so re-saving a credential always rebinds it to
+	// the current project URL.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,username,ciphertext,repo_url,key_version,created_by,updated_by,created_at,updated_at)
+	 VALUES($1,$2,$3,$4,$5,1,$6,$6,$7,$7)
 	 ON CONFLICT (project_id) DO UPDATE SET
 	  kind=EXCLUDED.kind, username=EXCLUDED.username, ciphertext=EXCLUDED.ciphertext,
-	  key_version=project_repo_credentials.key_version+1, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`,
-		projectID, kind, username, sealed, actor.ID, now); err != nil {
+	  repo_url=EXCLUDED.repo_url, key_version=project_repo_credentials.key_version+1,
+	  updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`,
+		projectID, kind, username, sealed, repoURL, actor.ID, now); err != nil {
 		return nil, err
 	}
 	detail := fmt.Sprintf("project=%s kind=%s username=%s", projectID, kind, username)
@@ -355,6 +399,43 @@ func (s *Service) Clear(ctx context.Context, actor auth.Actor, projectID string)
 	return tx.Commit()
 }
 
+// InvalidateForURLChange deletes the project's credential after a project
+// repoUrl edit and records project.repo_credential.clear with
+// reason=repo_url_changed in the same transaction, so the token of the old
+// repository can never be reused for the new URL (the caller is expected to
+// guide the operator to save it again). It is an internal trusted path for the
+// project PATCH handler: the handler has already authorized the project write
+// and read the old URL, so this method deliberately performs no second
+// visibility/permission check. It also works without AEGIS_SECRET_KEY: removing
+// a token is always a security improvement and needs no decryption. The
+// operation is idempotent: deleting an absent row succeeds and writes no audit
+// row (there is no state change).
+func (s *Service) InvalidateForURLChange(ctx context.Context, actor auth.Actor, projectID string) error {
+	if !auth.ValidID(projectID) {
+		return fmt.Errorf("%w: invalid project id", ErrValidation)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `DELETE FROM project_repo_credentials WHERE project_id=$1`, projectID)
+	if err != nil {
+		return err
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if deleted > 0 {
+		detail := fmt.Sprintf("project=%s reason=%s", projectID, ClearReasonRepoURLChanged)
+		if err = writeAudit(ctx, tx, actor, ActionClear, projectID, detail); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // GetMetadata returns the public credential view of a project the actor may see.
 // It never selects the ciphertext or the token, so there is no response path
 // that could leak them. A project without a stored credential reports
@@ -390,18 +471,21 @@ func (s *Service) GetMetadata(ctx context.Context, actor auth.Actor, projectID s
 
 // ForBuild resolves and decrypts the credential for the build worker. It is the
 // only plaintext read path and deliberately takes no actor: the worker acts for
-// a claimed build whose project id is already trusted. ErrNotFound means "no
+// a claimed build whose project id is already trusted. The returned RepoURL is
+// the URL snapshot the credential was saved for; the worker must compare it
+// with the build's repo_url and fail closed (without sending any credential
+// request) when the two differ or the snapshot is empty. ErrNotFound means "no
 // credential configured" (clone without one); any other error means the build
 // must fail instead of silently retrying unauthenticated.
 func (s *Service) ForBuild(ctx context.Context, projectID string) (Credential, error) {
 	if !auth.ValidID(projectID) {
 		return Credential{}, fmt.Errorf("%w: invalid project id", ErrValidation)
 	}
-	var kind, username string
+	var kind, username, repoURL string
 	var sealed []byte
 	var keyVersion int
-	err := s.db.QueryRowContext(ctx, `SELECT kind,username,ciphertext,key_version
-	 FROM project_repo_credentials WHERE project_id=$1`, projectID).Scan(&kind, &username, &sealed, &keyVersion)
+	err := s.db.QueryRowContext(ctx, `SELECT kind,username,ciphertext,repo_url,key_version
+	 FROM project_repo_credentials WHERE project_id=$1`, projectID).Scan(&kind, &username, &sealed, &repoURL, &keyVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, ErrNotFound
 	}
@@ -418,5 +502,5 @@ func (s *Service) ForBuild(ctx context.Context, projectID string) (Credential, e
 		}
 		return Credential{}, ErrDecrypt
 	}
-	return Credential{Kind: kind, Username: username, Token: token}, nil
+	return Credential{Kind: kind, Username: username, Token: token, RepoURL: repoURL}, nil
 }

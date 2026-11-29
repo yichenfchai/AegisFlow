@@ -44,10 +44,13 @@ export interface ProjectFormValues {
 }
 
 // 与后端 projects.validateInput 保持同一套边界：分支只做轻量 git-ref 形状检查，
-// 完整的 ref 校验发生在真正使用它触发构建时。
+// 完整的 ref 校验发生在真正使用它触发构建时。http:// 与后端一致地允许保存
+// （公开/内网/本地仓库），但带私有仓库凭据时只允许 https:// 或本机回环 http://，
+// 该规则在凭据区块单独判定（repoURLSupportsCredential）。
 const branchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
 const repoURLPatterns = [
   /^https:\/\/[^\s]+$/,
+  /^http:\/\/[^\s]+$/,
   /^git@[A-Za-z0-9._-]+:[^\s]+$/,
   /^file:\/\/\/[^\s]*$/,
   /^\/[^\s]*$/,
@@ -173,7 +176,7 @@ export function projectFormError(values: ProjectFormValues): string {
     return '仓库地址最多 512 字节'
   }
   if (repoUrl !== '' && !repoURLPatterns.some((pattern) => pattern.test(repoUrl))) {
-    return '仓库地址须为 https:// 或 git@ 地址、file:/// URL，或部署机上的绝对路径'
+    return '仓库地址须为 https:// 或 http:// 的 git 地址、git@ 地址、file:/// URL，或部署机上的绝对路径'
   }
   const branch = values.defaultBranch.trim()
   if (
@@ -202,7 +205,7 @@ export function projectWriteError(cause: unknown, action: '创建' | '保存'): 
       return '服务端未配置构建产物存储（AEGIS_ARTIFACT_DIR），暂时不能保存构建产物路径；请清空后再保存，或联系管理员开启产物存储。'
     }
     if (cause.status === 400) {
-      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/git@ URL 或绝对路径；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
+      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/http/git@ URL 或绝对路径（保存私有仓库凭据时仅允许 https 或本机回环 http）；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
     }
     if (cause.status === 403) return `没有${action}权限：私有项目需要是维护者`
     if (cause.status === 404) return '项目不存在或不可见（私有项目需要是成员）'

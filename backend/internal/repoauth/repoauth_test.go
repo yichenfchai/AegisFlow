@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -115,18 +116,23 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if credential.Kind != KindHTTPSToken || credential.Username != "deploy-bot" || credential.Token != testToken {
+	if credential.Kind != KindHTTPSToken || credential.Username != "deploy-bot" || credential.Token != testToken || credential.RepoURL != "https://git.example.com/team/app.git" {
 		t.Fatalf("credential = %+v", credential)
 	}
 
-	// The stored ciphertext is AES-256-GCM output, not the token.
+	// The stored ciphertext is AES-256-GCM output, not the token; the row also
+	// carries the repository URL the credential is bound to (schema v25).
 	var sealed []byte
 	var keyVersion int
-	if err = db.QueryRow(`SELECT ciphertext,key_version FROM project_repo_credentials WHERE project_id=$1`, project.ID).Scan(&sealed, &keyVersion); err != nil {
+	var boundRepoURL string
+	if err = db.QueryRow(`SELECT ciphertext,key_version,repo_url FROM project_repo_credentials WHERE project_id=$1`, project.ID).Scan(&sealed, &keyVersion, &boundRepoURL); err != nil {
 		t.Fatal(err)
 	}
 	if keyVersion != 1 || len(sealed) <= 12 || strings.Contains(string(sealed), testToken) {
 		t.Fatalf("stored ciphertext length=%d version=%d", len(sealed), keyVersion)
+	}
+	if boundRepoURL != "https://git.example.com/team/app.git" {
+		t.Fatalf("stored repo_url binding = %q", boundRepoURL)
 	}
 
 	// The audit detail carries only the project id, kind and username.
@@ -285,6 +291,7 @@ func TestValidation(t *testing.T) {
 	local := createProject(t, registry, testActor, "validation-local", "/srv/repos/validation")
 	empty := createProject(t, registry, testActor, "validation-empty", "")
 	inline := createProject(t, registry, testActor, "validation-inline", "https://user:secret@git.example.com/team/validation.git")
+	nonLoopbackHTTP := createProject(t, registry, testActor, "validation-http", "http://git.example.com/team/validation.git")
 
 	cases := []struct {
 		name      string
@@ -302,11 +309,12 @@ func TestValidation(t *testing.T) {
 		{"empty token", https.ID, KindHTTPSToken, "", "", "token"},
 		{"control token", https.ID, KindHTTPSToken, "", "tok\x00en", "token"},
 		{"long token", https.ID, KindHTTPSToken, "", strings.Repeat("t", 4097), "token"},
-		{"ssh project", ssh.ID, KindHTTPSToken, "", testToken, "http:// or https://"},
-		{"file project", file.ID, KindHTTPSToken, "", testToken, "http:// or https://"},
-		{"local project", local.ID, KindHTTPSToken, "", testToken, "http:// or https://"},
+		{"ssh project", ssh.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
+		{"file project", file.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
+		{"local project", local.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
 		{"empty project", empty.ID, KindHTTPSToken, "", testToken, "no repository URL"},
 		{"inline credential project", inline.ID, KindHTTPSToken, "", testToken, "must not embed credentials"},
+		{"non-loopback http project", nonLoopbackHTTP.ID, KindHTTPSToken, "", testToken, "loopback host"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -320,6 +328,90 @@ func TestValidation(t *testing.T) {
 	var rows int
 	if err := service.db.QueryRow(`SELECT COUNT(*) FROM project_repo_credentials`).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("credential rows after rejected writes = %d err=%v", rows, err)
+	}
+}
+
+// TestCredentialTransportRequiresHTTPSOrLoopbackHTTP pins the F4 rule: a token
+// travels as a cleartext Basic header, so Set accepts https everywhere and plain
+// http only on a host that cannot leave the machine (localhost, 127.0.0.0/8,
+// ::1). Non-loopback http is a validation error; a lookalike hostname is not
+// loopback.
+func TestCredentialTransportRequiresHTTPSOrLoopbackHTTP(t *testing.T) {
+	service, registry, _ := testService(t)
+	ctx := context.Background()
+	loopback := []string{
+		"https://git.example.com/team/app.git",
+		"http://localhost:8080/team/app.git",
+		"http://LOCALHOST/app.git",
+		"http://127.0.0.1:3000/team/app.git",
+		"http://127.9.8.7/app.git",
+		"http://[::1]:8080/team/app.git",
+	}
+	for index, repoURL := range loopback {
+		name := "loopback-" + strconv.Itoa(index)
+		project := createProject(t, registry, testActor, name, repoURL)
+		if _, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+			t.Fatalf("Set for %q: %v", repoURL, err)
+		}
+		credential, err := service.ForBuild(ctx, project.ID)
+		if err != nil || credential.RepoURL != repoURL {
+			t.Fatalf("ForBuild for %q = %+v err=%v", repoURL, credential, err)
+		}
+	}
+	for index, repoURL := range []string{
+		"http://git.example.com/team/app.git",
+		"http://localhost.evil.example/team/app.git",
+		"http://127.0.0.1.example.com/team/app.git",
+		"http://10.0.0.1/team/app.git",
+	} {
+		project := createProject(t, registry, testActor, "rejected-"+strconv.Itoa(index), repoURL)
+		_, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken)
+		if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "loopback host") {
+			t.Fatalf("Set for %q error = %v, want the loopback validation error", repoURL, err)
+		}
+	}
+}
+
+// TestInvalidateForURLChange proves the URL-change cleanup: the row and the
+// project.repo_credential.clear audit entry (reason=repo_url_changed) commit
+// together, a repeat is a no-op, and the cleanup also works without
+// AEGIS_SECRET_KEY (removing a token never needs decryption).
+func TestInvalidateForURLChange(t *testing.T) {
+	service, registry, db := testService(t)
+	ctx := context.Background()
+	project := createProject(t, registry, testActor, "invalidate-project", "https://git.example.com/team/app.git")
+	if _, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+		t.Fatal(err)
+	}
+	// A keyless instance still removes the credential row.
+	keyless := New(db, registry, Options{})
+	if err := keyless.InvalidateForURLChange(ctx, testActor, project.ID); err != nil {
+		t.Fatalf("keyless invalidate: %v", err)
+	}
+	if _, err := service.ForBuild(ctx, project.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ForBuild after invalidate error = %v", err)
+	}
+	details := auditRows(t, db, ActionClear)
+	if len(details) != 1 {
+		t.Fatalf("clear audit rows = %d, want 1: %v", len(details), details)
+	}
+	want := "project=" + project.ID + " reason=repo_url_changed"
+	if details[0] != want {
+		t.Fatalf("invalidate audit detail = %q, want %q", details[0], want)
+	}
+	if strings.Contains(details[0], testToken) {
+		t.Fatalf("invalidate audit leaked the token: %q", details[0])
+	}
+	// Idempotent: no row, no second audit row.
+	if err := keyless.InvalidateForURLChange(ctx, testActor, project.ID); err != nil {
+		t.Fatalf("idempotent invalidate: %v", err)
+	}
+	if got := len(auditRows(t, db, ActionClear)); got != 1 {
+		t.Fatalf("idempotent invalidate wrote a second audit row: %d", got)
+	}
+	// The internal path validates the id shape like the public methods.
+	if err := keyless.InvalidateForURLChange(ctx, testActor, "too-short"); !errors.Is(err, ErrValidation) {
+		t.Fatalf("invalid project id error = %v", err)
 	}
 }
 

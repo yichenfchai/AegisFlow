@@ -22,7 +22,7 @@ func (s *Server) repoCredentialError(c *gin.Context, err error) {
 	case errors.Is(err, repoauth.ErrNotConfigured):
 		s.fail(c, 503, "secrets_not_configured", "secrets are not configured")
 	case errors.Is(err, repoauth.ErrValidation):
-		s.fail(c, 400, "validation_failed", "kind must be https_token; username 0-256 bytes without control characters; token 1-4096 bytes without control characters; the project repoUrl must be an http(s) URL without inline credentials; SSH key credentials are not supported")
+		s.fail(c, 400, "validation_failed", "kind must be https_token; username 0-256 bytes without control characters; token 1-4096 bytes without control characters; the project repoUrl must be https:// (loopback http:// only: localhost, 127.0.0.0/8, ::1) without inline credentials; SSH private keys are not supported")
 	case errors.Is(err, repoauth.ErrForbidden):
 		s.fail(c, 403, "forbidden", "only a project maintainer or a global admin can manage repository credentials")
 	case errors.Is(err, repoauth.ErrNotFound):

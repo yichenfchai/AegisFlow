@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -224,6 +225,179 @@ func TestRepoCredentialHTTP(t *testing.T) {
 	}
 }
 
+// TestRepoCredentialAuditActionContract pins the audit action strings the
+// OpenAPI AuditEntry enum and the frontend label map rely on. The values are
+// literals on purpose: renaming the Go constant must fail this contract test.
+func TestRepoCredentialAuditActionContract(t *testing.T) {
+	if repoauth.ActionSet != "project.repo_credential.set" {
+		t.Fatalf("ActionSet = %q", repoauth.ActionSet)
+	}
+	if repoauth.ActionClear != "project.repo_credential.clear" {
+		t.Fatalf("ActionClear = %q", repoauth.ActionClear)
+	}
+	if repoauth.ObjectType != "project" {
+		t.Fatalf("ObjectType = %q", repoauth.ObjectType)
+	}
+	h, db := repoCredentialTestServer(t, []byte("0123456789abcdef0123456789abcdef"))
+	adminToken, _, _ := loginHTTP(t, h, "admin", "a-strong-password")
+	projectID := createProjectHTTP(t, h, adminToken, "repo-credential-audit", "public")
+	if w := request(h, "PATCH", "/api/v1/projects/"+projectID, `{"repoUrl":"https://git.example.com/team/audit.git"}`, adminToken); w.Code != 200 {
+		t.Fatalf("set repo: %d %s", w.Code, w.Body.String())
+	}
+	path := "/api/v1/projects/" + projectID + "/repo-credential"
+	if w := request(h, "PUT", path, `{"kind":"https_token","token":"audit-action-token"}`, adminToken); w.Code != 200 {
+		t.Fatalf("put: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(h, "DELETE", path, "", adminToken); w.Code != 200 {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	rows, err := db.Query(`SELECT action FROM auth_audit WHERE object_id=$1 AND action IN
+		('project.repo_credential.set','project.repo_credential.clear') ORDER BY created_at,id`, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var actions []string
+	for rows.Next() {
+		var action string
+		if err = rows.Scan(&action); err != nil {
+			t.Fatal(err)
+		}
+		actions = append(actions, action)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"project.repo_credential.set", "project.repo_credential.clear"}
+	if len(actions) != len(want) || actions[0] != want[0] || actions[1] != want[1] {
+		t.Fatalf("audit actions = %v, want %v", actions, want)
+	}
+}
+
+// TestProjectRepoURLChangeClearsCredential covers the F1 HTTP-layer rule: a
+// project repoUrl edit by a plain member of a public project (the documented
+// project write model is unchanged) must invalidate the stored credential in the
+// same audit vocabulary as an explicit clear, with reason=repo_url_changed. A
+// no-op repoUrl PATCH does not clear anything, and re-saving after the change
+// binds the credential to the new URL.
+func TestProjectRepoURLChangeClearsCredential(t *testing.T) {
+	const token = "url-change-token-7e4a"
+	key := []byte("0123456789abcdef0123456789abcdef")
+	h, db := repoCredentialTestServer(t, key)
+	adminToken, _, _ := loginHTTP(t, h, "admin", "a-strong-password")
+	createUserHTTP(t, h, adminToken, "repo-url-member", "repo-url-member-pass-1", "member")
+	memberToken, _, _ := loginHTTP(t, h, "repo-url-member", "repo-url-member-pass-1")
+	projectID := createProjectHTTP(t, h, adminToken, "repo-credential-url-change", "public")
+	projectPath := "/api/v1/projects/" + projectID
+	credentialPath := projectPath + "/repo-credential"
+	if w := request(h, "PATCH", projectPath, `{"repoUrl":"https://git.example.com/team/original.git"}`, adminToken); w.Code != 200 {
+		t.Fatalf("set original repo url: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(h, "PUT", credentialPath, `{"kind":"https_token","username":"deploy-bot","token":"`+token+`"}`, adminToken); w.Code != 200 {
+		t.Fatalf("admin put: %d %s", w.Code, w.Body.String())
+	}
+	// A plain member of the public project may change repoUrl (unchanged write
+	// model); the change clears the credential and audits the reason.
+	if w := request(h, "PATCH", projectPath, `{"repoUrl":"https://attacker.example/redirected.git"}`, memberToken); w.Code != 200 {
+		t.Fatalf("member repoUrl change: %d %s", w.Code, w.Body.String())
+	}
+	var envelope credentialMetadataEnvelope
+	w := request(h, "GET", credentialPath, "", memberToken)
+	if w.Code != 200 {
+		t.Fatalf("get after change: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || envelope.Data.Configured {
+		t.Fatalf("credential after repoUrl change: %s err=%v", w.Body.String(), err)
+	}
+	var rows int
+	var detail string
+	if err := db.QueryRow(`SELECT COUNT(*),COALESCE(MAX(detail),'') FROM auth_audit WHERE action='project.repo_credential.clear' AND object_id=$1`, projectID).Scan(&rows, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatalf("clear audits after repoUrl change = %d, want 1", rows)
+	}
+	wantDetail := "project=" + projectID + " reason=repo_url_changed"
+	if detail != wantDetail {
+		t.Fatalf("clear detail = %q, want %q", detail, wantDetail)
+	}
+	if strings.Contains(detail, token) {
+		t.Fatalf("clear audit leaked the token: %q", detail)
+	}
+
+	// PATCHing the same repoUrl again is a no-op: nothing was cleared because
+	// nothing changed (no additional audit row).
+	if w = request(h, "PATCH", projectPath, `{"repoUrl":"https://attacker.example/redirected.git"}`, memberToken); w.Code != 200 {
+		t.Fatalf("no-op repoUrl patch: %d %s", w.Code, w.Body.String())
+	}
+	var clearAudits int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_audit WHERE action='project.repo_credential.clear' AND object_id=$1`, projectID).Scan(&clearAudits); err != nil || clearAudits != 1 {
+		t.Fatalf("clear audits after no-op patch = %d err=%v", clearAudits, err)
+	}
+
+	// Re-saving binds the credential to the current URL; a different URL clear
+	// remains the only way to move it, and the binding is stored as the trimmed
+	// project URL.
+	if w = request(h, "PUT", credentialPath, `{"kind":"https_token","token":"`+token+`"}`, adminToken); w.Code != 200 {
+		t.Fatalf("re-save after change: %d %s", w.Code, w.Body.String())
+	}
+	var boundURL string
+	if err := db.QueryRow(`SELECT repo_url FROM project_repo_credentials WHERE project_id=$1`, projectID).Scan(&boundURL); err != nil {
+		t.Fatal(err)
+	}
+	if boundURL != "https://attacker.example/redirected.git" {
+		t.Fatalf("re-saved credential binding = %q", boundURL)
+	}
+	if w = request(h, "PATCH", projectPath, `{"description":"edited only"}`, memberToken); w.Code != 200 {
+		t.Fatalf("non-repoUrl patch: %d %s", w.Code, w.Body.String())
+	}
+	if w = request(h, "GET", credentialPath, "", memberToken); w.Code != 200 {
+		t.Fatalf("get after non-repoUrl patch: %d", w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || !envelope.Data.Configured {
+		t.Fatalf("credential after non-repoUrl patch: %s err=%v", w.Body.String(), err)
+	}
+}
+
+// TestRepoCredentialRejectsNonLoopbackHTTP pins the F4 HTTP contract: the
+// credential write answers 400 for a non-loopback http project URL, while a
+// loopback http project URL and https are accepted.
+func TestRepoCredentialRejectsNonLoopbackHTTP(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	h, _ := repoCredentialTestServer(t, key)
+	adminToken, _, _ := loginHTTP(t, h, "admin", "a-strong-password")
+	cases := []struct {
+		repoURL string
+		want    int
+	}{
+		{"http://git.internal.example/team/app.git", 400},
+		{"http://localhost:8080/team/app.git", 200},
+		{"http://127.0.0.1:9090/team/app.git", 200},
+		{"http://[::1]:9090/team/app.git", 200},
+		{"https://git.example.com/team/app.git", 200},
+	}
+	for index, tc := range cases {
+		projectID := createProjectHTTP(t, h, adminToken, "repo-credential-transport-"+strconv.Itoa(index), "public")
+		if w := request(h, "PATCH", "/api/v1/projects/"+projectID, `{"repoUrl":"`+tc.repoURL+`"}`, adminToken); w.Code != 200 {
+			t.Fatalf("set repo %q: %d %s", tc.repoURL, w.Code, w.Body.String())
+		}
+		w := request(h, "PUT", "/api/v1/projects/"+projectID+"/repo-credential", `{"kind":"https_token","token":"transport-token"}`, adminToken)
+		if w.Code != tc.want {
+			t.Fatalf("credential for %q: %d %s, want %d", tc.repoURL, w.Code, w.Body.String(), tc.want)
+		}
+		if tc.want == 400 {
+			if errorCode(t, w) != "validation_failed" {
+				t.Fatalf("credential for %q error code = %q", tc.repoURL, errorCode(t, w))
+			}
+			if !strings.Contains(w.Body.String(), "loopback") {
+				t.Fatalf("credential 400 for %q does not explain the loopback rule: %s", tc.repoURL, w.Body.String())
+			}
+		}
+	}
+}
+
+// TestRepoCredentialNotConfiguredHTTP verifies that without AEGIS_SECRET_KEY the
+// metadata read keeps working while writes answer the documented 503.
 func TestRepoCredentialNotConfiguredHTTP(t *testing.T) {
 	h, db := repoCredentialTestServer(t, nil)
 	adminToken, _, _ := loginHTTP(t, h, "admin", "a-strong-password")

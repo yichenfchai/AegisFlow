@@ -93,6 +93,31 @@ describe('projectFormError with stages', () => {
   })
 })
 
+describe('projectFormError with repository URLs', () => {
+  it('accepts https:// and http:// git URLs like the backend project validation', () => {
+    expect(projectFormError(values({ repoUrl: 'https://github.com/example/app.git' }))).toBe('')
+    expect(projectFormError(values({ repoUrl: 'http://git.internal.example/team/app.git' }))).toBe('')
+    expect(projectFormError(values({ repoUrl: 'http://localhost:8080/team/app.git' }))).toBe('')
+    expect(projectFormError(values({ repoUrl: 'http://127.0.0.1:3000/team/app.git' }))).toBe('')
+  })
+
+  it('accepts the non-http repository forms (no credential can be saved for them)', () => {
+    for (const repoUrl of ['git@github.com:example/app.git', 'file:///srv/repos/app', '/srv/repos/app', 'D:\\repos\\app']) {
+      expect(projectFormError(values({ repoUrl }))).toBe('')
+    }
+  })
+
+  it('rejects unsupported schemes, missing hosts and embedded whitespace', () => {
+    expect(projectFormError(values({ repoUrl: 'ftp://example.com/app.git' }))).toBe(
+      '仓库地址须为 https:// 或 http:// 的 git 地址、git@ 地址、file:/// URL，或部署机上的绝对路径',
+    )
+    expect(projectFormError(values({ repoUrl: 'https://' }))).toBe(
+      '仓库地址须为 https:// 或 http:// 的 git 地址、git@ 地址、file:/// URL，或部署机上的绝对路径',
+    )
+    expect(projectFormError(values({ repoUrl: 'http://git.example.com/app repo.git' }))).not.toBe('')
+  })
+})
+
 describe('serializeStages', () => {
   it('trims stage names and commands without changing order', () => {
     expect(
