@@ -10,15 +10,21 @@
 | `tenants.csv` … `project_members.csv` | 该租户的逐表数据（UTF-8、CSV HEADER）。按外键安全顺序排列，可直接按顺序导入。 |
 | `README.md` | 本文件。 |
 
-导出范围：`tenants`（仅该租户一行）、`auth_users`、`auth_audit`、`projects`、`builds`、`build_log_events`、`deployment_targets`、`reviews`、`review_external_results`、`review_notifications`、`deployments`、`deployment_events`、`approvals`、`approval_notifications`、`scans`、`security_events`、`knowledge_docs`、`secrets`、`project_policies`，以及 `project_members`（该表没有 `tenant_id`，通过所属项目归属租户；不导出会丢失私有项目成员）。
+导出范围（schema v25，共 25 张表，按外键安全顺序排列）：`tenants`（仅该租户一行）、`auth_users`、`auth_audit`、`projects`、`project_repo_credentials`、`project_build_stages`、`project_artifact_paths`、`builds`、`build_log_events`、`build_stages`、`build_artifacts`、`deployment_targets`、`reviews`、`review_external_results`、`review_notifications`、`deployments`、`deployment_events`、`approvals`、`approval_notifications`、`scans`、`security_events`、`knowledge_docs`、`secrets`、`project_policies`，以及 `project_members`。
+
+- 无 `tenant_id` 的表通过父行归属租户：`project_repo_credentials`/`project_build_stages`/`project_artifact_paths` 经 `projects`，`build_stages`/`build_artifacts` 经 `builds`，`build_log_events`/`deployment_events` 同样如此；`project_members` 通过所属项目归属租户（不导出会丢失私有项目成员）。
+- `deployments` 的 v24 产物关联快照列与 `project_repo_credentials` 的 v25 `repo_url`（凭据绑定的仓库地址）随 `SELECT *` 一起导出。
+- **只导出 `build_artifacts` 行，不导出 `AEGIS_ARTIFACT_DIR` 下的产物文件**：磁盘文件需单独备份/恢复，否则导入后产物行存在但下载 404。部署记录的产物快照随数据库一起迁移。
 
 刻意排除：`auth_sessions`、`auth_refresh_tokens`、`oidc_login_states` 属于短期会话/一次性状态，迁移后用户重新登录即可。
 
+兼容性：目标库 schema 必须 >= 本包 `schemaVersion`，且本包由 v23 及以上 schema 导出（更早版本的导出脚本只列 20 张 v19 表，会被 `import-tenant.ps1` 拒绝）。把 v24 及更早的导出包导入 v25+ 目标库时，导入脚本会像 v25 迁移一样用 `projects.repo_url` 回填凭据行的 `repo_url`（旧包没有该列）。
+
 ## 密钥绑定（最重要）
 
-- `secrets.csv` 中的 `ciphertext` 与 `deployment_targets.csv` 中的 `secret_cipher` 是 **AES-256-GCM 密文**，不是明文。它们由源部署的 `AEGIS_SECRET_KEY` 密封。
-- 导入到目标部署后，**必须使用与源部署相同且含同一密钥的 `AEGIS_SECRET_KEY`**（若源部署正在轮换密钥，还需同时提供 `AEGIS_SECRET_KEY_PREVIOUS`），否则这些密文无法解密，独立密钥库与部署目标凭据都只能重新录入。
-- 若源部署做过 `cmd/rekey` 且已移除旧钥，则只需当前 `AEGIS_SECRET_KEY`；恢复演练时可用 `cmd/rekey` 的 dry run 验证目标库中的密文能被提供的密钥打开。
+- `secrets.csv` 中的 `ciphertext`、`deployment_targets.csv` 中的 `secret_cipher` 以及 `project_repo_credentials.csv` 中的 `ciphertext` 是 **AES-256-GCM 密文**，不是明文。它们由源部署的 `AEGIS_SECRET_KEY` 密封；仓库凭据的密文还带有项目绑定的 AAD，且其 `repo_url` 记录凭据保存时的项目仓库地址，worker 只在当前构建快照 URL 与之一致时使用凭据（不一致 fail-closed）。
+- 导入到目标部署后，**必须使用与源部署相同且含同一密钥的 `AEGIS_SECRET_KEY`**（若源部署正在轮换密钥，还需同时提供 `AEGIS_SECRET_KEY_PREVIOUS`），否则这些密文无法解密，独立密钥库、部署目标凭据与项目私有仓库凭据都只能重新录入。
+- 若源部署做过 `cmd/rekey` 且已移除旧钥，则只需当前 `AEGIS_SECRET_KEY`；恢复演练时可用 `cmd/rekey` 的 dry run 验证目标库中的密文能被提供的密钥打开。注意 `cmd/rekey` 只重加密 `deployment_targets`，不处理 `secrets` 与 `project_repo_credentials`。
 - `auth_users.password_hash` 是 bcrypt 哈希（不是明文口令），导入后用户可用原密码登录；本导出包不包含任何明文密码、访问令牌或 Cookie。
 
 ## 恢复步骤

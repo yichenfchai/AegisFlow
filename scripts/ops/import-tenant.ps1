@@ -6,10 +6,26 @@ Imports one AegisFlow tenant export (see export-tenant.ps1) into a database.
 .DESCRIPTION
 Validates the export manifest, every CSV checksum and every CSV header, checks
 that the target schema is new enough, then imports all rows in one transaction.
-Ordering is foreign-key safe; project_members is restored through its projects.
-The transaction also compares every imported table row count with the manifest
-and verifies the tenant row/slug, so a partial or damaged export rolls back
-without leaving a half-imported tenant.
+Ordering is foreign-key safe (schema v25 order: tenants, auth, projects,
+project_repo_credentials, project_build_stages, project_artifact_paths, builds,
+build_log_events, build_stages, build_artifacts, deployment targets, reviews,
+deployments, approvals, scans, knowledge docs, secrets, project policies,
+project_members). The transaction also compares every imported table row count
+with the manifest and verifies the tenant row/slug, so a partial or damaged
+export rolls back without leaving a half-imported tenant.
+
+Exports made before schema v23 are rejected: they list only the 20 v19-era
+tables and would silently omit project_repo_credentials, project_build_stages,
+project_artifact_paths, build_stages and build_artifacts. Re-export from a
+migrated database with the current export-tenant.ps1 instead. Importing a
+pre-v25 export into a v25+ database backfills the imported credential rows'
+repo_url from projects.repo_url (the same backfill the v25 migration performs),
+because the older export has no repo_url column.
+
+Only build_artifacts rows are imported; the artifact FILES under
+AEGIS_ARTIFACT_DIR are not part of the export and must be restored separately,
+otherwise artifact downloads keep returning 404. Deployments keep their
+artifact snapshot columns (schema v24) exactly as exported.
 
 Safety rules:
   * the target database must already be migrated (schema >= manifest
@@ -43,7 +59,8 @@ transaction. Other tenants are not touched.
 .PARAMETER AllowNewerSchema
 Allow importing into a target schema whose migration version is higher than the
 export's schemaVersion. Only meaningful for additive migrations; verify the
-newer schema first.
+newer schema first. A pre-v25 export imported into a v25+ database has
+project_repo_credentials.repo_url backfilled from projects.repo_url.
 
 .EXAMPLE
 $env:PGPASSWORD = Get-Content C:\secrets\pg.txt
@@ -98,7 +115,11 @@ function Read-TenantManifest {
     if ([int]$manifest.formatVersion -ne 1) { throw "unsupported manifest formatVersion '$($manifest.formatVersion)'; this script supports 1" }
     Assert-OpsTenantId -TenantId ([string]$manifest.tenant.id)
     Assert-OpsTenantSlug -Slug ([string]$manifest.tenant.slug)
-    if ([int]$manifest.schemaVersion -lt 19) { throw "manifest schemaVersion $($manifest.schemaVersion) is older than v19; no AegisFlow multi-tenant export was written by that version" }
+    if ([int]$manifest.schemaVersion -lt $script:OpsTenantExportMinimumSchemaVersion) {
+        throw ("manifest schemaVersion $($manifest.schemaVersion) is older than v$($script:OpsTenantExportMinimumSchemaVersion); " +
+            'exports produced before v23 list only the v19-era tables and would silently omit the credential/stage/artifact rows. ' +
+            'Re-export the tenant from a migrated source database with the current export-tenant.ps1')
+    }
     if (-not $manifest.tables) { throw 'manifest.json lists no tables' }
     return [pscustomobject]@{ Path = $manifestPath; Data = $manifest }
 }
@@ -258,6 +279,16 @@ function Invoke-ImportMain {
         $columnList = (@($entry.Columns) -join ', ')
         $scriptLines.Add("\copy " + $name + ' (' + $columnList + ") FROM '" + $psqlCsvPath + "' CSV HEADER")
     }
+    # A pre-v25 export has no project_repo_credentials.repo_url column (v25 added
+    # it and backfilled from projects.repo_url). The target column defaults to '',
+    # which would leave every imported credential bound to an empty URL and make
+    # private-repository builds fail closed. Run the same backfill for the
+    # imported tenant so these rows equal a v24 row upgraded by the v25 migration.
+    $credentialColumns = @($tableMap['project_repo_credentials'].Columns)
+    if ($targetSchemaVersion -ge 25 -and -not ($credentialColumns -contains 'repo_url')) {
+        $scriptLines.Add("UPDATE project_repo_credentials c SET repo_url = p.repo_url FROM projects p WHERE p.id = c.project_id AND p.tenant_id = '$tenantId' AND c.repo_url = '';")
+        Write-OpsLog 'backfill: pre-v25 export detected; project_repo_credentials.repo_url is copied from projects.repo_url'
+    }
     $scriptLines.Add((Get-OpsSequenceRepairSql))
 
     # In-transaction verification: every scoped row count must equal the
@@ -347,9 +378,11 @@ $aegis_import_check$;
     Write-OpsLog ''
     Write-OpsLog 'Next steps:'
     Write-OpsLog '  1. keep AEGIS_SECRET_KEY (and AEGIS_SECRET_KEY_PREVIOUS during a rotation) identical to the source'
-    Write-OpsLog '     deployment, otherwise secrets/deployment-target credentials in the imported rows cannot be decrypted.'
+    Write-OpsLog '     deployment, otherwise secrets/deployment-target/repo credentials in the imported rows cannot be decrypted.'
     Write-OpsLog '  2. keep AEGIS_DEFAULT_TENANT_SLUG pointing at a tenant that exists in this database, then start/reload'
     Write-OpsLog '     the API and verify the tenant login (tenantSlug), project list and /readyz.'
+    Write-OpsLog '  3. only build_artifacts ROWS were imported; the artifact FILES under AEGIS_ARTIFACT_DIR are not part of'
+    Write-OpsLog '     the export, so restore them separately or artifact downloads keep returning 404.'
 }
 
 try {
