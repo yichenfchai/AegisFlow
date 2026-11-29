@@ -200,16 +200,18 @@ func (s *Service) ProvisionOIDCUser(ctx context.Context, tenantID, preferredUser
 	if err != nil {
 		return nil, err
 	}
-	return s.provisionExternalUser(ctx, tenantID, preferredUsername, displayName, normalized, requestID, "oidc")
+	return s.provisionExternalUser(ctx, tenantID, preferredUsername, displayName, normalized, requestID, "method=oidc")
 }
 
 // provisionExternalUser is the single auto-provisioning path for verified
 // external identities (OIDC and LDAP). The caller must already have normalized
 // a trusted email. The created account is always a member, the password is a
-// random unusable value and the audit row records only the fixed method. An
-// existing account linked to the same email in this tenant (a concurrent first
-// login) is reused instead of creating a duplicate identity.
-func (s *Service) provisionExternalUser(ctx context.Context, tenantID, preferredUsername, displayName, email, requestID, method string) (*User, error) {
+// random unusable value and the caller supplies the fixed audit detail (it must
+// never contain a credential, claim or directory DN; LDAP uses it to record that
+// a mapped admin/viewer role was intentionally not applied). An existing account
+// linked to the same email in this tenant (a concurrent first login) is reused
+// instead of creating a duplicate identity.
+func (s *Service) provisionExternalUser(ctx context.Context, tenantID, preferredUsername, displayName, email, requestID, detail string) (*User, error) {
 	if err := s.valid(); err != nil {
 		return nil, err
 	}
@@ -238,7 +240,6 @@ func (s *Service) provisionExternalUser(ctx context.Context, tenantID, preferred
 	if err != nil {
 		return nil, err
 	}
-	detail := "method=" + method
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		username := base
@@ -278,7 +279,8 @@ func (s *Service) provisionExternalUser(ctx context.Context, tenantID, preferred
 			continue
 		}
 		// The account is created by the provider-backed identity itself, so the
-		// actor stays empty and only the method is recorded (no email in audit).
+		// actor stays empty and only the fixed caller detail is recorded (no
+		// email, claim or DN in audit).
 		if auditErr := s.writeAudit(ctx, tx, Actor{TenantID: tenantID, RequestID: requestID}, ActionUserCreate, "user", id, ResultSuccess, detail); auditErr != nil {
 			return nil, auditErr
 		}

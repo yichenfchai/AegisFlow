@@ -53,13 +53,21 @@ func (s *Service) LDAPLabel() string {
 // LoginLDAP authenticates a user against the configured directory and issues a
 // local session for the linked account. The flow is:
 //
-//  1. the directory proves the password and returns the canonical identity;
+//  1. the directory proves the password and returns the canonical identity and
+//     group membership DNs;
 //  2. a local account is resolved inside the requested tenant, or across
 //     tenants when no tenantSlug was sent (an ambiguous identifier is 400
 //     tenant_required, exactly like password login);
 //  3. when no account exists and auto-provisioning is enabled, a member account
 //     is created in the requested tenant or the deployment's default tenant;
-//  4. the session is issued through the shared verified-identity path, with an
+//     the provisioning detail records that a mapped admin/viewer role was
+//     intentionally not applied, because auto-provisioning never creates an
+//     elevated account;
+//  4. when group→role synchronization is enabled and the account already
+//     existed, the local role is mapped admin > viewer > member and updated
+//     through the same last-administrator protection and audit action as an
+//     administrator edit;
+//  5. the session is issued through the shared verified-identity path, with an
 //     auth.login audit detail of "method=ldap tenant=<slug>".
 //
 // The directory password is never stored or compared locally; an existing
@@ -98,10 +106,18 @@ func (s *Service) LoginLDAP(ctx context.Context, tenantSlug, username, password,
 			email = normalized
 		}
 	}
+	// The mapped role is computed once, before any account mutation. An empty
+	// value means role synchronization is disabled and the local role stays
+	// authoritative.
+	mappedRole := ""
+	if s.ldapRoleSync != nil {
+		mappedRole = s.ldapRoleSync.roleFor(identity.Groups)
+	}
 	user, err := s.findLDAPLocalUser(ctx, tenantSlug, directoryUsername, email)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
+	provisioned := false
 	if errors.Is(err, ErrNotFound) {
 		if !s.ldapAutoProvision {
 			return nil, ErrAccountNotFound
@@ -113,16 +129,33 @@ func (s *Service) LoginLDAP(ctx context.Context, tenantSlug, username, password,
 		if tenantErr != nil {
 			return nil, tenantErr
 		}
-		user, err = s.provisionExternalUser(ctx, tenant.ID, directoryUsername, identity.DisplayName, email, requestID, "ldap")
+		// Auto-provisioning stays member-only. A directory group that maps to
+		// admin/viewer is deliberately not applied to the freshly created
+		// account; the fixed detail makes the decision auditable without
+		// recording directory data. Elevated directory roles are only applied to
+		// an account that already existed locally.
+		provisionDetail := "method=ldap"
+		if mappedRole != "" && mappedRole != "member" {
+			provisionDetail += " role=member mapped=" + mappedRole + " reason=auto-provision-member-only"
+		}
+		user, err = s.provisionExternalUser(ctx, tenant.ID, directoryUsername, identity.DisplayName, email, requestID, provisionDetail)
 		if err != nil {
 			return nil, err
 		}
 		user.Tenant = tenantInfoOf(tenant.ID, tenant.Slug, tenant.Name)
+		provisioned = true
 	}
 	if user.Disabled {
 		// The directory password was already proven, so reporting the disabled
 		// state here does not enable account enumeration.
 		return nil, ErrAccountDisabled
+	}
+	// The freshly provisioned account must stay member for this login; any
+	// existing local account follows the configured group mapping.
+	if s.ldapRoleSync != nil && !provisioned {
+		if err = s.syncLDAPRole(ctx, user, mappedRole, requestID); err != nil {
+			return nil, err
+		}
 	}
 	tenantSlugForAudit := ""
 	if user.Tenant != nil {

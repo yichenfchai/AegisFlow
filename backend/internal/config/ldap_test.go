@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,10 @@ func TestLDAPConfig(t *testing.T) {
 		if c.LDAP.UserFilter != "(uid={username})" || c.LDAP.UsernameAttribute != "uid" ||
 			c.LDAP.EmailAttribute != "mail" || c.LDAP.DisplayNameAttribute != "cn" {
 			t.Fatalf("defaults = %+v", c.LDAP)
+		}
+		if c.LDAP.GroupAttribute != "memberOf" || c.LDAP.SyncRoles || c.LDAP.RoleSyncEnabled() ||
+			len(c.LDAP.AdminGroups) != 0 || len(c.LDAP.ViewerGroups) != 0 {
+			t.Fatalf("group mapping defaults = %+v", c.LDAP)
 		}
 		if c.LDAP.Label != "LDAP 登录" || c.LDAP.Timeout != 5*time.Second {
 			t.Fatalf("default label/timeout = %q / %v", c.LDAP.Label, c.LDAP.Timeout)
@@ -104,6 +109,10 @@ func TestLDAPConfig(t *testing.T) {
 			{"username attribute without url", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "uid"},
 			{"email attribute without url", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "mail"},
 			{"display attribute without url", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "cn"},
+			{"group attribute without url", "AEGIS_LDAP_GROUP_ATTRIBUTE", "memberOf"},
+			{"admin groups without url", "AEGIS_LDAP_ADMIN_GROUPS", "cn=aegis-admins,dc=example,dc=com"},
+			{"viewer groups without url", "AEGIS_LDAP_VIEWER_GROUPS", "cn=aegis-viewers,dc=example,dc=com"},
+			{"sync roles without url", "AEGIS_LDAP_SYNC_ROLES", "true"},
 			{"auto provision without url", "AEGIS_LDAP_AUTO_PROVISION", "true"},
 			{"label without url", "AEGIS_LDAP_LABEL", "LDAP"},
 			{"timeout without url", "AEGIS_LDAP_TIMEOUT", "5s"},
@@ -290,6 +299,128 @@ func TestLDAPConfig(t *testing.T) {
 					t.Fatalf("timeout=%v err=%v", c.LDAP.Timeout, err)
 				}
 			})
+		}
+	})
+	// Group→role mapping (batch G1) is opt-in and fail-closed. The lists are
+	// validated even while disabled, because a typo would otherwise stay hidden
+	// until the switch flips.
+	t.Run("group mapping custom configuration", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+		t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+		t.Setenv("AEGIS_LDAP_GROUP_ATTRIBUTE", "isMemberOf")
+		t.Setenv("AEGIS_LDAP_SYNC_ROLES", "true")
+		t.Setenv("AEGIS_LDAP_ADMIN_GROUPS", " CN=Aegis Admins, OU=Groups, DC=example, DC=com ; cn=superusers,dc=example,dc=com;")
+		t.Setenv("AEGIS_LDAP_VIEWER_GROUPS", "cn=aegis-viewers,ou=groups,dc=example,dc=com")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c.LDAP.SyncRoles || !c.LDAP.RoleSyncEnabled() || c.LDAP.GroupAttribute != "isMemberOf" {
+			t.Fatalf("group mapping switches = %+v", c.LDAP)
+		}
+		wantAdmins := []string{"CN=Aegis Admins, OU=Groups, DC=example, DC=com", "cn=superusers,dc=example,dc=com"}
+		if len(c.LDAP.AdminGroups) != len(wantAdmins) {
+			t.Fatalf("admin groups = %#v", c.LDAP.AdminGroups)
+		}
+		for i := range wantAdmins {
+			if c.LDAP.AdminGroups[i] != wantAdmins[i] {
+				t.Fatalf("admin groups = %#v", c.LDAP.AdminGroups)
+			}
+		}
+		if len(c.LDAP.ViewerGroups) != 1 || c.LDAP.ViewerGroups[0] != "cn=aegis-viewers,ou=groups,dc=example,dc=com" {
+			t.Fatalf("viewer groups = %#v", c.LDAP.ViewerGroups)
+		}
+	})
+	t.Run("group mapping switch matrix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			sync               string
+			admin, viewer      string
+			wantSyncRoles      bool
+			wantMappingEnabled bool
+		}{
+			{"disabled by default", "", "", "", false, false},
+			{"lists without sync", "", "cn=a,dc=x", "cn=v,dc=x", false, false},
+			{"sync without lists", "true", "", "", true, false},
+			{"both configured", "true", "cn=a,dc=x", "", true, true},
+			{"viewer only", "true", "", "cn=v,dc=x", true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setup(t)
+				t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+				t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+				t.Setenv("AEGIS_LDAP_SYNC_ROLES", tc.sync)
+				t.Setenv("AEGIS_LDAP_ADMIN_GROUPS", tc.admin)
+				t.Setenv("AEGIS_LDAP_VIEWER_GROUPS", tc.viewer)
+				c, err := Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.LDAP.SyncRoles != tc.wantSyncRoles || c.LDAP.RoleSyncEnabled() != tc.wantMappingEnabled {
+					t.Fatalf("sync=%v enabled=%v, want %v/%v", c.LDAP.SyncRoles, c.LDAP.RoleSyncEnabled(), tc.wantSyncRoles, tc.wantMappingEnabled)
+				}
+			})
+		}
+	})
+	t.Run("group lists fail closed", func(t *testing.T) {
+		tooMany := make([]string, 0, 51)
+		for i := 0; i < 51; i++ {
+			tooMany = append(tooMany, "cn=g"+strconv.Itoa(i)+",dc=example,dc=com")
+		}
+		for _, tc := range []struct {
+			name   string
+			admin  string
+			viewer string
+		}{
+			{"invalid dn", "not-a-dn", ""},
+			{"invalid escape", `cn=bad\zz,dc=example,dc=com`, ""},
+			{"trailing separator", "cn=a,", ""},
+			{"oversized entry", "cn=" + strings.Repeat("a", 1025) + ",dc=example,dc=com", ""},
+			{"too many", strings.Join(tooMany, ";"), ""},
+			{"overlap exact", "CN=Aegis-Admins,OU=Groups,DC=example,DC=com", "CN=Aegis-Admins,OU=Groups,DC=example,DC=com"},
+			{"overlap case and spacing", "CN=Aegis Admins, OU=Groups, DC=example, DC=com", "cn=aegis admins,ou=groups,dc=example,dc=com"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setup(t)
+				t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+				t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+				t.Setenv("AEGIS_LDAP_ADMIN_GROUPS", tc.admin)
+				t.Setenv("AEGIS_LDAP_VIEWER_GROUPS", tc.viewer)
+				if _, err := Load(); err == nil {
+					t.Fatalf("admin=%q viewer=%q accepted", tc.admin, tc.viewer)
+				}
+			})
+		}
+		// Duplicates within one list are harmless and collapse case-insensitively.
+		setup(t)
+		t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+		t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+		t.Setenv("AEGIS_LDAP_ADMIN_GROUPS", "CN=A,DC=x;cn=a,dc=x")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(c.LDAP.AdminGroups) != 1 {
+			t.Fatalf("duplicate admin groups = %#v", c.LDAP.AdminGroups)
+		}
+	})
+	t.Run("group attribute validated", func(t *testing.T) {
+		for _, value := range []string{"1memberOf", "member Of", strings.Repeat("a", 65)} {
+			setup(t)
+			t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+			t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+			t.Setenv("AEGIS_LDAP_GROUP_ATTRIBUTE", value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("group attribute %q accepted", value)
+			}
+		}
+		setup(t)
+		t.Setenv("AEGIS_LDAP_URL", "ldaps://directory.example.com")
+		t.Setenv("AEGIS_LDAP_BASE_DN", "dc=example,dc=com")
+		t.Setenv("AEGIS_LDAP_SYNC_ROLES", "yes")
+		if _, err := Load(); err == nil {
+			t.Fatal("invalid sync boolean accepted")
 		}
 	})
 }

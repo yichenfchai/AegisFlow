@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-ldap/ldap/v3"
+
+	aegisldap "github.com/yichenfchai/AegisFlow/backend/internal/ldap"
 )
 
 // LDAP environment variable names. They are collected here so the partial
@@ -27,6 +30,10 @@ const (
 	ldapUsernameAttrVar        = "AEGIS_LDAP_USERNAME_ATTRIBUTE"
 	ldapEmailAttrVar           = "AEGIS_LDAP_EMAIL_ATTRIBUTE"
 	ldapDisplayNameAttrVar     = "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE"
+	ldapGroupAttributeVar      = "AEGIS_LDAP_GROUP_ATTRIBUTE"
+	ldapAdminGroupsVar         = "AEGIS_LDAP_ADMIN_GROUPS"
+	ldapViewerGroupsVar        = "AEGIS_LDAP_VIEWER_GROUPS"
+	ldapSyncRolesVar           = "AEGIS_LDAP_SYNC_ROLES"
 	ldapAutoProvisionVar       = "AEGIS_LDAP_AUTO_PROVISION"
 	ldapLabelVar               = "AEGIS_LDAP_LABEL"
 	ldapTimeoutVar             = "AEGIS_LDAP_TIMEOUT"
@@ -35,7 +42,12 @@ const (
 	defaultLDAPUsernameAttr    = "uid"
 	defaultLDAPEmailAttr       = "mail"
 	defaultLDAPDisplayNameAttr = "cn"
+	defaultLDAPGroupAttribute  = "memberOf"
 	defaultLDAPLabel           = "LDAP 登录"
+	// maxLDAPGroupDNEntries bounds one admin/viewer group list. A role list is
+	// an operator-maintained allowlist; hundreds of entries usually mean the
+	// directory groups are being enumerated instead of planned.
+	maxLDAPGroupDNEntries = 50
 )
 
 // ldapAttributePattern is the RFC 4512 attribute description shape accepted for
@@ -54,7 +66,9 @@ func loadLDAP(c *Config) error {
 		for _, key := range []string{
 			ldapStartTLSVar, ldapBindDNVar, ldapBindPasswordVar, ldapBaseDNVar,
 			ldapUserFilterVar, ldapUsernameAttrVar, ldapEmailAttrVar,
-			ldapDisplayNameAttrVar, ldapAutoProvisionVar, ldapLabelVar, ldapTimeoutVar,
+			ldapDisplayNameAttrVar, ldapGroupAttributeVar, ldapAdminGroupsVar,
+			ldapViewerGroupsVar, ldapSyncRolesVar, ldapAutoProvisionVar, ldapLabelVar,
+			ldapTimeoutVar,
 		} {
 			if os.Getenv(key) != "" {
 				return fmt.Errorf("%s requires %s; LDAP directory authentication is disabled when the URL is unset", key, ldapURLVar)
@@ -136,6 +150,37 @@ func loadLDAP(c *Config) error {
 	if c.LDAP.DisplayNameAttribute, err = ldapAttribute(ldapDisplayNameAttrVar, defaultLDAPDisplayNameAttr); err != nil {
 		return err
 	}
+	// Group→role mapping is opt-in and only active when the sync switch and at
+	// least one group list are configured. Every value is validated even when
+	// mapping ends up disabled: a typo must fail startup instead of silently
+	// leaving directory admins without their intended role.
+	if c.LDAP.GroupAttribute, err = ldapAttribute(ldapGroupAttributeVar, defaultLDAPGroupAttribute); err != nil {
+		return err
+	}
+	if c.LDAP.SyncRoles, err = parseBool(ldapSyncRolesVar, false); err != nil {
+		return err
+	}
+	if c.LDAP.AdminGroups, err = ldapGroupList(ldapAdminGroupsVar); err != nil {
+		return err
+	}
+	if c.LDAP.ViewerGroups, err = ldapGroupList(ldapViewerGroupsVar); err != nil {
+		return err
+	}
+	// A group DN that grants both admin and viewer would make the documented
+	// admin > viewer priority meaningless; refuse the ambiguous configuration.
+	adminKeys, err := ldapGroupKeySet(c.LDAP.AdminGroups)
+	if err != nil {
+		return err
+	}
+	viewerKeys, err := ldapGroupKeySet(c.LDAP.ViewerGroups)
+	if err != nil {
+		return err
+	}
+	for key := range adminKeys {
+		if _, ok := viewerKeys[key]; ok {
+			return errors.New("AEGIS_LDAP_ADMIN_GROUPS and AEGIS_LDAP_VIEWER_GROUPS must not contain the same group")
+		}
+	}
 	c.LDAP.AutoProvision, err = parseBool(ldapAutoProvisionVar, false)
 	if err != nil {
 		return err
@@ -162,6 +207,104 @@ func ldapAttribute(key, fallback string) (string, error) {
 		return "", fmt.Errorf("%s must be an LDAP attribute name of at most 64 bytes (letters, digits and inner hyphens)", key)
 	}
 	return value, nil
+}
+
+// ldapGroupList parses one configured group DN list into the configured
+// (trimmed, raw) DNs. A distinguished name itself contains commas, so a bare
+// comma cannot separate two DNs without being ambiguous: multiple DNs are
+// separated by semicolons (preferred) or by commas with each DN double-quoted
+// (CSV form); a value in neither form is one complete DN. Unset or blank means
+// an empty list, empty entries are ignored, each entry is bounded and
+// syntactically validated as an RFC 4514 DN, and at most maxLDAPGroupDNEntries
+// distinct groups are accepted. The returned order is sorted only to make the
+// configuration deterministic, never used for matching priority.
+func ldapGroupList(key string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil, nil
+	}
+	entries, err := splitLDAPGroupList(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s %w", key, err)
+	}
+	groups := make([]string, 0, maxLDAPGroupDNEntries)
+	seen := make(map[string]struct{}, maxLDAPGroupDNEntries)
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if len(entry) > 1024 {
+			return nil, fmt.Errorf("%s entries must be at most 1024 bytes", key)
+		}
+		normalized, err := aegisldap.NormalizeDN(entry)
+		if err != nil {
+			return nil, fmt.Errorf("%s must contain valid single-line LDAP distinguished names", key)
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		groups = append(groups, entry)
+		if len(groups) > maxLDAPGroupDNEntries {
+			return nil, fmt.Errorf("%s accepts at most %d groups", key, maxLDAPGroupDNEntries)
+		}
+	}
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	sort.Strings(groups)
+	return groups, nil
+}
+
+// splitLDAPGroupList splits the raw environment value into candidate entries
+// without splitting a DN at its own commas. The rules are deliberately
+// conservative: semicolon-separated lists are taken verbatim, a double-quoted
+// CSV form is parsed with quote awareness (a backslash-escaped quote stays
+// inside the DN), and anything else is a single DN.
+func splitLDAPGroupList(raw string) ([]string, error) {
+	if strings.ContainsRune(raw, ';') {
+		return strings.Split(raw, ";"), nil
+	}
+	if !strings.ContainsRune(raw, '"') {
+		return []string{raw}, nil
+	}
+	var entries []string
+	var builder strings.Builder
+	inQuotes := false
+	var previous rune
+	for _, r := range raw {
+		switch {
+		case r == '"' && previous != '\\':
+			inQuotes = !inQuotes
+		case r == ',' && !inQuotes:
+			entries = append(entries, builder.String())
+			builder.Reset()
+		default:
+			builder.WriteRune(r)
+		}
+		previous = r
+	}
+	if inQuotes {
+		return nil, errors.New("has an unterminated double quote")
+	}
+	entries = append(entries, builder.String())
+	return entries, nil
+}
+
+// ldapGroupKeySet resolves the canonical comparison keys of one validated list.
+// It is the same normalization the login path applies to directory values, so
+// overlap detection here matches runtime matching exactly.
+func ldapGroupKeySet(groups []string) (map[string]struct{}, error) {
+	keys := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		key, err := aegisldap.NormalizeDN(group)
+		if err != nil {
+			return nil, errors.New("LDAP group DN is invalid")
+		}
+		keys[key] = struct{}{}
+	}
+	return keys, nil
 }
 
 // validLDAPDN accepts a non-empty single-line distinguished name at most 1024

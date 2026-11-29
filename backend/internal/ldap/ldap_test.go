@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -380,5 +381,180 @@ func TestConfigurableFilterAndAttributes(t *testing.T) {
 	}
 	if identity.Username != "frank" || identity.Email != "frank@example.com" || identity.DisplayName != "Frank" {
 		t.Fatalf("identity = %+v", identity)
+	}
+}
+
+// TestGroupAttribute proves the multi-valued membership attribute is read from
+// the real directory entry: all values are returned in order and an unconfigured
+// group attribute keeps the previous identity shape.
+func TestGroupAttribute(t *testing.T) {
+	server := ldaptest.Start(t)
+	server.AddGroup("cn=aegis-admins,ou=groups,dc=example,dc=com", "aegis-admins")
+	server.AddGroup("cn=aegis-viewers,ou=groups,dc=example,dc=com", "aegis-viewers")
+	server.AddUserWithGroups("grouped", "grouped@example.com", "Grouped", knownPassword,
+		"CN=Aegis-Admins, OU=Groups, DC=Example, DC=Com",
+		"cn=aegis-viewers,ou=groups,dc=example,dc=com")
+	options := testOptions(t, server)
+	options.GroupAttribute = "memberOf"
+	identity, err := mustClient(t, options).Authenticate(context.Background(), "grouped", knownPassword)
+	if err != nil {
+		t.Fatalf("grouped authenticate: %v", err)
+	}
+	want := []string{
+		"CN=Aegis-Admins, OU=Groups, DC=Example, DC=Com",
+		"cn=aegis-viewers,ou=groups,dc=example,dc=com",
+	}
+	if len(identity.Groups) != len(want) || identity.Groups[0] != want[0] || identity.Groups[1] != want[1] {
+		t.Fatalf("groups = %#v", identity.Groups)
+	}
+
+	// Without GroupAttribute nothing is read, even when the entry carries the
+	// default memberOf attribute: a role-less deployment keeps the phase-G
+	// request shape.
+	identity, err = mustClient(t, testOptions(t, server)).Authenticate(context.Background(), "grouped", knownPassword)
+	if err != nil {
+		t.Fatalf("default authenticate: %v", err)
+	}
+	if identity.Groups != nil {
+		t.Fatalf("groups read without configuration: %#v", identity.Groups)
+	}
+
+	// The attribute name is configurable (AEGIS_LDAP_GROUP_ATTRIBUTE), so a
+	// directory that spells it isMemberOf works without code changes.
+	server.AddEntry(ldaptest.Entry{
+		DN: "uid=custom,ou=people,dc=example,dc=com",
+		Attributes: map[string][]string{
+			"uid":        {"custom"},
+			"isMemberOf": {"cn=custom-group,dc=example,dc=com"},
+		},
+		UserPassword: []string{knownPassword},
+	})
+	custom := testOptions(t, server)
+	custom.GroupAttribute = "isMemberOf"
+	identity, err = mustClient(t, custom).Authenticate(context.Background(), "custom", knownPassword)
+	if err != nil || len(identity.Groups) != 1 || identity.Groups[0] != "cn=custom-group,dc=example,dc=com" {
+		t.Fatalf("custom group attribute = %#v, %v", identity, err)
+	}
+}
+
+// TestGroupAttributeBounds pins the documented best-effort behavior: an
+// oversized membership attribute never blocks a login. More than MaxGroupValues
+// values are truncated, unusable values are dropped, and the warning contains
+// only counts and the configured attribute name (never a DN).
+func TestGroupAttributeBounds(t *testing.T) {
+	server := ldaptest.Start(t)
+	groups := make([]string, 0, MaxGroupValues+10)
+	for i := 0; i < MaxGroupValues+10; i++ {
+		groups = append(groups, "cn=group-"+strings.Repeat("0", 4)+",dc=example,dc=com")
+	}
+	server.AddUserWithGroups("big", "big@example.com", "Big", knownPassword, groups...)
+	var logBuffer bytes.Buffer
+	options := testOptions(t, server)
+	options.GroupAttribute = "memberOf"
+	options.Logger = slog.New(slog.NewTextHandler(&logBuffer, nil))
+	identity, err := mustClient(t, options).Authenticate(context.Background(), "big", knownPassword)
+	if err != nil {
+		t.Fatalf("oversized group attribute must not fail authentication: %v", err)
+	}
+	if len(identity.Groups) != MaxGroupValues {
+		t.Fatalf("truncated groups = %d", len(identity.Groups))
+	}
+	logged := logBuffer.String()
+	if !strings.Contains(logged, "ldap group attribute partially unusable") || !strings.Contains(logged, "truncated=true") {
+		t.Fatalf("missing truncation warning: %q", logged)
+	}
+	if strings.Contains(logged, "cn=group") || strings.Contains(logged, "dc=example") {
+		t.Fatalf("warning leaked a group DN: %q", logged)
+	}
+
+	// One oversized and one empty value inside the first 100 are dropped while
+	// the remaining valid membership is returned and the login succeeds.
+	server = ldaptest.Start(t)
+	values := make([]string, 0, 4)
+	values = append(values, "cn=kept,dc=example,dc=com", strings.Repeat("x", MaxAttributeBytes+1), "", "cn=kept-two,dc=example,dc=com")
+	server.AddUserWithGroups("mixed", "mixed@example.com", "Mixed", knownPassword, values...)
+	logBuffer.Reset()
+	options = testOptions(t, server)
+	options.GroupAttribute = "memberOf"
+	options.Logger = slog.New(slog.NewTextHandler(&logBuffer, nil))
+	identity, err = mustClient(t, options).Authenticate(context.Background(), "mixed", knownPassword)
+	if err != nil {
+		t.Fatalf("mixed group attribute: %v", err)
+	}
+	if len(identity.Groups) != 2 || identity.Groups[0] != "cn=kept,dc=example,dc=com" || identity.Groups[1] != "cn=kept-two,dc=example,dc=com" {
+		t.Fatalf("mixed groups = %#v", identity.Groups)
+	}
+	if logged = logBuffer.String(); !strings.Contains(logged, "dropped=2") {
+		t.Fatalf("missing dropped-value warning: %q", logged)
+	}
+
+	// A credential failure still wins over a broken group attribute: groups are
+	// only read from an entry whose user bind succeeded.
+	if _, err = mustClient(t, options).Authenticate(context.Background(), "mixed", "wrong-password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("wrong password with group attribute = %v", err)
+	}
+}
+
+// TestNormalizeDN pins the group-matching rule: structural, case-insensitive,
+// whitespace-tolerant and never a CN substring match.
+func TestNormalizeDN(t *testing.T) {
+	equal := [][2]string{
+		{"CN=Aegis Admins, OU=Groups, DC=example, DC=com", "cn=aegis admins,ou=groups,dc=example,dc=com"},
+		{"CN=Admins,DC=example,DC=com", "cn=admins,dc=example,dc=com"},
+		{`cn=a\,b,dc=example,dc=com`, `CN=A\2Cb,DC=example,DC=com`},
+		{"CN=A+UID=B,DC=example,DC=com", "uid=b+cn=a,dc=example,dc=com"},
+	}
+	for _, pair := range equal {
+		left, err := NormalizeDN(pair[0])
+		if err != nil {
+			t.Fatalf("NormalizeDN(%q): %v", pair[0], err)
+		}
+		right, err := NormalizeDN(pair[1])
+		if err != nil {
+			t.Fatalf("NormalizeDN(%q): %v", pair[1], err)
+		}
+		if left != right {
+			t.Fatalf("DN %q and %q normalized differently: %q vs %q", pair[0], pair[1], left, right)
+		}
+	}
+	different := [][2]string{
+		{"cn=aegis-admins,dc=example,dc=com", "cn=aegis-admins,dc=other,dc=com"},
+		{"cn=aegis,dc=example,dc=com", "cn=aegis-admins,dc=example,dc=com"},
+		// A value that merely contains the configured DN is not the same group.
+		{"cn=x,cn=aegis,dc=example,dc=com", "cn=aegis,dc=example,dc=com"},
+	}
+	for _, pair := range different {
+		left, err := NormalizeDN(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		right, err := NormalizeDN(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left == right {
+			t.Fatalf("distinct DNs %q and %q normalized to %q", pair[0], pair[1], left)
+		}
+	}
+	for _, invalid := range []string{"", "   ", "not-a-dn", "cn=a,", `cn=bad\zz,dc=x`, strings.Repeat("a", 1025)} {
+		if _, err := NormalizeDN(invalid); err == nil {
+			t.Fatalf("invalid DN %q accepted", invalid)
+		}
+	}
+}
+
+// TestGroupAttributeNotRequested is a wire-level check that a deployment
+// without group mapping does not request memberOf at all: the embedded server
+// only returns requested attributes.
+func TestGroupAttributeNotRequested(t *testing.T) {
+	server := ldaptest.Start(t)
+	server.AddUserWithGroups("wire", "wire@example.com", "Wire", knownPassword, "cn=some-group,dc=example,dc=com")
+	client := mustClient(t, testOptions(t, server))
+	identity, err := client.Authenticate(context.Background(), "wire", knownPassword)
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if identity.Groups != nil {
+		t.Fatalf("groups = %#v", identity.Groups)
 	}
 }

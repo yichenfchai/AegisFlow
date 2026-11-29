@@ -175,6 +175,20 @@ type LDAPConfig struct {
 	UsernameAttribute    string
 	EmailAttribute       string
 	DisplayNameAttribute string
+	// GroupAttribute is the multi-valued membership attribute read for group→
+	// role mapping (default memberOf); it is only requested when RoleSyncEnabled
+	// is true.
+	GroupAttribute string
+	// SyncRoles enables directory-group → tenant-role synchronization
+	// (AEGIS_LDAP_SYNC_ROLES, default false) when at least one of AdminGroups /
+	// ViewerGroups is configured.
+	SyncRoles bool
+	// AdminGroups and ViewerGroups are the trimmed group DNs from
+	// AEGIS_LDAP_ADMIN_GROUPS / AEGIS_LDAP_VIEWER_GROUPS (default empty). Their
+	// canonical forms are compared case-insensitively at login; no value is ever
+	// logged. A DN may not appear in both lists.
+	AdminGroups  []string
+	ViewerGroups []string
 	// AutoProvision creates a member account on first login when the directory
 	// identity matches no local account. It never creates an admin and requires
 	// a valid directory email.
@@ -191,6 +205,15 @@ type LDAPConfig struct {
 // zero LDAPConfig is disabled, so a deployment that sets none of the
 // AEGIS_LDAP_* variables keeps exactly the previous password-only surface.
 func (c LDAPConfig) Enabled() bool { return c.URL != "" }
+
+// RoleSyncEnabled reports whether directory groups may change local tenant
+// roles. Both switches are required: AEGIS_LDAP_SYNC_ROLES=true and at least
+// one configured admin/viewer group list. Otherwise login keeps the previous
+// behavior of leaving the local role untouched, even if group DNs are present
+// in the directory entry.
+func (c LDAPConfig) RoleSyncEnabled() bool {
+	return c.SyncRoles && (len(c.AdminGroups) > 0 || len(c.ViewerGroups) > 0)
+}
 
 // BuildSandbox is how build commands are executed. It mirrors the options in
 // the build execution design (maintained locally, not committed): "none" runs
