@@ -24,6 +24,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/knowledge"
 	"github.com/yichenfchai/AegisFlow/backend/internal/metrics"
 	"github.com/yichenfchai/AegisFlow/backend/internal/oidc"
+	"github.com/yichenfchai/AegisFlow/backend/internal/platform"
 	"github.com/yichenfchai/AegisFlow/backend/internal/policies"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 	"github.com/yichenfchai/AegisFlow/backend/internal/ratelimit"
@@ -69,6 +70,10 @@ type Server struct {
 	// policies is the per-project automation policy store; deployment creation
 	// and rollback read it through the deployment service.
 	policies *policies.Service
+	// platform is the deployment-wide tenant-management service behind
+	// /api/v1/platform/tenants. Every route on it also requires the
+	// authenticated user's IsPlatformAdmin flag.
+	platform *platform.Service
 	// oidc is the OIDC single sign-on relying-party flow; nil means the feature
 	// is not configured and its data routes stay closed (503).
 	oidc         *oidc.Service
@@ -144,6 +149,10 @@ type Options struct {
 	// own injected gate, so a deployment created without this wiring simply has
 	// the policy gate disabled (the pre-policy behavior).
 	Policies *policies.Service
+	// Platform enables the platform-administrator tenant-management routes; nil
+	// fails closed with 503. The routes additionally require the authenticated
+	// user's IsPlatformAdmin flag (403 otherwise).
+	Platform *platform.Service
 	// OIDC enables the OIDC single sign-on routes when the provider discovery
 	// has already succeeded at startup. Nil keeps the routes registered but
 	// closed behind a 503, and the config probe answers enabled=false.
@@ -187,8 +196,9 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	}
 	s := &Server{auth: service, projects: opts.Projects, builds: opts.Builds, deployments: opts.Deployments, reviews: opts.Reviews,
 		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, policies: opts.Policies,
-		oidc:   opts.OIDC,
-		logger: logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
+		platform: opts.Platform,
+		oidc:     opts.OIDC,
+		logger:   logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
 		reviewWebhookSecret: append([]byte(nil), opts.ReviewWebhookSecret...),
 		ingestWebhookSecret: append([]byte(nil), opts.IngestWebhookSecret...),
 		defaultTenantID:     defaultTenantID,
@@ -356,6 +366,14 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	secretRoutes.POST("", s.createSecret)
 	secretRoutes.PUT("/:id", s.rotateSecret)
 	secretRoutes.DELETE("/:id", s.deleteSecret)
+	// Platform console (batch G2): deployment-wide tenant management. Every
+	// route requires an authenticated account whose database is_platform_admin
+	// flag is set; the tenant role is irrelevant and is never widened by the
+	// flag. Non-platform accounts get 403, unauthenticated requests 401.
+	platformRoutes := api.Group("/platform", s.authenticate(), s.requirePlatformAdmin())
+	platformRoutes.GET("/tenants", s.listPlatformTenants)
+	platformRoutes.POST("/tenants", s.createPlatformTenant)
+	platformRoutes.PATCH("/tenants/:tenantId", s.updatePlatformTenant)
 	router.NoRoute(func(c *gin.Context) { s.fail(c, 404, "not_found", "endpoint not found") })
 	return router
 }

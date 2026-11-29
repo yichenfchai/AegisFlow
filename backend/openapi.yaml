@@ -3314,6 +3314,167 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/platform/tenants:
+    get:
+      tags: [Platform]
+      operationId: listPlatformTenants
+      summary: List every tenant of the deployment (platform administrator only)
+      description: |
+        Deployment-wide tenant list for the platform console. Requires the
+        authenticated account's isPlatformAdmin flag, which is read from the
+        database on every request (it is not carried by the JWT); an account
+        with the tenant admin role but without the flag gets 403, and an
+        unauthenticated request gets 401. Each row carries the tenant identity,
+        status and the user/project counts computed from the tenant-scoped
+        tables. Ordered by createdAt then id for a stable pagination; limit is
+        1-100 (default 20) and status optionally filters active|suspended.
+        Platform administration never widens tenant-scoped API access.
+      security:
+        - bearerAuth: []
+      parameters:
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+        - name: status
+          in: query
+          required: false
+          description: Exact status filter; omitted returns every tenant
+          schema: { type: string, enum: [active, suspended] }
+      responses:
+        '200':
+          description: Tenant page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/PlatformTenantPage' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400':
+          description: Invalid limit/offset or status; error.code is invalid_request or validation_failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Authenticated but not a platform administrator; error.code is forbidden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Platform]
+      operationId: createPlatformTenant
+      summary: Create a tenant and its first administrator (platform administrator only)
+      description: |
+        Creates the tenant and its first administrator account in one database
+        transaction: any failure rolls both back, so a partially provisioned
+        tenant can never exist. The new administrator is a tenant admin and is
+        NOT a platform administrator (the platform capability is an operator
+        decision made through cmd/tenant promote-platform). slug follows the
+        documented tenant rule; name is 1-64 UTF-8 bytes on one line; adminEmail
+        must be a valid email unique within the new tenant; adminPassword uses
+        the shared 12-72 byte password policy. The response returns the tenant
+        and the administrator identity but never the password. A duplicate slug
+        is 409. The action is audited as platform.tenant.create in the actor's
+        tenant, in the same transaction, with no password or email in the detail.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePlatformTenantInput' }
+      responses:
+        '201':
+          description: Tenant and initial administrator created
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/PlatformCreatedTenant' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400':
+          description: Invalid JSON/field, slug, name, email or password; error.code is invalid_request or validation_failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Authenticated but not a platform administrator; error.code is forbidden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: Tenant slug already exists; error.code is conflict
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/platform/tenants/{tenantId}:
+    patch:
+      tags: [Platform]
+      operationId: updatePlatformTenant
+      summary: Update tenant name and/or status (platform administrator only)
+      description: |
+        At least one of name or status is required. name is 1-64 UTF-8 bytes on
+        one line; status is active|suspended. Suspending a tenant invalidates
+        every login/refresh and existing access token of that tenant (the tenant
+        status is re-checked on every request). The calling platform
+        administrator may not suspend their OWN tenant: it would revoke their own
+        session and could lock the deployment out of platform management, so that
+        request is a 409 and the tenant is unchanged. The update is audited as
+        platform.tenant.update in the actor's tenant, in the same transaction,
+        with only the target tenant id/slug plus the resulting status/name.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tenantId
+          in: path
+          required: true
+          description: Server-side tenant id (returned by the tenant list/create endpoints); not the slug
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePlatformTenantInput' }
+      responses:
+        '200':
+          description: Updated tenant metadata with fresh counts
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/PlatformTenant' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400':
+          description: Invalid JSON/field, status or empty patch; error.code is invalid_request or validation_failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: Authenticated but not a platform administrator; error.code is forbidden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Refused to suspend the caller's own tenant; error.code is self_suspend_forbidden
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
 components:
   securitySchemes:
     bearerAuth:
@@ -3419,7 +3580,7 @@ components:
     User:
       type: object
       additionalProperties: false
-      required: [id, tenant, username, displayName, role, disabled, createdAt]
+      required: [id, tenant, username, displayName, role, isPlatformAdmin, disabled, createdAt]
       properties:
         id: { type: string }
         tenant: { $ref: '#/components/schemas/Tenant' }
@@ -3428,6 +3589,16 @@ components:
           type: string
           description: Valid UTF-8, at most 256 bytes
         role: { type: string, enum: [admin, member, viewer] }
+        isPlatformAdmin:
+          type: boolean
+          description: |
+            True only for accounts holding the deployment-wide
+            platform-administration capability (AEGIS_BOOTSTRAP_PLATFORM_ADMIN
+            or cmd/tenant promote-platform/demote-platform). It is read from the
+            database on every request instead of being carried by the JWT, so a
+            change applies immediately. It unlocks /api/v1/platform/tenants and
+            never widens tenant-scoped access: the tenant role still bounds
+            every other resource.
         disabled:
           type: boolean
           description: Disabled accounts cannot log in and have no active sessions
@@ -3573,6 +3744,80 @@ components:
         total: { type: integer, minimum: 0 }
         limit: { type: integer, minimum: 1, maximum: 100 }
         offset: { type: integer, minimum: 0 }
+    PlatformTenant:
+      type: object
+      additionalProperties: false
+      required: [id, slug, name, status, userCount, projectCount, createdAt, updatedAt]
+      properties:
+        id: { type: string, description: Server-side tenant id, stable across slug renames }
+        slug:
+          type: string
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$'
+          description: Workspace slug; also the value used by /t/{slug} deep links and login tenantSlug
+        name: { type: string, minLength: 1, maxLength: 64, description: Tenant display name, 1-64 UTF-8 bytes on one line }
+        status: { type: string, enum: [active, suspended] }
+        userCount: { type: integer, minimum: 0, description: Number of accounts owned by this tenant }
+        projectCount: { type: integer, minimum: 0, description: Number of projects owned by this tenant }
+        createdAt: { type: integer, format: int64, description: Unix seconds }
+        updatedAt: { type: integer, format: int64, description: Unix seconds }
+    PlatformTenantPage:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PlatformTenant' }
+        total: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 100 }
+        offset: { type: integer, minimum: 0 }
+    CreatePlatformTenantInput:
+      type: object
+      additionalProperties: false
+      required: [slug, name, adminEmail, adminPassword]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 32
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$'
+          description: 1-32 lowercase ASCII letters, digits and inner hyphens; unique across the deployment
+        name: { type: string, minLength: 1, maxLength: 64, description: Tenant display name, 1-64 UTF-8 bytes on one line }
+        adminEmail:
+          type: string
+          format: email
+          minLength: 3
+          maxLength: 320
+          description: Initial tenant administrator email; unique within the new tenant
+        adminPassword:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 12
+          maxLength: 72
+          description: Initial tenant administrator password, 12-72 UTF-8 bytes; never returned
+    UpdatePlatformTenantInput:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 64, description: Tenant display name, 1-64 UTF-8 bytes on one line }
+        status: { type: string, enum: [active, suspended] }
+    PlatformAdminSummary:
+      type: object
+      additionalProperties: false
+      required: [id, username, email]
+      properties:
+        id: { type: string, description: Account id of the initial tenant administrator }
+        username: { $ref: '#/components/schemas/Username' }
+        email: { type: string, description: Account email; the password is never returned }
+    PlatformCreatedTenant:
+      type: object
+      additionalProperties: false
+      required: [tenant, admin]
+      properties:
+        tenant: { $ref: '#/components/schemas/PlatformTenant' }
+        admin: { $ref: '#/components/schemas/PlatformAdminSummary' }
     Project:
       type: object
       additionalProperties: false

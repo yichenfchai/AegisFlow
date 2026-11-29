@@ -139,6 +139,17 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
               <Icon name="shield_lock" size={14} />
               账号安全
             </Link>
+            {user?.isPlatformAdmin && (
+              <Link
+                role="menuitem"
+                to="/platform/tenants"
+                onClick={() => setMenuOpen(false)}
+                className="flex items-center gap-space-sm px-space-md py-space-sm rounded text-body-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+              >
+                <Icon name="apartment" size={14} />
+                平台控制台
+              </Link>
+            )}
             <button
               type="button"
               role="menuitem"

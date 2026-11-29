@@ -21,6 +21,12 @@ export interface SessionUser {
   username: string
   displayName: string
   role: 'admin' | 'member' | 'viewer'
+  /**
+   * 部署级平台管理员能力（批次 G2）：与租户内角色正交，由服务端每次请求从数据库
+   * 读取（JWT 不携带），因此提升/解除后立即生效。仅用于显示「平台控制台」入口与
+   * 通过路由守卫；真正的授权仍由服务端 `/api/v1/platform/*` 校验。
+   */
+  isPlatformAdmin: boolean
   tenant: TenantInfo
 }
 export interface AuthSession {

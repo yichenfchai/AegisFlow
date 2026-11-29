@@ -177,7 +177,7 @@ func (s *Service) LoginLDAP(ctx context.Context, tenantSlug, username, password,
 // client must then send a tenant slug, exactly like a password login). The email
 // predicate is skipped when the directory returned no usable email.
 func (s *Service) findLDAPLocalUser(ctx context.Context, tenantSlug, username, email string) (*User, error) {
-	const columns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.disabled,u.created_at,t.slug,t.name`
+	const columns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.is_platform_admin,u.disabled,u.created_at,t.slug,t.name`
 	query := `SELECT ` + columns + ` FROM auth_users u JOIN tenants t ON t.id=u.tenant_id
 		WHERE lower(u.username)=lower($1) OR ($2<>'' AND lower(u.email)=lower($2))
 		ORDER BY u.tenant_id,u.id LIMIT 2`
@@ -198,7 +198,7 @@ func (s *Service) findLDAPLocalUser(ctx context.Context, tenantSlug, username, e
 		var user User
 		var tenantSlug, tenantName string
 		var disabled int
-		if err = rows.Scan(&user.TenantID, &user.ID, &user.Username, &user.DisplayName, &user.Role, &disabled, &user.CreatedAt, &tenantSlug, &tenantName); err != nil {
+		if err = rows.Scan(&user.TenantID, &user.ID, &user.Username, &user.DisplayName, &user.Role, &user.IsPlatformAdmin, &disabled, &user.CreatedAt, &tenantSlug, &tenantName); err != nil {
 			return nil, err
 		}
 		user.Disabled = disabled != 0

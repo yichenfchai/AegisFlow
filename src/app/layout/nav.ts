@@ -5,6 +5,8 @@ export interface NavItem {
   badge?: number
   /** Admin-only pages are hidden from member/viewer sidebars; the route guard and the API still enforce the role. */
   adminOnly?: boolean
+  /** Platform-administrator pages are hidden unless user.isPlatformAdmin; the route guard and the API still enforce it. */
+  platformAdminOnly?: boolean
 }
 
 export interface NavGroup {
@@ -43,6 +45,14 @@ export const NAV_GROUPS: NavGroup[] = [
       { label: '自动化审计', to: '/audit', icon: 'policy' },
       { label: '自动化策略', to: '/policies', icon: 'rule' },
       { label: '密钥管理', to: '/keys', icon: 'key', adminOnly: true },
+    ],
+  },
+  {
+    // 平台控制台（批次 G2）：部署级租户管理，与租户内角色无关，仅平台管理员
+    // （user.isPlatformAdmin）可见；路由守卫与服务端 403 仍会再次校验。
+    title: '平台',
+    items: [
+      { label: '平台控制台', to: '/platform/tenants', icon: 'apartment', platformAdminOnly: true },
     ],
   },
 ]

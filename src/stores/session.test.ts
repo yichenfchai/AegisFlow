@@ -11,6 +11,7 @@ interface TestUser {
   username: string
   displayName: string
   role: 'admin' | 'member' | 'viewer'
+  isPlatformAdmin: boolean
   tenant: { id: string; slug: string; name: string }
 }
 
@@ -19,6 +20,7 @@ const user: TestUser = {
   username: 'admin',
   displayName: 'Admin',
   role: 'admin',
+  isPlatformAdmin: true,
   tenant: { id: 'tenant_default_0000000000000001', slug: 'default', name: 'Default' },
 }
 const sessionPayload = { user, accessToken: 'at-1', expiresIn: 900 }
@@ -83,7 +85,18 @@ describe('session store', () => {
     expect(state.user?.username).toBe('admin')
     // The tenant metadata returned by login is kept for the app shell.
     expect(state.user?.tenant).toEqual({ id: 'tenant_default_0000000000000001', slug: 'default', name: 'Default' })
+    // The deployment-level platform capability is kept with the session user.
+    expect(state.user?.isPlatformAdmin).toBe(true)
     expect(posted).toEqual([{ type: 'changed' }])
+  })
+
+  it('login stores a non-platform administrator flag as returned by the server', async () => {
+    const { useSession } = await freshStore()
+    const plainAdmin = { ...user, isPlatformAdmin: false }
+    fetchMock = (url) =>
+      url.includes('/auth/login') ? jsonResponse(200, { user: plainAdmin, accessToken: 'at-1', expiresIn: 900 }) : jsonResponse(404, null)
+    await useSession.getState().login('admin', 'pw', true)
+    expect(useSession.getState().user?.isPlatformAdmin).toBe(false)
   })
 
   it('login sends tenantSlug only when a workspace was resolved', async () => {

@@ -99,6 +99,13 @@ type User struct {
 	DisplayName string `json:"displayName"`
 	// Role is the tenant-scoped role. It bounds what the actor may see and do.
 	Role string `json:"role"`
+	// IsPlatformAdmin is the deployment-wide platform-administration capability
+	// (batch G2). It is orthogonal to the tenant role and is read from the
+	// database on every request instead of being carried by the JWT, so a
+	// promotion/demotion applies without waiting for the access token to expire.
+	// It never widens a tenant-scoped resource; it only unlocks the
+	// /api/v1/platform/* tenant-management surface.
+	IsPlatformAdmin bool `json:"isPlatformAdmin"`
 	// Disabled accounts cannot log in and have no active sessions.
 	Disabled bool `json:"disabled"`
 	// Zero means unknown for rows created before the timestamp migration.
@@ -252,8 +259,21 @@ func validateUser(username, password, displayName, role string) error {
 
 // Bootstrap atomically creates the first user only; existing installations are
 // unchanged. The administrator is created inside the deployment's default
-// tenant, because no other tenant can exist in phase F1.
+// tenant, because no other tenant can exist in phase F1. Platform administration
+// is deliberately not implied: a deployment that wants the first administrator
+// to become a platform administrator must opt in through
+// BootstrapWithPlatformAdmin, and only the insert path honours it (an existing
+// administrator is never promoted implicitly).
 func (s *Service) Bootstrap(ctx context.Context, username, password string) error {
+	return s.BootstrapWithPlatformAdmin(ctx, username, password, false)
+}
+
+// BootstrapWithPlatformAdmin is Bootstrap with the optional platform-admin
+// capability for the first administrator (AEGIS_BOOTSTRAP_PLATFORM_ADMIN). The
+// flag only applies when Bootstrap actually inserts the first account: when an
+// account already exists the statement inserts nothing and the existing
+// administrator keeps its stored flag.
+func (s *Service) BootstrapWithPlatformAdmin(ctx context.Context, username, password string, platformAdmin bool) error {
 	if err := s.valid(); err != nil {
 		return err
 	}
@@ -280,9 +300,9 @@ func (s *Service) Bootstrap(ctx context.Context, username, password string) erro
 	if err != nil {
 		return fmt.Errorf("bootstrap: default tenant %q is unavailable (run migrations and startup tenant check first): %w", s.tenantSlug(), err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO auth_users(id,tenant_id,username,password_hash,display_name,role,disabled,created_at)
-	 SELECT $1,$2,$3,$4,$5,'admin',0,$6 WHERE NOT EXISTS(SELECT 1 FROM auth_users)`,
-		id, tenant.ID, username, string(hash), username, time.Now().Unix())
+	_, err = tx.ExecContext(ctx, `INSERT INTO auth_users(id,tenant_id,username,password_hash,display_name,role,is_platform_admin,disabled,created_at)
+	 SELECT $1,$2,$3,$4,$5,'admin',$6,0,$7 WHERE NOT EXISTS(SELECT 1 FROM auth_users)`,
+		id, tenant.ID, username, string(hash), username, platformAdmin, time.Now().Unix())
 	if err != nil {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
@@ -296,7 +316,7 @@ func (s *Service) CreateUser(ctx context.Context, actor Actor, username, passwor
 	if err != nil {
 		return nil, err
 	}
-	return s.createUserInTenant(ctx, actor, tenantID, username, password, displayName, role)
+	return s.createUserInTenant(ctx, actor, tenantID, username, password, displayName, role, "")
 }
 
 // ProvisionCLIUser creates one account in an explicit tenant for the tenant
@@ -305,17 +325,21 @@ func (s *Service) CreateUser(ctx context.Context, actor Actor, username, passwor
 // HTTP path would reject. The command has no session, so the audit row is
 // attributed to the synthetic "tenant-cli" system actor; only the username is
 // recorded (never the password) and the owning tenant is the target tenant.
-func (s *Service) ProvisionCLIUser(ctx context.Context, tenantID, username, password, displayName, role string) (*User, error) {
+// email is stored for account linkage (the platform-administrator CLI resolves
+// accounts by email, and OIDC/LDAP can link the same address); it is never
+// exposed by the user JSON.
+func (s *Service) ProvisionCLIUser(ctx context.Context, tenantID, username, password, displayName, role, email string) (*User, error) {
 	if err := requireTenantID(tenantID); err != nil {
 		return nil, err
 	}
-	return s.createUserInTenant(ctx, Actor{TenantID: tenantID, Username: "tenant-cli", Role: "admin"}, tenantID, username, password, displayName, role)
+	return s.createUserInTenant(ctx, Actor{TenantID: tenantID, Username: "tenant-cli", Role: "admin"}, tenantID, username, password, displayName, role, email)
 }
 
 // createUserInTenant is the one account-creation path for both the HTTP admin
 // API and the tenant CLI: the same validation, hashing, per-tenant unique index
-// and same-transaction audit row. tenantID is always server-derived.
-func (s *Service) createUserInTenant(ctx context.Context, actor Actor, tenantID, username, password, displayName, role string) (*User, error) {
+// and same-transaction audit row. tenantID is always server-derived; email is
+// either empty (HTTP account creation) or a validated linkage address (CLI).
+func (s *Service) createUserInTenant(ctx context.Context, actor Actor, tenantID, username, password, displayName, role, email string) (*User, error) {
 	if err := s.valid(); err != nil {
 		return nil, err
 	}
@@ -324,6 +348,13 @@ func (s *Service) createUserInTenant(ctx context.Context, actor Actor, tenantID,
 	}
 	if err := validateUser(username, password, displayName, role); err != nil {
 		return nil, err
+	}
+	if email != "" {
+		normalized, err := NormalizeEmail(email)
+		if err != nil {
+			return nil, err
+		}
+		email = normalized
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -339,9 +370,36 @@ func (s *Service) createUserInTenant(ctx context.Context, actor Actor, tenantID,
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `INSERT INTO auth_users(id,tenant_id,username,password_hash,display_name,role,disabled,created_at)
-	 VALUES($1,$2,$3,$4,$5,$6,0,$7) ON CONFLICT (tenant_id, lower(username)) DO NOTHING`,
-		id, tenantID, username, string(hash), displayName, role, now)
+	insert := func(linkEmail string) (sql.Result, error) {
+		return tx.ExecContext(ctx, `INSERT INTO auth_users(id,tenant_id,username,password_hash,display_name,role,disabled,created_at,email)
+	 VALUES($1,$2,$3,$4,$5,$6,0,$7,$8) ON CONFLICT (tenant_id, lower(username)) DO NOTHING`,
+			id, tenantID, username, string(hash), displayName, role, now, linkEmail)
+	}
+	// Email is an identity-linkage key: only one account per tenant can be linked
+	// to one address. The CLI intentionally allows several admins with the same
+	// email (it suffixes the derived username), so a duplicate email account is
+	// still created, just without the linkage address. A savepoint lets the
+	// failed insert be retried inside the same transaction; no existing account's
+	// email is modified.
+	savepoint := ""
+	if email != "" {
+		savepoint = "auth_users_email_link"
+		if _, err = tx.ExecContext(ctx, `SAVEPOINT `+savepoint); err != nil {
+			return nil, err
+		}
+	}
+	result, err := insert(email)
+	if err != nil && savepoint != "" && isEmailUniqueViolation(err) {
+		if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT `+savepoint); rollbackErr != nil {
+			return nil, err
+		}
+		result, err = insert("")
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT `+savepoint)
+		}
+	} else if err == nil && savepoint != "" {
+		_, err = tx.ExecContext(ctx, `RELEASE SAVEPOINT `+savepoint)
+	}
 	if err != nil {
 		if isForeignKeyViolation(err) {
 			return nil, fmt.Errorf("%w: tenant", ErrNotFound)
@@ -376,10 +434,18 @@ func isForeignKeyViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
 }
 
+// isEmailUniqueViolation reports the per-tenant case-insensitive email index
+// conflict, which callers treat as "this address is already linked to another
+// local account in the tenant" rather than a hard failure.
+func isEmailUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "auth_users_tenant_email_lower_idx"
+}
+
 func scanUser(row interface{ Scan(dest ...any) error }) (*User, error) {
 	var u User
 	var disabled int
-	if err := row.Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &disabled, &u.CreatedAt); err != nil {
+	if err := row.Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &u.IsPlatformAdmin, &disabled, &u.CreatedAt); err != nil {
 		return nil, err
 	}
 	u.Disabled = disabled != 0
@@ -403,11 +469,11 @@ func loadTenantInfo(ctx context.Context, q tenants.Querier, tenantID string) (*T
 	return tenantInfoOf(tenant.ID, tenant.Slug, tenant.Name), nil
 }
 
-const userColumns = `tenant_id,id,username,display_name,role,disabled,created_at`
+const userColumns = `tenant_id,id,username,display_name,role,is_platform_admin,disabled,created_at`
 
 // qualifiedUserColumns is userColumns for queries that join auth_users with
 // another table; every column is qualified so shared names (id) stay unambiguous.
-const qualifiedUserColumns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.disabled,u.created_at`
+const qualifiedUserColumns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.is_platform_admin,u.disabled,u.created_at`
 
 // ListUsers returns the users of one tenant. It exists for non-HTTP callers;
 // the admin HTTP route uses ListUsersPage.
@@ -487,13 +553,13 @@ type loginCandidate struct {
 //     ErrUnauthorized, more than one is ErrTenantRequired (the caller must pick
 //     the workspace), one match logs in.
 func (s *Service) lookupLoginUser(ctx context.Context, tenantSlug, username string) (*loginCandidate, error) {
-	const columns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.password_hash,u.disabled,u.created_at,t.slug,t.name,t.status`
+	const columns = `u.tenant_id,u.id,u.username,u.display_name,u.role,u.is_platform_admin,u.password_hash,u.disabled,u.created_at,t.slug,t.name,t.status`
 	if tenantSlug != "" {
 		var c loginCandidate
 		err := s.db.QueryRowContext(ctx, `SELECT `+columns+` FROM auth_users u
 			JOIN tenants t ON t.id=u.tenant_id
 			WHERE t.slug=$1 AND lower(u.username)=lower($2)`, tenantSlug, username).
-			Scan(&c.user.TenantID, &c.user.ID, &c.user.Username, &c.user.DisplayName, &c.user.Role, &c.hash, &c.disabled, &c.user.CreatedAt, &c.tenantSlug, &c.tenantName, &c.tenantStatus)
+			Scan(&c.user.TenantID, &c.user.ID, &c.user.Username, &c.user.DisplayName, &c.user.Role, &c.user.IsPlatformAdmin, &c.hash, &c.disabled, &c.user.CreatedAt, &c.tenantSlug, &c.tenantName, &c.tenantStatus)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrUnauthorized
 		}
@@ -513,7 +579,7 @@ func (s *Service) lookupLoginUser(ctx context.Context, tenantSlug, username stri
 	var candidates []loginCandidate
 	for rows.Next() {
 		var c loginCandidate
-		if err = rows.Scan(&c.user.TenantID, &c.user.ID, &c.user.Username, &c.user.DisplayName, &c.user.Role, &c.hash, &c.disabled, &c.user.CreatedAt, &c.tenantSlug, &c.tenantName, &c.tenantStatus); err != nil {
+		if err = rows.Scan(&c.user.TenantID, &c.user.ID, &c.user.Username, &c.user.DisplayName, &c.user.Role, &c.user.IsPlatformAdmin, &c.hash, &c.disabled, &c.user.CreatedAt, &c.tenantSlug, &c.tenantName, &c.tenantStatus); err != nil {
 			return nil, err
 		}
 		c.user.Tenant = tenantInfoOf(c.user.TenantID, c.tenantSlug, c.tenantName)
@@ -686,9 +752,9 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (*Tokens, er
 	var expires int64
 	var revoked, remember, consumed, disabled int
 	var sessionTenantID, tenantStatus, tenantSlug, tenantName string
-	if err = tx.QueryRowContext(ctx, `SELECT u.tenant_id,u.id,u.username,u.display_name,u.role,u.created_at,s.tenant_id,s.expires_at,s.revoked,s.remember,u.disabled,t.status,t.slug,t.name
+	if err = tx.QueryRowContext(ctx, `SELECT u.tenant_id,u.id,u.username,u.display_name,u.role,u.is_platform_admin,u.created_at,s.tenant_id,s.expires_at,s.revoked,s.remember,u.disabled,t.status,t.slug,t.name
  FROM auth_sessions s JOIN auth_users u ON u.id=s.user_id JOIN tenants t ON t.id=u.tenant_id WHERE s.id=$1`, sid).
-		Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &u.CreatedAt, &sessionTenantID, &expires, &revoked, &remember, &disabled, &tenantStatus, &tenantSlug, &tenantName); err != nil {
+		Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &u.IsPlatformAdmin, &u.CreatedAt, &sessionTenantID, &expires, &revoked, &remember, &disabled, &tenantStatus, &tenantSlug, &tenantName); err != nil {
 		return nil, err
 	}
 	u.Tenant = tenantInfoOf(u.TenantID, tenantSlug, tenantName)
@@ -806,12 +872,12 @@ func (s *Service) InspectToken(ctx context.Context, accessToken string) (*User, 
 	}
 	var u User
 	var tenantSlug, tenantName string
-	err = s.db.QueryRowContext(ctx, `SELECT u.tenant_id,u.id,u.username,u.display_name,u.role,u.created_at,t.slug,t.name FROM auth_sessions s
+	err = s.db.QueryRowContext(ctx, `SELECT u.tenant_id,u.id,u.username,u.display_name,u.role,u.is_platform_admin,u.created_at,t.slug,t.name FROM auth_sessions s
 	 JOIN auth_users u ON u.id=s.user_id JOIN tenants t ON t.id=u.tenant_id
 	 WHERE s.id=$1 AND s.user_id=$2 AND s.tenant_id=$3 AND u.tenant_id=$3
 	   AND t.status='active' AND s.revoked=0 AND s.expires_at>$4 AND u.disabled=0`,
 		claims.SessionID, claims.Subject, claims.TenantID, time.Now().Unix()).
-		Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &u.CreatedAt, &tenantSlug, &tenantName)
+		Scan(&u.TenantID, &u.ID, &u.Username, &u.DisplayName, &u.Role, &u.IsPlatformAdmin, &u.CreatedAt, &tenantSlug, &tenantName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", ErrUnauthorized
 	}

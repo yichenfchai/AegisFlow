@@ -12,6 +12,8 @@
 //	list
 //	disable --tenant <slug>
 //	enable --tenant <slug>
+//	promote-platform --email <email> [--tenant <slug>]
+//	demote-platform --email <email> [--tenant <slug>]
 //
 // Passwords passed as flags are visible in the process list and shell history;
 // prefer letting the command generate one (printed once) or the platform's
@@ -31,7 +33,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -70,6 +71,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runList(args[1:], stdout, stderr)
 	case "disable", "enable":
 		return runSetStatus(args[0], args[1:], stdout, stderr)
+	case "promote-platform", "demote-platform":
+		return runSetPlatformAdmin(args[0], args[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return exitOK
@@ -89,6 +92,16 @@ Usage:
   tenant list
   tenant disable --tenant <slug>
   tenant enable --tenant <slug>
+  tenant promote-platform --email <email> [--tenant <slug>]
+  tenant demote-platform --email <email> [--tenant <slug>]
+
+promote-platform/demote-platform set the deployment-wide platform-administration
+capability on an existing local account (the platform console at
+/api/v1/platform/tenants). The account is located by email; when the email exists
+in more than one tenant the command lists the matching slugs and requires
+--tenant. The tenant role and password are not changed. The change applies to the
+next authenticated request because the flag is read from the database, not the
+JWT. The command output never contains the email or any credential.
 
 The database connection is read from AEGIS_DATABASE_URL, the same setting the
 server uses. The database must already be migrated by the server.
@@ -135,36 +148,10 @@ func openDatabase(ctx context.Context) (*sql.DB, error) {
 	return db, nil
 }
 
-// usernamePattern mirrors auth's username rule; the CLI derives a username from
-// the admin email local part and must produce a value the account API accepts.
-var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$`)
-
-// deriveUsername turns an email local part into a valid username. Invalid
-// characters become separators, a leading separator is dropped and the result is
-// lowercased; an empty or too-short result falls back to "admin".
-func deriveUsername(email string) string {
-	local := email
-	if at := strings.Index(email, "@"); at > 0 {
-		local = email[:at]
-	}
-	var builder strings.Builder
-	for _, r := range strings.ToLower(local) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
-			builder.WriteRune(r)
-		default:
-			builder.WriteByte('-')
-		}
-	}
-	candidate := strings.TrimLeft(builder.String(), ".-_")
-	if len(candidate) > 64 {
-		candidate = candidate[:64]
-	}
-	if !usernamePattern.MatchString(candidate) {
-		return "admin"
-	}
-	return candidate
-}
+// deriveUsername turns an email local part into a valid username. The shared
+// derivation lives in the auth package so the platform tenant-management API
+// creates exactly the same account identity.
+func deriveUsername(email string) string { return auth.UsernameFromEmail(email) }
 
 // generatePassword returns a 24-byte random base64url password (32 characters),
 // well inside the documented 12-72 byte range.
@@ -209,7 +196,7 @@ func provisionAdmin(ctx context.Context, db *sql.DB, tenantID, email, password s
 			username = base + suffix
 			base = strings.TrimSuffix(username, suffix)
 		}
-		user, err := service.ProvisionCLIUser(ctx, tenantID, username, password, email, "admin")
+		user, err := service.ProvisionCLIUser(ctx, tenantID, username, password, email, "admin", email)
 		if err == nil {
 			return user, nil
 		}
@@ -371,9 +358,13 @@ func runList(args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	writer := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(writer, "ID\tSLUG\tNAME\tSTATUS\tUSERS\tCREATED_AT")
+	fmt.Fprintln(writer, "ID\tSLUG\tNAME\tSTATUS\tUSERS\tPLATFORM_ADMIN\tCREATED_AT")
 	for _, item := range list {
-		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\t%s\n", item.ID, item.Slug, item.Name, item.Status, item.UserCount,
+		platformAdmin := "-"
+		if item.PlatformAdmin {
+			platformAdmin = "yes"
+		}
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", item.ID, item.Slug, item.Name, item.Status, item.UserCount, platformAdmin,
 			time.Unix(item.CreatedAt, 0).UTC().Format(time.RFC3339))
 	}
 	if err = writer.Flush(); err != nil {
@@ -420,5 +411,64 @@ func runSetStatus(command string, args []string, stdout, stderr io.Writer) int {
 		return exitError
 	}
 	fmt.Fprintf(stdout, "tenant %s: slug=%s status=%s\n", command, tenant.Slug, tenant.Status)
+	return exitOK
+}
+
+// runSetPlatformAdmin implements promote-platform/demote-platform: it resolves
+// one account by email (inside the named tenant, or across tenants when the
+// email is unique) and sets or clears the deployment-wide platform-administration
+// capability. The command never prints the email, password or any token.
+func runSetPlatformAdmin(command string, args []string, stdout, stderr io.Writer) int {
+	enabled := command == "promote-platform"
+	flags := flag.NewFlagSet("tenant "+command, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	email := flags.String("email", "", "account email")
+	slug := flags.String("tenant", "", "optional tenant slug (required when the email exists in multiple tenants)")
+	if err := flags.Parse(args); err != nil {
+		return exitUsage
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintf(stderr, "tenant %s: unexpected argument %q\n", command, flags.Arg(0))
+		return exitUsage
+	}
+	if *email == "" {
+		fmt.Fprintf(stderr, "tenant %s: --email is required\n", command)
+		return exitUsage
+	}
+	if *slug != "" && !tenants.ValidSlug(*slug) {
+		fmt.Fprintf(stderr, "tenant %s: invalid tenant slug %q\n", command, *slug)
+		return exitUsage
+	}
+	ctx, cancel := commandContext()
+	defer cancel()
+	db, err := openDatabase(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "tenant %s: %v\n", command, err)
+		return exitError
+	}
+	defer db.Close()
+	user, err := auth.NewProvisioner(db).SetPlatformAdminByEmail(ctx, *slug, *email, enabled)
+	if err != nil {
+		var ambiguous *auth.AmbiguousTenantError
+		switch {
+		case errors.As(err, &ambiguous):
+			fmt.Fprintf(stderr, "tenant %s: email exists in multiple tenants; retry with --tenant <slug> (candidates: %s)\n",
+				command, strings.Join(ambiguous.Slugs, ", "))
+		case errors.Is(err, auth.ErrNotFound):
+			if *slug != "" {
+				fmt.Fprintf(stderr, "tenant %s: no account with that email in tenant %q\n", command, *slug)
+			} else {
+				fmt.Fprintf(stderr, "tenant %s: no account with that email\n", command)
+			}
+		case errors.Is(err, auth.ErrValidation):
+			fmt.Fprintf(stderr, "tenant %s: invalid email or tenant: %v\n", command, err)
+			return exitUsage
+		default:
+			fmt.Fprintf(stderr, "tenant %s: %v\n", command, err)
+		}
+		return exitError
+	}
+	fmt.Fprintf(stdout, "platform admin updated: tenant=%s username=%s platformAdmin=%t\n",
+		user.Tenant.Slug, user.Username, user.IsPlatformAdmin)
 	return exitOK
 }

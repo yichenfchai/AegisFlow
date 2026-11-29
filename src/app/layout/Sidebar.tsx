@@ -15,7 +15,7 @@ export function Sidebar() {
             </div>
             <nav className="space-y-0.5">
               {group.items
-                .filter((item) => !item.adminOnly || user?.role === 'admin')
+                .filter((item) => (!item.adminOnly || user?.role === 'admin') && (!item.platformAdminOnly || user?.isPlatformAdmin))
                 .map((item) => (
                   <NavLink
                     key={item.to}

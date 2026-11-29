@@ -27,10 +27,16 @@ type Config struct {
 	AllowedOrigins                                                                                  []string
 	AccessTTL, RefreshTTL, BuildTimeout                                                             time.Duration
 	CookieSecure                                                                                    bool
-	BuildSandbox                                                                                    BuildSandbox
-	BuildImage                                                                                      string
-	BuildCPU, BuildMemory                                                                           string
-	BuildPids                                                                                       int
+	// BootstrapPlatformAdmin grants the deployment-wide platform-administration
+	// capability to the first administrator created by bootstrap
+	// (AEGIS_BOOTSTRAP_PLATFORM_ADMIN, default false). It only applies when
+	// bootstrap actually inserts the first account: an existing administrator is
+	// never promoted implicitly. Requires the bootstrap username/password pair.
+	BootstrapPlatformAdmin bool
+	BuildSandbox           BuildSandbox
+	BuildImage             string
+	BuildCPU, BuildMemory  string
+	BuildPids              int
 	// BuildUser is the dedicated OS account for AEGIS_BUILD_SANDBOX=user.
 	BuildUser string
 	// BuildDisk caps the total size of one build workspace (cloned repo plus
@@ -288,6 +294,18 @@ func Load() (Config, error) {
 	}
 	if (c.BootstrapUsername == "") != (c.BootstrapPassword == "") {
 		return c, errors.New("both bootstrap username and password must be configured together")
+	}
+	// The platform-administrator capability is an opt-in of the bootstrap path
+	// only. A flag without bootstrap credentials could never take effect (and
+	// would silently leave the deployment without a platform administrator), so
+	// it fails closed instead of being ignored.
+	platformAdmin, parseErr := parseBool("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", false)
+	if parseErr != nil {
+		return c, parseErr
+	}
+	c.BootstrapPlatformAdmin = platformAdmin
+	if c.BootstrapPlatformAdmin && c.BootstrapUsername == "" {
+		return c, errors.New("AEGIS_BOOTSTRAP_PLATFORM_ADMIN=true requires AEGIS_BOOTSTRAP_USERNAME and AEGIS_BOOTSTRAP_PASSWORD")
 	}
 	// Deliberately accept only the explicit boolean spellings, not proxy headers
 	// or a guessed environment. Local HTTP defaults false; production must set true.
