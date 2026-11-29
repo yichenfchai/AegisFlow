@@ -108,8 +108,12 @@ type Options struct {
 	GroupAttribute string
 	Label          string
 	Timeout        time.Duration
-	// TLSConfig overrides the client TLS configuration. Production leaves it
-	// nil, which means the system roots and TLS 1.2+; tests use it to trust a
+	// TLSConfig overrides the client TLS configuration used for LDAPS and
+	// StartTLS. cmd/server passes the deployment-wide outbound TLS configuration
+	// built from AEGIS_TLS_* (custom CA bundle, minimum version, explicit
+	// insecure override), so a private CA configured once applies to LDAP as
+	// well; nil means the system roots and TLS 1.2 as the floor. The server name
+	// is always the configured host, and tests use this seam to trust a
 	// throwaway certificate for a loopback directory.
 	TLSConfig *tls.Config
 	// Logger receives sanitized operational warnings; nil uses slog.Default().
@@ -397,9 +401,12 @@ func (c *Client) logInvalidEntry(attribute string) {
 	c.logger.Warn("ldap entry attribute is unusable", "attribute", attribute)
 }
 
-// tlsConfig builds the client TLS configuration. The override exists for tests
-// only; production uses the system roots with TLS 1.2 as the floor. The server
-// name is always the configured host so certificate validation is host-bound.
+// tlsConfig builds the client TLS configuration for one connection. It clones
+// the injected deployment-wide configuration (custom CA, minimum version and
+// the explicit insecure override from AEGIS_TLS_*), then pins the server name
+// to the configured host so certificate validation is host-bound. Without an
+// injected configuration it keeps the previous production defaults: system
+// roots with TLS 1.2 as the floor.
 func (c *Client) tlsConfig() *tls.Config {
 	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: c.host}
 	if c.options.TLSConfig != nil {

@@ -46,6 +46,17 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Outbound TLS (phase G3) is built once by config.Load and shared read-only
+	// below by every outbound client: deployment probe/deploy, approval and
+	// review webhooks, OIDC discovery/JWKS/token and LDAP LDAPS/StartTLS. A bad
+	// CA bundle fails startup there; the explicit insecure override is loudly
+	// warned here because it disables the only protection against a MITM.
+	if cfg.TLS.CAFile != "" {
+		logger.Info("outbound TLS trusts a custom CA bundle", "minVersion", cfg.TLS.MinVersion)
+	}
+	if cfg.TLS.InsecureSkipVerify {
+		logger.Warn("outbound TLS certificate verification is disabled (AEGIS_TLS_INSECURE_SKIP_VERIFY); this is a debugging fallback and must not be used in production", "minVersion", cfg.TLS.MinVersion)
+	}
 	switch cfg.BuildSandbox {
 	case config.BuildSandboxNone:
 		// Not an error: the controlled execution environment is not enabled.
@@ -143,6 +154,7 @@ func run(logger *slog.Logger) error {
 			DisplayNameAttribute: cfg.LDAP.DisplayNameAttribute,
 			Label:                cfg.LDAP.Label,
 			Timeout:              cfg.LDAP.Timeout,
+			TLSConfig:            cfg.TLS.ClientConfig,
 			Logger:               logger,
 		}
 		// Only a deployment that enables group→role mapping reads the group
@@ -190,6 +202,7 @@ func run(logger *slog.Logger) error {
 		WebhookURL:     cfg.ApprovalWebhookURL,
 		WebhookSecret:  cfg.ApprovalWebhookSecret,
 		WebhookTimeout: cfg.ApprovalWebhookTimeout,
+		TLSConfig:      cfg.TLS.ClientConfig,
 	})
 	// Scan results and defense events are external evidence: the services only
 	// store and serve rows, while the HTTP layer authenticates the signed ingest
@@ -225,6 +238,7 @@ func run(logger *slog.Logger) error {
 			AutoProvision:    cfg.OIDC.AutoProvision,
 			Label:            cfg.OIDC.Label,
 			DiscoveryTimeout: cfg.OIDC.DiscoveryTimeout,
+			TLSConfig:        cfg.TLS.ClientConfig,
 			Logger:           logger,
 		})
 		if err != nil {
@@ -254,6 +268,9 @@ func run(logger *slog.Logger) error {
 		// The per-project automation policy composes on top of the environment
 		// gate; projects without a stored policy stay exactly as before.
 		PolicyGate: policyStore,
+		// The same outbound TLS configuration covers target probes/deploys and
+		// the approval webhook, so a private CA is trusted consistently.
+		TLSConfig: cfg.TLS.ClientConfig,
 	})
 	// Metrics are opt-in and live on their own listener: the public API origin
 	// must not expose deployment-wide counters, and scraping needs no session.

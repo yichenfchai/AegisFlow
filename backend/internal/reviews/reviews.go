@@ -12,6 +12,7 @@ package reviews
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -127,6 +128,12 @@ type Options struct {
 	WebhookSecret []byte
 	// WebhookTimeout bounds one delivery; zero means 5s.
 	WebhookTimeout time.Duration
+	// TLSConfig is the deployment-wide outbound TLS configuration shared with
+	// the approval channel (custom CA bundle, minimum protocol version and the
+	// explicit insecure override). Nil keeps Go's defaults: system roots and
+	// certificate verification. cmd/server passes the configuration built once
+	// at startup from AEGIS_TLS_*.
+	TLSConfig *tls.Config
 }
 
 type Service struct {
@@ -163,7 +170,8 @@ func New(db *sql.DB, registry *projects.Service, options ...Options) *Service {
 		claimLease = minNotificationClaimLease
 	}
 	webhookClient := &http.Client{
-		Timeout: webhookTimeout,
+		Timeout:   webhookTimeout,
+		Transport: webhookTransport(opts.TLSConfig),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			// A redirect could post the signed body to an unintended host;
 			// treat it as a delivery failure instead of following it.

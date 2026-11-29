@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rsa"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -79,7 +80,8 @@ func newProvider(ctx context.Context, options Options) (*Provider, error) {
 	client := options.HTTPClient
 	if client == nil {
 		client = &http.Client{
-			Timeout: options.DiscoveryTimeout,
+			Timeout:   options.DiscoveryTimeout,
+			Transport: providerTransport(options.TLSConfig),
 			// Never follow redirects on provider calls: discovery/JWKS/token
 			// endpoints are exact configured resources, and following a 3xx
 			// could downgrade to a host the operator did not approve.
@@ -139,6 +141,19 @@ func (p *Provider) discover(ctx context.Context) error {
 	p.tokenURL = document.TokenEndpoint
 	p.jwksURL = document.JWKSURI
 	return nil
+}
+
+// providerTransport returns the HTTP transport for the default provider client.
+// It preserves http.DefaultTransport settings (proxy environment, timeouts,
+// HTTP/2) and applies the shared outbound TLS configuration; nil leaves the
+// default transport untouched so behavior without AEGIS_TLS_* is unchanged.
+func providerTransport(tlsConfig *tls.Config) http.RoundTripper {
+	if tlsConfig == nil {
+		return nil
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	return transport
 }
 
 // AuthorizationURL builds the authorization request. PKCE S256 and a nonce are

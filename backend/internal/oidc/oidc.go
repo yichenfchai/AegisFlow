@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -104,6 +105,12 @@ type Options struct {
 	// HTTPClient overrides the provider HTTP client (tests); nil builds a
 	// dedicated client with the discovery timeout and no redirect following.
 	HTTPClient *http.Client
+	// TLSConfig is the deployment-wide outbound TLS configuration (custom CA
+	// bundle, minimum protocol version and the explicit insecure override)
+	// applied to the default provider client used for discovery, JWKS and token
+	// requests. Nil keeps Go's defaults: system roots and verification.
+	// cmd/server passes the configuration built once at startup from AEGIS_TLS_*.
+	TLSConfig *tls.Config
 	// Logger receives sanitized operational logs; nil uses slog.Default().
 	Logger *slog.Logger
 	// Now overrides the clock in tests; nil uses time.Now.

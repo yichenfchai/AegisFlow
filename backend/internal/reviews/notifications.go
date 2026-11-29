@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -227,6 +228,19 @@ func (s *Service) postNotification(ctx context.Context, notification pendingNoti
 		return fmt.Errorf("http %d", response.StatusCode)
 	}
 	return nil
+}
+
+// webhookTransport returns the review notification transport. It preserves the
+// http.DefaultTransport settings (proxy environment, timeouts, HTTP/2) and only
+// applies the shared outbound TLS configuration; nil leaves the default
+// transport in place, which keeps the pre-G3 behavior exactly.
+func webhookTransport(tlsConfig *tls.Config) http.RoundTripper {
+	if tlsConfig == nil {
+		return nil
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsConfig
+	return transport
 }
 
 func (s *Service) recordNotificationFailure(ctx context.Context, logger *slog.Logger, notification pendingNotification, deliveryErr error) {
