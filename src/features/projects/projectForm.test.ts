@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_ARTIFACT_PATHS,
   MAX_PROJECT_STAGES,
+  artifactPathError,
+  artifactPathsEqual,
+  projectArtifactPathsError,
   projectFormError,
   projectStagesError,
+  serializeArtifactPaths,
   serializeStages,
   stagesEqual,
   type ProjectFormValues,
@@ -17,6 +22,7 @@ function values(overrides: Partial<ProjectFormValues> = {}): ProjectFormValues {
     defaultBranch: 'main',
     buildCommand: 'echo hello',
     stages: [],
+    artifactPaths: [],
     visibility: 'public',
     ...overrides,
   }
@@ -116,5 +122,61 @@ describe('stagesEqual', () => {
     expect(stagesEqual(stages, [...stages].reverse())).toBe(false)
     expect(stagesEqual(stages, [{ name: 'build', command: 'make' }])).toBe(false)
     expect(stagesEqual([], [])).toBe(true)
+  })
+})
+
+describe('artifactPathError (batch H3)', () => {
+  it('accepts relative globs with *, ? and **', () => {
+    for (const path of ['out/**', 'dist/*.zip', 'logs/app-?.log', 'build/report.txt']) {
+      expect(artifactPathError(path)).toBe('')
+    }
+  })
+
+  it('rejects absolute paths, traversal, backslashes and empty segments', () => {
+    expect(artifactPathError('/abs/**')).toBe('产物路径必须是相对于构建工作目录的相对路径')
+    expect(artifactPathError('C:/build/**')).toBe('产物路径必须是相对于构建工作目录的相对路径')
+    expect(artifactPathError('../outside/**')).toBe("产物路径不能包含 '.' 或 '..' 段")
+    expect(artifactPathError('./out/**')).toBe("产物路径不能包含 '.' 或 '..' 段")
+    expect(artifactPathError('out\\report.txt')).toBe("产物路径使用 '/' 分隔，不能包含反斜杠")
+    expect(artifactPathError('out//report.txt')).toBe('产物路径不能包含空段（连续的 / 或结尾的 /）')
+    expect(artifactPathError('out/')).toBe('产物路径不能包含空段（连续的 / 或结尾的 /）')
+    expect(artifactPathError('out/\u0001bad')).toBe('产物路径不能包含控制字符')
+  })
+
+  it('rejects blank, over-long and malformed glob patterns', () => {
+    expect(artifactPathError('  ')).toBe('产物路径需为 1-256 字节')
+    expect(artifactPathError('x'.repeat(257))).toBe('产物路径需为 1-256 字节')
+    expect(artifactPathError('out/[unclosed')).toBe('产物路径的 glob 语法不完整（[ ] 或 { } 未闭合）')
+    expect(artifactPathError('out/{a,b')).toBe('产物路径的 glob 语法不完整（[ ] 或 { } 未闭合）')
+  })
+})
+
+describe('projectArtifactPathsError and serialization', () => {
+  it('accepts an empty list (no artifact collection)', () => {
+    expect(projectArtifactPathsError([])).toBe('')
+  })
+
+  it('rejects more than the documented maximum', () => {
+    const paths = Array.from({ length: MAX_ARTIFACT_PATHS + 1 }, (_, index) => `dist/${index}/**`)
+    expect(projectArtifactPathsError(paths)).toBe(`构建产物路径最多 ${MAX_ARTIFACT_PATHS} 个`)
+  })
+
+  it('trims and drops blank rows before sending the PATCH payload', () => {
+    expect(serializeArtifactPaths([' out/** ', '  ', 'dist/*.zip'])).toEqual(['out/**', 'dist/*.zip'])
+    expect(JSON.stringify({ artifactPaths: serializeArtifactPaths([' out/** ']) })).toBe(
+      '{"artifactPaths":["out/**"]}',
+    )
+  })
+
+  it('compares order-sensitively for the change-only PATCH', () => {
+    expect(artifactPathsEqual(['out/**'], ['out/**'])).toBe(true)
+    expect(artifactPathsEqual(['out/**', 'dist/**'], ['dist/**', 'out/**'])).toBe(false)
+    expect(artifactPathsEqual([], [])).toBe(true)
+  })
+
+  it('surfaces the first invalid artifact path through projectFormError', () => {
+    expect(projectFormError(values({ artifactPaths: ['out/**', '../escape'] }))).toBe(
+      "产物路径不能包含 '.' 或 '..' 段",
+    )
   })
 })

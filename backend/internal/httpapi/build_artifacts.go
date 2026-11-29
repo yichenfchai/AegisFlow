@@ -1,0 +1,98 @@
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+// listBuildArtifacts returns the collected artifacts of one build, oldest first.
+// Visibility is the build's own project visibility: the service resolves the
+// build through the same predicate as the detail endpoint, so an invisible
+// project and a foreign tenant answer 404 rather than an empty list.
+func (s *Server) listBuildArtifacts(c *gin.Context) {
+	if s.builds == nil {
+		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
+		return
+	}
+	items, err := s.builds.Artifacts(c.Request.Context(), actorFrom(c), c.Param("id"))
+	if err != nil {
+		s.buildError(c, err)
+		return
+	}
+	s.respond(c, 200, gin.H{"items": items})
+}
+
+// downloadBuildArtifact streams one stored artifact with the bearer-authenticated
+// API: Content-Type is always application/octet-stream, the file name is an
+// ASCII-safe base name, ETag is the content SHA-256 and caching is explicitly
+// private/no-store. A row whose file was removed from the storage directory is a
+// 404; when the file exists but its size disagrees with the database row the
+// response uses the actual length and logs a path-free warning.
+func (s *Server) downloadBuildArtifact(c *gin.Context) {
+	if s.builds == nil {
+		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
+		return
+	}
+	buildID := c.Param("id")
+	artifactID := c.Param("artifactId")
+	artifact, file, err := s.builds.OpenArtifact(c.Request.Context(), actorFrom(c), buildID, artifactID)
+	if err != nil {
+		s.buildError(c, err)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		s.logger.ErrorContext(c.Request.Context(), "build artifact stat failed", "requestId", requestID(c), "buildId", buildID, "artifactId", artifactID, "error", err)
+		s.fail(c, 404, "not_found", "resource not found")
+		return
+	}
+	length := info.Size()
+	if artifact.Size != length {
+		// The database row is the reporting source of truth, but the stored file
+		// is what gets served: report a mismatch without leaking the path.
+		s.logger.WarnContext(c.Request.Context(), "build artifact size mismatch; serving the file's actual length",
+			"requestId", requestID(c), "buildId", buildID, "artifactId", artifactID,
+			"recordedSize", artifact.Size, "actualSize", length)
+	}
+	// A large download may outlive the server's global WriteTimeout; the same
+	// explicit-clearing used by the SSE stream keeps the copy from being cut off.
+	controller := http.NewResponseController(c.Writer)
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.fail(c, 500, "internal_error", "streaming unavailable")
+		return
+	}
+	c.Header("Content-Type", "application/octet-stream")
+	c.Header("Content-Disposition", `attachment; filename="`+artifactDownloadFilename(artifact.Name)+`"`)
+	c.Header("ETag", `"`+artifact.SHA256+`"`)
+	c.Header("Cache-Control", "private, no-store")
+	c.DataFromReader(http.StatusOK, length, "application/octet-stream", file, nil)
+}
+
+// artifactDownloadFilename renders the ASCII-safe Content-Disposition file name.
+// Quotes, backslashes, path separators and non-printable/non-ASCII runes become
+// '_' so the header can never be injected into (or split by) a hostile file
+// name; a name that is empty after sanitizing falls back to "artifact".
+func artifactDownloadFilename(name string) string {
+	var builder strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 0x20 && r < 0x7f && r != '"' && r != '\\' && r != '/' && r != ';':
+			builder.WriteRune(r)
+		default:
+			builder.WriteByte('_')
+		}
+	}
+	result := strings.TrimSpace(builder.String())
+	if result == "" || result == "." || result == ".." {
+		result = "artifact"
+	}
+	if len(result) > 100 {
+		result = result[:100]
+	}
+	return result
+}

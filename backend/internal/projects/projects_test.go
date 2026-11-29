@@ -700,3 +700,156 @@ func TestBuildStagesValidationAndLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// TestProjectArtifactPaths covers the batch H3 project-side artifact
+// configuration: the storage-disabled rejection, relative-glob field bounds,
+// create/update replacement semantics, ordered reads (including list pages),
+// the empty list meaning "collect nothing", archived read-only behavior and that
+// the rendered globs never reach the audit detail.
+func TestProjectArtifactPaths(t *testing.T) {
+	s, db := testService(t)
+	ctx := context.Background()
+
+	// Without configured artifact storage the feature stays closed: a non-empty
+	// list is rejected with the dedicated error, an empty list is accepted (a
+	// project can exist before the operator enables storage).
+	if _, err := s.Create(ctx, testActor, Input{Name: "disabled-artifacts", ArtifactPaths: []string{"out/**"}}); !errors.Is(err, ErrArtifactPathsDisabled) {
+		t.Fatalf("artifact paths without storage error = %v", err)
+	}
+	plain, err := s.Create(ctx, testActor, Input{Name: "plain-artifacts"})
+	if err != nil || plain.ArtifactPaths == nil || len(plain.ArtifactPaths) != 0 {
+		t.Fatalf("project without artifact paths = %+v err=%v", plain.ArtifactPaths, err)
+	}
+
+	// From here on storage is enabled for the service.
+	enabled := New(db).WithArtifactPathsEnabled(true)
+	invalid := [][]string{
+		{""},
+		{"   "},
+		{strings.Repeat("x", maxArtifactPathBytes+1)},
+		{"/abs/path/**"},
+		{"C:/build/**"},
+		{"../outside/**"},
+		{"out/../../outside/**"},
+		{"./out/**"},
+		{"out//report.txt"},
+		{"out/"},
+		{"out\\report.txt"},
+		{"out/\x01bad/**"},
+		{"out/[unclosed"},
+	}
+	for i, paths := range invalid {
+		if _, err := enabled.Create(ctx, testActor, Input{Name: fmt.Sprintf("invalid-artifact-%d", i), ArtifactPaths: paths}); !errors.Is(err, ErrValidation) {
+			t.Fatalf("Create with invalid artifactPaths[%d] error = %v", i, err)
+		}
+	}
+	tooMany := make([]string, maxProjectArtifactPaths+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("dist/%d/**", i)
+	}
+	if _, err := enabled.Create(ctx, testActor, Input{Name: "too-many-artifacts", ArtifactPaths: tooMany}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("11 artifact paths error = %v", err)
+	}
+
+	// Valid globs are trimmed and stored in position order; the response always
+	// carries an array.
+	project, err := enabled.Create(ctx, testActor, Input{Name: "artifact-project", ArtifactPaths: []string{" out/** ", "dist/*.zip", "**/*.log"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPaths := []string{"out/**", "dist/*.zip", "**/*.log"}
+	if len(project.ArtifactPaths) != len(wantPaths) {
+		t.Fatalf("created artifactPaths = %+v", project.ArtifactPaths)
+	}
+	for i, want := range wantPaths {
+		if project.ArtifactPaths[i] != want {
+			t.Fatalf("created artifactPaths[%d] = %q, want %q", i, project.ArtifactPaths[i], want)
+		}
+	}
+	got, err := enabled.Get(ctx, testActor, project.ID)
+	if err != nil || len(got.ArtifactPaths) != 3 || got.ArtifactPaths[2] != "**/*.log" {
+		t.Fatalf("Get artifactPaths = %+v err=%v", got.ArtifactPaths, err)
+	}
+	workerPaths, err := enabled.ArtifactPaths(ctx, project.ID)
+	if err != nil || len(workerPaths) != 3 || workerPaths[0] != "out/**" || workerPaths[2] != "**/*.log" {
+		t.Fatalf("worker artifactPaths = %+v err=%v", workerPaths, err)
+	}
+	list, _, err := enabled.List(ctx, testActor, "", 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range list {
+		if item.ID == project.ID {
+			found = len(item.ArtifactPaths) == 3 && item.ArtifactPaths[0] == "out/**"
+		}
+	}
+	if !found {
+		t.Fatalf("list did not return the project's artifact paths: %+v", list)
+	}
+
+	// A patch replaces the whole ordered list; a subsequent failed validation
+	// leaves the stored list untouched.
+	replaced := []string{"build/report.txt", "logs/**"}
+	updated, err := enabled.Update(ctx, testActor, project.ID, Patch{ArtifactPaths: &replaced})
+	if err != nil || len(updated.ArtifactPaths) != 2 || updated.ArtifactPaths[0] != "build/report.txt" {
+		t.Fatalf("artifact path replacement = %+v err=%v", updated.ArtifactPaths, err)
+	}
+	reloaded, err := enabled.Get(ctx, testActor, project.ID)
+	if err != nil || len(reloaded.ArtifactPaths) != 2 || reloaded.ArtifactPaths[1] != "logs/**" {
+		t.Fatalf("reloaded artifact paths = %+v err=%v", reloaded.ArtifactPaths, err)
+	}
+	bad := []string{"../escape"}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{ArtifactPaths: &bad}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("invalid artifact path update error = %v", err)
+	}
+	if reloaded, err = enabled.Get(ctx, testActor, project.ID); err != nil || len(reloaded.ArtifactPaths) != 2 {
+		t.Fatalf("failed update changed artifact paths: %+v err=%v", reloaded.ArtifactPaths, err)
+	}
+	// A non-nil pointer to an empty list clears the configuration.
+	emptyPaths := []string{}
+	cleared, err := enabled.Update(ctx, testActor, project.ID, Patch{ArtifactPaths: &emptyPaths})
+	if err != nil || len(cleared.ArtifactPaths) != 0 || cleared.ArtifactPaths == nil {
+		t.Fatalf("clear artifact paths = %+v err=%v", cleared.ArtifactPaths, err)
+	}
+
+	// Archived projects are read-only for artifact edits too.
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{ArtifactPaths: &replaced}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("artifact edit on archived project error = %v", err)
+	}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The established project audit style records only "fields updated": glob
+	// patterns are not secret, but the concrete values never enter audit detail.
+	var details []string
+	rows, err := db.QueryContext(ctx, `SELECT detail FROM auth_audit WHERE action='project.update'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var detail string
+		if err = rows.Scan(&detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(details) == 0 {
+		t.Fatal("no project.update audit rows")
+	}
+	for _, detail := range details {
+		for _, artifactPath := range append(append([]string{}, wantPaths...), replaced...) {
+			if strings.Contains(detail, artifactPath) {
+				t.Fatalf("project audit detail leaked an artifact glob: %q", detail)
+			}
+		}
+	}
+}

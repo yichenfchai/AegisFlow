@@ -369,6 +369,47 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		s.succeedStage(build.ID, stage.Position)
 		writer.systemf("stage %d/%d %q succeeded", index+1, len(stages), stage.Name)
 	}
+	// Every stage succeeded. Collect the configured build artifacts before the
+	// terminal succeeded state (a successful build whose artifacts were silently
+	// not recorded would present an incomplete result): stage success -> collect
+	// -> one artifact transaction -> succeeded. Cancellation/shutdown/timeout
+	// that raced the collection still decides the terminal state; any other
+	// collection failure fails the build and leaves no rows behind.
+	if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+		s.abortBuild(build, writer, stop, diskStopped.Load())
+		return
+	}
+	files, artifactDir, collectionErr := s.collectBuildArtifacts(build, execDir, writer)
+	if collectionErr != nil {
+		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+			removeStoredArtifacts(artifactDir, files)
+			s.abortBuild(build, writer, stop, diskStopped.Load())
+			return
+		}
+		writer.systemf("build artifacts could not be collected: %v", collectionErr)
+		s.finish(build, StatusFailed)
+		return
+	}
+	if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+		removeStoredArtifacts(artifactDir, files)
+		s.abortBuild(build, writer, stop, diskStopped.Load())
+		return
+	}
+	if len(files) > 0 {
+		var total int64
+		for _, file := range files {
+			total += file.size
+		}
+		if storeErr := s.storeArtifacts(build.ID, files); storeErr != nil {
+			// The files have no rows yet: remove them so the storage directory
+			// never keeps an unreferenced, never-served copy.
+			removeStoredArtifacts(artifactDir, files)
+			writer.systemf("build artifacts could not be recorded: %v", storeErr)
+			s.finish(build, StatusFailed)
+			return
+		}
+		writer.systemf("collected %d build artifact(s) (%s)", len(files), formatBytes(total))
+	}
 	writer.systemf("build succeeded")
 	s.finish(build, StatusSucceeded)
 }

@@ -415,6 +415,11 @@ func TestTenantIsolationEndToEnd(t *testing.T) {
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID, ""},
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/logs", ""},
 				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/events", ""},
+				// Build artifacts (batch H3): both reads resolve the build through
+				// the same tenant predicate, so a foreign build answers 404 even
+				// before the artifact row is looked up.
+				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/artifacts", ""},
+				{http.MethodGet, "/api/v1/builds/" + other.BuildID + "/artifacts/AAAAAAAAAAAAAAAAAAAAAAAA", ""},
 				{http.MethodPost, "/api/v1/builds/" + other.BuildID + "/cancel", `{}`},
 				{http.MethodPost, "/api/v1/builds/" + other.BuildID + "/retry", `{}`},
 				{http.MethodGet, "/api/v1/deployment-targets/" + other.DevTargetID, ""},

@@ -145,7 +145,9 @@ export async function httpBlobRequest(
   token?: string,
 ): Promise<BlobPayload> {
   const headers = new Headers(init.headers)
-  headers.set('Accept', 'text/csv')
+  // CSV export is the default blob consumer; binary endpoints (build
+  // artifacts) pass their own Accept so this helper stays generic.
+  if (!headers.has('Accept')) headers.set('Accept', 'text/csv')
   if (token) headers.set('Authorization', `Bearer ${token}`)
   const response = await fetchApi(path, init, headers)
   if (!response.ok) {

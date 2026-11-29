@@ -84,6 +84,14 @@ func run(logger *slog.Logger) error {
 		logger.Info("build commands run as a dedicated OS account",
 			"sandbox", string(cfg.BuildSandbox), "user", cfg.BuildUser)
 	}
+	// Build-artifact storage is opt-in (batch H3). The configured directory was
+	// validated, created and probed by config.Load; only its presence and the
+	// per-build limits are logged, never the host path itself.
+	if cfg.ArtifactDir != "" {
+		logger.Info("build artifact storage enabled", "maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+	} else {
+		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
+	}
 	db, err := sql.Open("pgx", cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("invalid PostgreSQL connection configuration")
@@ -190,6 +198,10 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	registry := projects.New(db)
+	// Project artifact globs are only accepted when artifact storage exists: a
+	// project cannot promise files the deployment never stores. The same switch
+	// enables the worker's collection and the download routes.
+	registry.WithArtifactPathsEnabled(cfg.ArtifactDir != "")
 	// Per-project automation policy (P5 batch C): gate rules stored in the
 	// database, not the environment. The deployment service reads them through
 	// the injected gate interface; the review environment gate above stays.
@@ -229,7 +241,10 @@ func run(logger *slog.Logger) error {
 		Pids:   cfg.BuildPids,
 		User:   cfg.BuildUser,
 	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout).
-		WithRepoCredentials(buildRepoCredentials{service: repoCredentials})
+		WithRepoCredentials(buildRepoCredentials{service: repoCredentials}).
+		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
+		// the limits always carry their documented defaults.
+		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
 	// configured, discovery runs before the listener opens, so a misconfigured
 	// or unreachable provider refuses startup instead of failing every login.

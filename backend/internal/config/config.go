@@ -48,6 +48,16 @@ type Config struct {
 	// command; BuildAllowLocalRepo permits file:/// and absolute local paths.
 	BuildClone          bool
 	BuildAllowLocalRepo bool
+	// ArtifactDir is the build-artifact storage root (AEGIS_ARTIFACT_DIR). It is
+	// validated and created at startup; empty (the default) disables artifact
+	// collection and download entirely, so an upgrade changes no behavior.
+	ArtifactDir string
+	// ArtifactMaxBytes caps the total bytes collected from one build (default
+	// 512 MiB, 1 MiB-10 GiB).
+	ArtifactMaxBytes int64
+	// ArtifactMaxFiles caps the number of files collected from one build
+	// (default 1000, 1-10000).
+	ArtifactMaxFiles int
 	// AuditRetention deletes audit rows older than this window; zero (the
 	// default) keeps them forever.
 	AuditRetention time.Duration
@@ -640,6 +650,14 @@ func Load() (Config, error) {
 	if c.BuildAllowLocalRepo && !c.BuildClone {
 		return c, errors.New("AEGIS_BUILD_ALLOW_LOCAL_REPO requires AEGIS_BUILD_CLONE=true")
 	}
+	// Build artifacts (batch H3) are opt-in through their storage root: an unset
+	// directory disables collection and download instead of storing nothing
+	// silently. A configured root must already be usable because discovering a
+	// bad mount only on the first successful build would lose the artifacts of
+	// that build.
+	if err = loadArtifacts(&c); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -753,6 +771,74 @@ func parseBytes(key, fallback string) (int64, error) {
 		return 0, fmt.Errorf("%s must be a positive whole-number size such as 512m, 2g or 1t", key)
 	}
 	return n * multiplier, nil
+}
+
+// loadArtifacts parses the optional build-artifact storage settings. The root
+// is the master switch: unset disables collection and download. When it is set
+// the directory is created (0700) and probed for writability now, so a bad
+// mount fails startup with a generic message that never echoes the path (a host
+// path may contain deployment-specific detail). The per-build limits are
+// validated even while the feature is disabled so a later enable cannot start
+// with a silently ignored value.
+func loadArtifacts(c *Config) error {
+	root := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR"))
+	if root == "" {
+		c.ArtifactDir = ""
+	} else {
+		if len(root) > 4096 || !utf8.ValidString(root) || strings.IndexFunc(root, unicode.IsControl) >= 0 {
+			return errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+		}
+		if err := ensureArtifactDir(root); err != nil {
+			return errors.New("AEGIS_ARTIFACT_DIR must name a directory the service can create and write")
+		}
+		c.ArtifactDir = root
+	}
+	maxBytes, err := parseBytes("AEGIS_ARTIFACT_MAX_BYTES", "512m")
+	if err != nil {
+		return err
+	}
+	if maxBytes < 1<<20 || maxBytes > 10<<30 {
+		return errors.New("AEGIS_ARTIFACT_MAX_BYTES must be between 1MiB and 10GiB")
+	}
+	c.ArtifactMaxBytes = maxBytes
+	c.ArtifactMaxFiles, err = intInRange("AEGIS_ARTIFACT_MAX_FILES", "1000", 1, 10000)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureArtifactDir creates the artifact root with an explicit owner-only mode,
+// verifies it is a directory and proves it is writable with a short-lived probe
+// file. It is called once at startup; the returned error is deliberately bare
+// (the caller names the variable) so the path is never echoed.
+func ensureArtifactDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("not a directory")
+	}
+	// Tighten an existing directory to 0700: artifacts are service-owned and
+	// must not be readable by other host accounts.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	probe, err := os.CreateTemp(dir, ".aegis-artifact-probe-*")
+	if err != nil {
+		return err
+	}
+	name := probe.Name()
+	closeErr := probe.Close()
+	removeErr := os.Remove(name)
+	if closeErr != nil {
+		return closeErr
+	}
+	return removeErr
 }
 
 // parseBool accepts only the explicit boolean spellings; an empty value falls

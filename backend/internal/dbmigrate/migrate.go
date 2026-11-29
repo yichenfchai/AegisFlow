@@ -650,6 +650,37 @@ var Migrations = [][]string{{
 	 finished_at BIGINT,
 	 exit_code INTEGER,
 	 PRIMARY KEY (build_id, position))`,
+}, {
+	// Build artifacts (batch H3). project_artifact_paths is the project-level
+	// ordered glob list (0-10 relative patterns); a project without rows keeps
+	// collecting nothing. build_artifacts records the files the worker copied
+	// out of one successful build: name is the display base name, path is the
+	// '/'-separated path inside the build workspace (or repo/ after a clone),
+	// size/sha256 describe the stored bytes and storage_key is the relative
+	// location under AEGIS_ARTIFACT_DIR (never returned by the API, which
+	// downloads by id instead). UNIQUE(build_id, path) makes a duplicate row
+	// impossible; the foreign key cascades on build delete like build_stages.
+	// Both tables omit tenant_id on purpose: the parent project/build row
+	// carries the tenant and every read goes through the same visibility
+	// predicate, exactly like build_log_events and build_stages. This is a
+	// purely additive migration (new tables and one index, no altered columns),
+	// so it can roll out with the previous release.
+	`CREATE TABLE project_artifact_paths (
+	 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	 position INTEGER NOT NULL,
+	 path TEXT NOT NULL,
+	 PRIMARY KEY (project_id, position))`,
+	`CREATE TABLE build_artifacts (
+	 id TEXT PRIMARY KEY,
+	 build_id TEXT NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
+	 name TEXT NOT NULL,
+	 path TEXT NOT NULL,
+	 size BIGINT NOT NULL,
+	 sha256 TEXT NOT NULL,
+	 storage_key TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 UNIQUE (build_id, path))`,
+	`CREATE INDEX build_artifacts_build_idx ON build_artifacts(build_id, created_at, id)`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

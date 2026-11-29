@@ -3,6 +3,7 @@ module github.com/yichenfchai/AegisFlow/backend
 go 1.26.0
 
 require (
+	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-asn1-ber/asn1-ber v1.5.8
 	github.com/go-ldap/ldap/v3 v3.4.15

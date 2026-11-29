@@ -11,15 +11,23 @@ import {
   BUILD_STAGE_STATUS_TEXT,
   BUILD_STAGE_STATUS_TONE,
   type Build,
+  type BuildArtifact,
   type BuildStage,
   type BuildStatus,
   type LogEvent,
 } from '@/api/builds'
 import { streamBuildEvents } from '@/api/buildStream'
+import { downloadBlob } from '@/api/audit'
 import { projectsAPI } from '@/api/projects'
 import { ApiError } from '@/api/http'
 import { errorText } from '@/api/errors'
 import { fmtRel } from '@/api/format'
+import {
+  artifactEmptyText,
+  artifactPathLabel,
+  artifactShortSha,
+  artifactSizeText,
+} from './buildArtifacts'
 import { useSession } from '@/stores/session'
 import type { LogLine } from '@/api/types'
 
@@ -97,6 +105,134 @@ function BuildStagesTimeline({ stages }: { stages: BuildStage[] }) {
           </li>
         ))}
       </ol>
+    </section>
+  )
+}
+
+/** 产物下载失败的中文映射：404 表示文件已被清理，不渲染后端英文 message。 */
+function artifactError(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    if (cause.status === 404) return '产物不存在或已被清理，无法下载。'
+    if (cause.status === 403) return '当前账号没有下载该产物的权限。'
+    if (cause.status === 401) return '登录状态已失效，请重新登录后重试。'
+  }
+  return errorText(cause, '下载产物失败，请稍后重试')
+}
+
+/**
+ * 构建产物区块（批次 H3）：成功构建的产物列表（名称、短路径、人性化大小、
+ * sha256 前 12 位），点击下载走带 Bearer 的 fetch→Blob（token 不进 URL）。
+ * 空态区分「项目配置了产物路径但未匹配」与「本次构建没有产物」。数据随构建详情
+ * 的状态帧刷新：构建变 succeeded 后查询才启用，产物行在 succeeded 之前写入，
+ * 因此不会出现“成功后短暂无产物”的空窗。
+ */
+function BuildArtifacts({
+  build,
+  items,
+  loading,
+  loadError,
+  configuredPaths,
+}: {
+  build: Build
+  items: BuildArtifact[]
+  loading: boolean
+  loadError: unknown
+  configuredPaths: number
+}) {
+  const [downloadingID, setDownloadingID] = useState('')
+  const [downloadError, setDownloadError] = useState('')
+
+  const download = async (artifact: BuildArtifact) => {
+    if (downloadingID !== '') return
+    setDownloadError('')
+    setDownloadingID(artifact.id)
+    try {
+      const { blob, filename } = await buildsAPI.downloadArtifact(build.id, artifact)
+      downloadBlob(blob, filename)
+    } catch (cause) {
+      setDownloadError(artifactError(cause))
+    } finally {
+      setDownloadingID('')
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="build-artifacts-heading"
+      className="mb-space-lg rounded-lg border border-surface-container-highest bg-surface-container p-space-xl"
+    >
+      <div className="mb-space-md flex flex-wrap items-center justify-between gap-space-md">
+        <h2 id="build-artifacts-heading" className="text-title-md font-semibold">
+          构建产物
+        </h2>
+        <span className="text-body-sm text-outline">
+          {items.length > 0 ? `共 ${items.length} 个文件` : '构建成功后复制到服务端产物存储'}
+        </span>
+      </div>
+      {loading && <p className="text-body-sm text-outline">正在加载构建产物...</p>}
+      {!loading && loadError != null && (
+        <p role="alert" className="text-body-sm text-error">
+          {errorText(loadError, '加载构建产物失败，请刷新页面重试')}
+        </p>
+      )}
+      {!loading && loadError == null && items.length === 0 && (
+        <p
+          role="status"
+          data-testid="artifacts-empty"
+          className="text-body-sm text-on-surface-variant bg-surface-container-low rounded px-space-lg py-space-md"
+        >
+          {artifactEmptyText(build.status, configuredPaths)}
+        </p>
+      )}
+      {!loading && loadError == null && items.length > 0 && (
+        <ul className="space-y-space-sm">
+          {items.map((artifact) => {
+            const pathLabel = artifactPathLabel(artifact)
+            return (
+              <li
+                key={artifact.id}
+                data-testid="artifact-row"
+                className="flex flex-wrap items-center justify-between gap-space-md rounded border border-surface-container-highest bg-surface-container-low px-space-lg py-space-md"
+              >
+                <div className="min-w-0 space-y-space-xs">
+                  <div className="flex flex-wrap items-center gap-space-md">
+                    <span data-testid="artifact-name" className="break-all font-mono text-body-sm text-on-surface">
+                      {artifact.name}
+                    </span>
+                    <span data-testid="artifact-size" className="text-label-sm text-outline">
+                      {artifactSizeText(artifact.size)}
+                    </span>
+                    <span
+                      className="font-mono text-label-sm text-outline"
+                      title={`sha256: ${artifact.sha256}`}
+                    >
+                      sha256 {artifactShortSha(artifact.sha256)}
+                    </span>
+                  </div>
+                  <p className="break-all font-mono text-label-sm text-outline" title={artifact.path}>
+                    {pathLabel ? `${pathLabel}/` : artifact.path}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  ariaLabel={`下载产物 ${artifact.name}`}
+                  disabled={downloadingID !== ''}
+                  onClick={() => void download(artifact)}
+                >
+                  {downloadingID === artifact.id ? '下载中...' : '下载'}
+                </Button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {downloadError && (
+        <p role="alert" className="mt-space-md text-body-sm text-error">
+          {downloadError}
+        </p>
+      )}
     </section>
   )
 }
@@ -331,6 +467,14 @@ export function BuildDetailPage() {
   })
 
   const terminal = build ? isTerminal(build.status) : false
+  // 产物行在 succeeded 之前写入，所以状态一到终态即可读取；构建列表/详情的
+  // 轮询与 SSE 状态帧会触发该查询。失败/取消的构建不请求（服务端本来就为空）。
+  const artifacts = useQuery({
+    queryKey: ['build-artifacts', id],
+    queryFn: () => buildsAPI.artifacts(id),
+    enabled: id !== '' && build?.status === 'succeeded',
+    retry: false,
+  })
   const stream = useBuildStream(id, (next) => {
     queryClient.setQueryData(['build', next.id], next)
   })
@@ -428,6 +572,16 @@ export function BuildDetailPage() {
       )}
 
       {build.stages !== undefined && build.stages.length > 0 && <BuildStagesTimeline stages={build.stages} />}
+
+      {terminal && (
+        <BuildArtifacts
+          build={build}
+          items={artifacts.data?.items ?? []}
+          loading={build.status === 'succeeded' && artifacts.isPending}
+          loadError={artifacts.error}
+          configuredPaths={project?.artifactPaths?.length ?? 0}
+        />
+      )}
 
       <div className="grid grid-cols-[340px_1fr] gap-gutter">
         <div className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl space-y-space-lg self-start">

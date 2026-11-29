@@ -35,7 +35,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -232,6 +232,121 @@ func TestBuildCloneConfig(t *testing.T) {
 			c, err := Load()
 			if (err != nil) != tc.invalid || (!tc.invalid && c.BuildClone != tc.wantClone) {
 				t.Fatalf("clone=%v err=%v", c.BuildClone, err)
+			}
+		})
+	}
+}
+
+func TestArtifactConfig(t *testing.T) {
+	// Disabled by default: an unset root keeps collection and download off and
+	// still reports the documented per-build limits.
+	setup(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ArtifactDir != "" || c.ArtifactMaxBytes != 512<<20 || c.ArtifactMaxFiles != 1000 {
+		t.Fatalf("artifact defaults = dir %q maxBytes %d maxFiles %d err=%v", c.ArtifactDir, c.ArtifactMaxBytes, c.ArtifactMaxFiles, err)
+	}
+
+	// A missing directory is created (including parents) and enabled; an
+	// existing directory is accepted as-is.
+	for _, tc := range []struct{ name, dir string }{
+		{"created", filepath.Join("nested", "artifacts")},
+		{"existing", ""},
+	} {
+		t.Run("directory "+tc.name, func(t *testing.T) {
+			setup(t)
+			base := t.TempDir()
+			dir := tc.dir
+			if dir == "" {
+				dir = base
+			} else {
+				dir = filepath.Join(base, dir)
+			}
+			t.Setenv("AEGIS_ARTIFACT_DIR", dir)
+			c, err := Load()
+			if err != nil || c.ArtifactDir != dir {
+				t.Fatalf("artifact dir = %q err=%v", c.ArtifactDir, err)
+			}
+			info, statErr := os.Stat(dir)
+			if statErr != nil || !info.IsDir() {
+				t.Fatalf("configured artifact dir was not created as a directory: %v", statErr)
+			}
+		})
+	}
+
+	// A path that is a regular file, or contains control characters, fails
+	// startup. The error names the variable but never echoes the value.
+	t.Run("path is a file", func(t *testing.T) {
+		setup(t)
+		base := t.TempDir()
+		file := filepath.Join(base, "not-a-dir")
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AEGIS_ARTIFACT_DIR", file)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_DIR") {
+			t.Fatalf("artifact dir pointing at a file error = %v", err)
+		}
+		if strings.Contains(err.Error(), file) {
+			t.Fatalf("artifact dir error echoes the configured path: %v", err)
+		}
+	})
+	t.Run("control characters", func(t *testing.T) {
+		setup(t)
+		// NUL cannot be passed through the process environment at all; another
+		// control character exercises the same validation branch.
+		t.Setenv("AEGIS_ARTIFACT_DIR", "artifacts\x01dir")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_DIR") {
+			t.Fatalf("control-character artifact dir error = %v", err)
+		}
+	})
+
+	// Per-build limits use the shared size parser (1MiB-10GiB) and a bounded
+	// file count (1-10000).
+	for _, tc := range []struct {
+		value   string
+		want    int64
+		invalid bool
+	}{
+		{"", 512 << 20, false},
+		{"1m", 1 << 20, false},
+		{"10g", 10 << 30, false},
+		{"16m", 16 << 20, false},
+		{"512k", 0, true},
+		{"11g", 0, true},
+		{"0m", 0, true},
+		{"2", 0, true},
+	} {
+		t.Run("maxBytes="+tc.value, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_ARTIFACT_MAX_BYTES", tc.value)
+			c, err := Load()
+			if (err != nil) != tc.invalid || (!tc.invalid && c.ArtifactMaxBytes != tc.want) {
+				t.Fatalf("maxBytes=%d err=%v", c.ArtifactMaxBytes, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		value   string
+		want    int
+		invalid bool
+	}{
+		{"", 1000, false},
+		{"1", 1, false},
+		{"10000", 10000, false},
+		{"0", 0, true},
+		{"10001", 0, true},
+		{"ten", 0, true},
+	} {
+		t.Run("maxFiles="+tc.value, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_ARTIFACT_MAX_FILES", tc.value)
+			c, err := Load()
+			if (err != nil) != tc.invalid || (!tc.invalid && c.ArtifactMaxFiles != tc.want) {
+				t.Fatalf("maxFiles=%d err=%v", c.ArtifactMaxFiles, err)
 			}
 		})
 	}

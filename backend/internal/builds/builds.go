@@ -136,6 +136,11 @@ type Service struct {
 	// interface (primitives only) keeps this package independent of the
 	// credential store, so tests can inject a fake without PostgreSQL.
 	repoCredentials RepoCredentialProvider
+	// Build-artifact storage (batch H3). artifactRoot empty disables collection
+	// and download entirely; the limits always have the documented defaults.
+	artifactRoot     string
+	artifactMaxBytes int64
+	artifactMaxFiles int
 }
 
 // RepoCredential is the plaintext HTTPS-token credential injected into one git

@@ -6,10 +6,23 @@ export function byteLength(value: string): number {
   return new TextEncoder().encode(value).length
 }
 
+/** 控制字符检查（与后端 unicode.IsControl 对齐）：'\u0000'-'\u001f' 与 DEL。 */
+function hasControlCharacter(value: string): boolean {
+  for (const char of value) {
+    const code = char.charCodeAt(0)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
 /** 多阶段构建的字段边界，与后端 projects.validateStages 保持一致。 */
 export const MAX_PROJECT_STAGES = 20
 export const MAX_STAGE_NAME_BYTES = 64
 export const MAX_STAGE_COMMAND_BYTES = 4096
+
+/** 构建产物 glob 的字段边界，与后端 projects.normalizeArtifactPaths 保持一致。 */
+export const MAX_ARTIFACT_PATHS = 10
+export const MAX_ARTIFACT_PATH_BYTES = 256
 
 /** 项目编辑页里一个阶段的可编辑值（原始输入，提交前统一 trim）。 */
 export interface ProjectStageValue {
@@ -25,6 +38,8 @@ export interface ProjectFormValues {
   defaultBranch: string
   buildCommand: string
   stages: ProjectStageValue[]
+  /** 构建产物 glob（原始行，提交前 trim；空列表表示不收集）。 */
+  artifactPaths: string[]
   visibility: ProjectVisibility
 }
 
@@ -84,6 +99,63 @@ export function stagesEqual(left: ProjectStage[], right: ProjectStage[]): boolea
   return left.every((stage, index) => stage.name === right[index].name && stage.command === right[index].command)
 }
 
+/**
+ * 单条产物 glob 校验：返回中文错误，空字符串表示通过。规则与后端一致——
+ * trim 后 1-256 字节、相对路径（无绝对路径/盘符）、无 `..`/`.`/空段、无反斜杠、
+ * 无控制字符；`*`/`?`/`**` 是允许的 glob 元字符，未闭合的 `[`/`{` 在客户端先拦。
+ */
+export function artifactPathError(raw: string): string {
+  const value = raw.trim()
+  if (byteLength(value) < 1 || byteLength(value) > MAX_ARTIFACT_PATH_BYTES) {
+    return `产物路径需为 1-${MAX_ARTIFACT_PATH_BYTES} 字节`
+  }
+  if (hasControlCharacter(value)) {
+    return '产物路径不能包含控制字符'
+  }
+  if (value.includes('\\')) {
+    return "产物路径使用 '/' 分隔，不能包含反斜杠"
+  }
+  if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) {
+    return '产物路径必须是相对于构建工作目录的相对路径'
+  }
+  const segments = value.split('/')
+  if (segments.some((segment) => segment === '')) {
+    return '产物路径不能包含空段（连续的 / 或结尾的 /）'
+  }
+  if (segments.some((segment) => segment === '..' || segment === '.')) {
+    return "产物路径不能包含 '.' 或 '..' 段"
+  }
+  const brackets = (value.match(/\[/g)?.length ?? 0) - (value.match(/\]/g)?.length ?? 0)
+  const braces = (value.match(/\{/g)?.length ?? 0) - (value.match(/\}/g)?.length ?? 0)
+  if (brackets !== 0 || braces !== 0) {
+    return '产物路径的 glob 语法不完整（[ ] 或 { } 未闭合）'
+  }
+  return ''
+}
+
+/** 产物 glob 列表校验：数量与逐条规则；返回首条中文错误，空字符串表示通过。 */
+export function projectArtifactPathsError(paths: string[]): string {
+  if (paths.length > MAX_ARTIFACT_PATHS) {
+    return `构建产物路径最多 ${MAX_ARTIFACT_PATHS} 个`
+  }
+  for (const path of paths) {
+    const invalid = artifactPathError(path)
+    if (invalid) return invalid
+  }
+  return ''
+}
+
+/** 把产物列表序列化为 create/PATCH 载荷：逐条 trim，丢弃空白行。 */
+export function serializeArtifactPaths(paths: string[]): string[] {
+  return paths.map((path) => path.trim()).filter((path) => path !== '')
+}
+
+/** 比较两份产物列表（顺序敏感）；用于只把真正变化的 artifactPaths 放进 PATCH。 */
+export function artifactPathsEqual(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false
+  return left.every((path, index) => path === right[index])
+}
+
 /** 表单前置校验：返回首条中文错误，空字符串表示通过。 */
 export function projectFormError(values: ProjectFormValues): string {
   const name = values.name
@@ -118,14 +190,19 @@ export function projectFormError(values: ProjectFormValues): string {
   if (/[\r\n]/.test(values.buildCommand) || byteLength(values.buildCommand) > 512) {
     return '构建命令需为单行，最多 512 字节'
   }
+  const artifactPathsInvalid = projectArtifactPathsError(serializeArtifactPaths(values.artifactPaths))
+  if (artifactPathsInvalid) return artifactPathsInvalid
   return projectStagesError(values.stages)
 }
 
 /** 把项目创建/保存失败的响应映射为中文提示。 */
 export function projectWriteError(cause: unknown, action: '创建' | '保存'): string {
   if (cause instanceof ApiError) {
+    if (cause.code === 'artifact_paths_disabled') {
+      return '服务端未配置构建产物存储（AEGIS_ARTIFACT_DIR），暂时不能保存构建产物路径；请清空后再保存，或联系管理员开启产物存储。'
+    }
     if (cause.status === 400) {
-      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/git@ URL 或绝对路径；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空'
+      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/git@ URL 或绝对路径；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
     }
     if (cause.status === 403) return `没有${action}权限：私有项目需要是维护者`
     if (cause.status === 404) return '项目不存在或不可见（私有项目需要是成员）'
