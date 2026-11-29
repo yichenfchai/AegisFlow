@@ -124,7 +124,7 @@ nginx -t && nginx -s reload
 批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端目录，并只通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR` 时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。
 
 - **目录**：`AEGIS_ARTIFACT_DIR` 指向专用目录（示例 compose 为 `/var/lib/aegisflow/artifacts`，镜像已预建并由非 root 用户 `aegis` 持有）。不要指向系统目录、数据库数据目录或 Web 根目录；文件是服务端内部存储，只应通过 API 提供。单构建上限 `AEGIS_ARTIFACT_MAX_BYTES`（默认 512MiB，1MiB–10GiB）与 `AEGIS_ARTIFACT_MAX_FILES`（默认 1000，1–10000）用于限制一次构建可写出的量；注意产物复制发生在磁盘看门狗统计之外，这两个上限才是产物目录的保护。
-- **权限与安全**：根目录/构建目录 `0700`、文件 `0600`；只收集工作目录内普通文件（不跟随符号链接，校验路径不逃逸），复制先写临时文件再 rename 并流式计算 sha256，绝不执行产物内容。产物内容本身不做脱敏：不要把秘密写进构建输出文件。
+- **权限与安全**：根目录/构建目录 `0700`、文件 `0600`；只收集工作目录内普通文件（不跟随符号链接，校验路径不逃逸），复制先写临时文件再 rename 并流式计算 sha256，绝不执行产物内容。产物内容本身不做脱敏：不要把秘密写进构建输出文件。**终态原子性（修复批次 C）**：构建 succeeded 状态与产物行在同一事务内 CAS 提交（仅当构建仍为 running），取消/中断竞态不会留下可下载的产物行；收集失败或事务回滚会删除已复制文件。构建日志里的收集失败 system 行只保留相对产物路径与操作系统原因，宿主产物根目录/临时工作区以 `<artifact root>`/`<build workspace>` 占位，项目可见者（含 viewer）看不到宿主绝对路径；API 返回的产物名与 `Content-Disposition` 会过滤控制字符与 Unicode 双向/格式控制符。
 - **多副本**：构建收集只由持 worker 租约的副本执行，但**下载可能落到任意副本**。单机多副本（示例 compose）必须让所有副本挂载同一个可写共享卷；跨主机部署需要 NFS/共享文件系统（或后续对象存储），否则一部分下载会 404。单副本部署（或下载只经同一主机）无此要求。
 - **容量与清理**：本批**没有保留期/GC**。删除构建只级联删除数据库行，不会删除磁盘文件；需要按 `du -sh "$AEGIS_ARTIFACT_DIR"` 监控容量，并按组织策略做归档/清理（例如按构建时间删除 `<dir>/<buildId>/` 并在数据库中对应删除/保留说明）。清理前确认没有正在进行的构建；清理遗留文件后对应下载返回 404，接口不会 500。
 - **备份**：构建产物文件与 PostgreSQL 分开备份。可以用文件系统快照/对象存储同步备份整个根目录；`build_artifacts` 行在数据库备份中，但**没有文件时下载只能 404**，因此数据库与产物目录应尽量在同一备份时点。恢复后建议抽样下载验证。
@@ -506,7 +506,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 后端真实集成：在 `backend` 目录设置 AEGIS_TEST_DATABASE_URL 与 AEGIS_TEST_REDIS_URL 后运行 `go test ./...`（仓库根目录没有 `go.mod`），测试使用随机隔离 schema 和 Redis namespace。测试数据库角色需要 CREATE SCHEMA 与 DROP SCHEMA 权限，不使用生产数据库。
 
-浏览器 E2E：设置 AEGIS_E2E_DATABASE_URL 指向专用可丢弃数据库、AEGIS_E2E_REDIS_URL 指向测试 Redis，再 npm run test:e2e。E2E 会初始化管理员和创建用户，不要指向生产；8080/5173 须空闲。本地重复运行需要空库时，先执行 `pwsh scripts/reset-e2e-db.ps1`（默认读取 `AEGIS_E2E_DATABASE_URL`，删除并重建该一次性库；`-WhatIf` 只打印将执行的 SQL）；CI 的 e2e 任务每次使用全新的 PostgreSQL 服务容器，无需重置。多实例集成测试额外启动两个真实 httptest HTTP server、独立数据库池及 Redis clients，验证会话互通、刷新/退出撤销及共享限额。
+浏览器 E2E：设置 AEGIS_E2E_DATABASE_URL 指向专用可丢弃数据库、AEGIS_E2E_REDIS_URL 指向测试 Redis，再 npm run test:e2e。E2E 会初始化管理员和创建用户，不要指向生产；8080/5173 须空闲。本地重复运行需要空库时，先执行 `pwsh scripts/reset-e2e-db.ps1`（默认读取 `AEGIS_E2E_DATABASE_URL`，删除并重建该一次性库；`-WhatIf` 只打印将执行的 SQL）；CI 的 e2e 任务每次使用全新的 PostgreSQL 服务容器，无需重置。**批次 C 起默认套件不依赖重置**：项目/用户/部署目标等分页列表用唯一名称/ID 定位（`tests/e2e/projectHelpers.ts`），用户名与项目名带 `Date.now()` 后缀；不重置数据库连续运行两遍（第二遍数据累积）默认 36 例仍应全绿，这是本地复跑的推荐验收方式（`zz-` 文件名不再表示执行顺序依赖）。多实例集成测试额外启动两个真实 httptest HTTP server、独立数据库池及 Redis clients，验证会话互通、刷新/退出撤销及共享限额。
 
 部署配置的 CI 检查：`infra` 任务执行 `docker build -t aegisflow-api:ci ./backend`，在占位 `AEGIS_POSTGRES_PASSWORD`/`AEGIS_JWT_SECRET`（只用于 compose 插值，不会启动服务）下运行 `docker compose config -q`，并用本样例同款 `nginx:1.28-alpine` 镜像对网关配置运行 `nginx -t`。nginx 在加载配置时解析 upstream 主机名，因此该检查用 `--add-host api1:127.0.0.1 --add-host api2:127.0.0.1` 满足解析、只校验语法与指令，不启动整套双副本样例；本机没有 Docker 守护进程时以 CI 结果为准。
 

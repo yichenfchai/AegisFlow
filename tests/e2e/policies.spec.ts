@@ -54,7 +54,11 @@ async function createProjectAPI(page: Page, name: string): Promise<string> {
   }, name)
 }
 
-/** 通过真实 UI 创建项目并返回 id，用于覆盖「创建项目 → 设置策略」的完整操作路径。 */
+/**
+ * 通过真实 UI 创建项目并返回 id，用于覆盖「创建项目 → 设置策略」的完整操作路径。
+ * 项目列表按名称升序分页（每页 12 条）：创建成功由 API 按唯一名称查到 id 证明，
+ * 不依赖列表行/顺序。
+ */
 async function createProjectUI(page: Page, name: string): Promise<string> {
   await page.goto('/')
   await page.getByRole('link', { name: '创建项目' }).click()
@@ -62,7 +66,6 @@ async function createProjectUI(page: Page, name: string): Promise<string> {
   await page.getByLabel('构建命令').fill('echo policy-e2e')
   await page.getByRole('button', { name: '创建项目', exact: true }).click()
   await expect(page).toHaveURL('/')
-  await expect(page.getByRole('row', { name: new RegExp(name) })).toBeVisible()
   const projectId = await page.evaluate(async (projectName) => {
     const { apiRequest } = await import('/src/stores/session.ts')
     const result = await apiRequest<{ items: { id: string; name: string }[] }>(
@@ -158,8 +161,8 @@ test('项目策略审查门禁：requireReview=true 时部署必须关联已批�
   const projectName = `policy-review-${suffix}`
   const projectId = await createProjectUI(page, projectName)
 
-  // 项目列表 → 策略子页面；勾选「关联已批准审查」并保存。
-  await page.getByRole('row', { name: new RegExp(projectName) }).getByRole('link', { name: '策略' }).click()
+  // 策略子页面：按 id 深链进入（列表行/顺序无关）；勾选「关联已批准审查」并保存。
+  await page.goto(`/projects/${projectId}/policy`)
   await expect(page).toHaveURL(`/projects/${projectId}/policy`)
   await expect(
     page.getByRole('heading', { level: 1, name: `${projectName} · 自动化策略` }),

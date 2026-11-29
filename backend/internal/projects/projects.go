@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -398,12 +399,50 @@ func validateRepoURL(repoURL string) error {
 	if repoURL == "" {
 		return nil
 	}
+	// http(s) URLs must never embed a username or password: the API and every
+	// project/build response echo repoUrl, so inline credentials would leak to
+	// viewers and end up in the build snapshot. Private repositories carry a
+	// token through the encrypted credential store instead.
+	if RepoURLHasInlineCredentials(repoURL) {
+		return fmt.Errorf("%w: repoUrl must not embed a username or password; remove the inline credentials and save a repository credential instead", ErrValidation)
+	}
 	for _, pattern := range repoURLPatterns {
 		if pattern.MatchString(repoURL) {
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: repoUrl must be an http(s):// or git@ URL, a file:/// URL, or an absolute local path", ErrValidation)
+}
+
+// RepoURLHasInlineCredentials reports whether an http(s) repository URL carries
+// a userinfo component (a username and/or password before the host). The check
+// is exported for the build trigger: projects saved before this validation
+// existed may still hold an inline-credential URL, and the trigger must reject
+// them explicitly instead of relying on the clone-time failure.
+func RepoURLHasInlineCredentials(repoURL string) bool {
+	value := strings.TrimSpace(repoURL)
+	if !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
+		return false
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return false
+	}
+	return parsed.User != nil
+}
+
+// hasDisallowedControl reports control characters other than the three shell
+// whitespace characters. Build commands are scripts, so tab, newline and
+// carriage return are legitimate; every other C0/C1 control character
+// (including NUL) would corrupt a log line, the database row or exec.
+func hasDisallowedControl(value string) bool {
+	return strings.IndexFunc(value, func(r rune) bool {
+		switch r {
+		case '\t', '\n', '\r':
+			return false
+		}
+		return unicode.IsControl(r)
+	}) >= 0
 }
 
 func validateBuildCommand(command string) error {
@@ -413,15 +452,19 @@ func validateBuildCommand(command string) error {
 	if strings.ContainsAny(command, "\r\n") {
 		return fmt.Errorf("%w: buildCommand must be a single line", ErrValidation)
 	}
+	if hasDisallowedControl(command) {
+		return fmt.Errorf("%w: buildCommand must not contain control characters other than tab", ErrValidation)
+	}
 	return nil
 }
 
 // validateStages bounds the optional multi-stage build list. Every rule is
 // checked before the write transaction opens, so a rejected request never
 // touches the project row. Commands are deliberately allowed to contain
-// newlines (a multi-line shell script is the normal case) but must be non-empty
-// after trimming; names are single-line labels that must be unique inside one
-// project, compared case-sensitively on the raw value.
+// newlines (a multi-line shell script is the normal case) and tabs, but every
+// other control character is rejected; names are single-line labels without any
+// control character that must be unique inside one project, compared
+// case-sensitively on the raw value.
 func validateStages(stages []ProjectStage) error {
 	if len(stages) > maxProjectStages {
 		return fmt.Errorf("%w: at most %d build stages are allowed", ErrValidation, maxProjectStages)
@@ -435,6 +478,11 @@ func validateStages(stages []ProjectStage) error {
 		if strings.ContainsAny(stage.Name, "\r\n") {
 			return fmt.Errorf("%w: stage %d name must be a single line", ErrValidation, position)
 		}
+		// A name is a label: every control character is rejected (NUL would even
+		// fail the PostgreSQL insert as a 500), not only the line breaks.
+		if strings.IndexFunc(stage.Name, unicode.IsControl) >= 0 {
+			return fmt.Errorf("%w: stage %d name must not contain control characters", ErrValidation, position)
+		}
 		if strings.TrimSpace(stage.Name) != stage.Name {
 			return fmt.Errorf("%w: stage %d name must not have surrounding whitespace", ErrValidation, position)
 		}
@@ -447,6 +495,11 @@ func validateStages(stages []ProjectStage) error {
 		}
 		if strings.TrimSpace(stage.Command) == "" {
 			return fmt.Errorf("%w: stage %d command must not be empty", ErrValidation, position)
+		}
+		// Multi-line scripts are the normal case, so tab/newline/CR are allowed;
+		// other control characters (including NUL) are rejected before exec.
+		if hasDisallowedControl(stage.Command) {
+			return fmt.Errorf("%w: stage %d command must not contain control characters other than tab, newline or carriage return", ErrValidation, position)
 		}
 	}
 	return nil

@@ -6,13 +6,38 @@ export function byteLength(value: string): number {
   return new TextEncoder().encode(value).length
 }
 
-/** 控制字符检查（与后端 unicode.IsControl 对齐）：'\u0000'-'\u001f' 与 DEL。 */
+/** 控制字符检查（与后端 unicode.IsControl 对齐）：C0（U+0000–U+001F）、DEL 与 C1（U+007F–U+009F）。 */
 function hasControlCharacter(value: string): boolean {
   for (const char of value) {
     const code = char.charCodeAt(0)
-    if (code < 0x20 || code === 0x7f) return true
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
   }
   return false
+}
+
+/**
+ * 除制表符/换行/回车以外的控制字符。构建命令是 shell 脚本，这三种是合法空白；
+ * 其他 C0/C1（含 NUL）在客户端先拦，与后端 hasDisallowedControl 一致。
+ */
+function hasDisallowedControl(value: string): boolean {
+  for (const char of value) {
+    const code = char.charCodeAt(0)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) continue
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+/** http(s) 仓库地址是否内联了用户名/密码（后端 validateRepoURL 会拒绝保存）。 */
+function repoURLHasUserinfo(repoUrl: string): boolean {
+  const value = repoUrl.trim()
+  if (!/^https?:\/\//i.test(value)) return false
+  try {
+    const parsed = new URL(value)
+    return parsed.username !== '' || parsed.password !== ''
+  } catch {
+    return false
+  }
 }
 
 /** 多阶段构建的字段边界，与后端 projects.validateStages 保持一致。 */
@@ -73,8 +98,8 @@ export function projectStagesError(stages: ProjectStageValue[]): string {
     if (name === '' || byteLength(name) > MAX_STAGE_NAME_BYTES) {
       return `阶段 ${position} 名称需为 1-${MAX_STAGE_NAME_BYTES} 字节`
     }
-    if (/[\r\n]/.test(name)) {
-      return `阶段 ${position} 名称需为单行`
+    if (hasControlCharacter(name)) {
+      return `阶段 ${position} 名称不能包含控制字符`
     }
     if (name !== name.trim()) {
       return `阶段 ${position} 名称不能有首尾空白`
@@ -86,6 +111,9 @@ export function projectStagesError(stages: ProjectStageValue[]): string {
     const command = stages[index].command
     if (command.trim() === '' || byteLength(command) > MAX_STAGE_COMMAND_BYTES) {
       return `阶段 ${position} 命令需为 1-${MAX_STAGE_COMMAND_BYTES} 字节且不能为空`
+    }
+    if (hasDisallowedControl(command)) {
+      return `阶段 ${position} 命令不能包含控制字符（换行、回车、制表符除外）`
     }
   }
   return ''
@@ -175,6 +203,11 @@ export function projectFormError(values: ProjectFormValues): string {
   if (byteLength(repoUrl) > 512) {
     return '仓库地址最多 512 字节'
   }
+  // 与后端一致：http(s) URL 不得内联用户名/密码（会经项目/构建 JSON 回显，
+  // 且绕过加密凭据存储），私有仓库应改为保存加密凭据。
+  if (repoUrl !== '' && repoURLHasUserinfo(repoUrl)) {
+    return '仓库地址不能内联用户名或密码；请去掉内联凭据并在项目编辑页保存私有仓库凭据'
+  }
   if (repoUrl !== '' && !repoURLPatterns.some((pattern) => pattern.test(repoUrl))) {
     return '仓库地址须为 https:// 或 http:// 的 git 地址、git@ 地址、file:/// URL，或部署机上的绝对路径'
   }
@@ -193,6 +226,9 @@ export function projectFormError(values: ProjectFormValues): string {
   if (/[\r\n]/.test(values.buildCommand) || byteLength(values.buildCommand) > 512) {
     return '构建命令需为单行，最多 512 字节'
   }
+  if (hasDisallowedControl(values.buildCommand)) {
+    return '构建命令不能包含控制字符（制表符除外）'
+  }
   const artifactPathsInvalid = projectArtifactPathsError(serializeArtifactPaths(values.artifactPaths))
   if (artifactPathsInvalid) return artifactPathsInvalid
   return projectStagesError(values.stages)
@@ -205,7 +241,7 @@ export function projectWriteError(cause: unknown, action: '创建' | '保存'): 
       return '服务端未配置构建产物存储（AEGIS_ARTIFACT_DIR），暂时不能保存构建产物路径；请清空后再保存，或联系管理员开启产物存储。'
     }
     if (cause.status === 400) {
-      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/http/git@ URL 或绝对路径（保存私有仓库凭据时仅允许 https 或本机回环 http）；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节单行且唯一，命令 1-4096 字节非空；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
+      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/http/git@ URL 或绝对路径且不得内联用户名或密码（保存私有仓库凭据时仅允许 https 或本机回环 http）；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节且不含控制字符、唯一，命令 1-4096 字节非空且除换行/回车/制表符外不含控制字符；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
     }
     if (cause.status === 403) return `没有${action}权限：私有项目需要是维护者`
     if (cause.status === 404) return '项目不存在或不可见（私有项目需要是成员）'

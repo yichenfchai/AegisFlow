@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -112,6 +113,28 @@ func TestOpenAPIContractReferencesAndRoutes(t *testing.T) {
 	// YAML can parse successfully while adding bogus JSON Schema keywords.
 	components := document["components"].(map[string]any)
 	schemas := components["schemas"].(map[string]any)
+	// OpenAPI 3.0.3 only honors `nullable` when the same schema declares a
+	// `type`; the contract must not rely on an allOf/oneOf target supplying it
+	// (strict validators and code generators may drop the nullability).
+	var checkNullable func(path string, value any)
+	checkNullable = func(path string, value any) {
+		switch value := value.(type) {
+		case map[string]any:
+			if nullable, ok := value["nullable"].(bool); ok && nullable {
+				if _, typed := value["type"]; !typed {
+					t.Errorf("%s: nullable: true requires a sibling type in OpenAPI 3.0.3", path)
+				}
+			}
+			for key, child := range value {
+				checkNullable(path+"."+key, child)
+			}
+		case []any:
+			for index, child := range value {
+				checkNullable(fmt.Sprintf("%s[%d]", path, index), child)
+			}
+		}
+	}
+	checkNullable("components", components)
 	tokenData := schemas["TokenData"].(map[string]any)
 	properties := tokenData["properties"].(map[string]any)
 	expiresIn := properties["expiresIn"].(map[string]any)

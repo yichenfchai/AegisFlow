@@ -70,15 +70,22 @@ export interface BuildArtifactDownload {
 
 /**
  * 下载时使用的本地文件名：去掉路径分隔符与控制字符等文件系统不接受或可能
- * 造成歧义的字符，空名回退为 artifact，并限制长度。服务端 Content-Disposition
- * 也做同样的 ASCII 安全化，但浏览器保存以这里的 download 属性为准。
+ * 造成歧义的字符，Unicode 双向/格式控制符（Cf，如 U+202E、U+2066–U+2069）
+ * 也替换为 '_'，避免保存对话框里的文件名视觉重排；空名回退为 artifact，
+ * 并限制长度。服务端 Content-Disposition 也做同样的 ASCII 安全化，但浏览器
+ * 保存以这里的 download 属性为准。
  */
 export function artifactDownloadFilename(name: string): string {
   const forbidden = '\\/:*?"<>|'
   let cleaned = ''
   for (const char of name) {
-    const code = char.charCodeAt(0)
-    cleaned += forbidden.includes(char) || code < 0x20 || code === 0x7f ? '_' : char
+    const code = char.codePointAt(0) ?? 0
+    const control = code < 0x20 || (code >= 0x7f && code <= 0x9f)
+    // Cf covers the bidi overrides/isolates and other invisible format
+    // characters; they are unsafe in a user-facing save name even though the
+    // rest of the original (non-ASCII) name is kept.
+    const format = /^\p{Cf}$/u.test(char)
+    cleaned += forbidden.includes(char) || control || format ? '_' : char
   }
   cleaned = cleaned.trim()
   if (cleaned === '' || cleaned === '.' || cleaned === '..') return 'artifact'

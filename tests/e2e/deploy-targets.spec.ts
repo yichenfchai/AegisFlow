@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
+import { findRowAcrossPages, submitUserCreation } from './projectHelpers'
 
 const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
 
@@ -12,9 +13,14 @@ async function login(page: Page, username = admin.username, password = admin.pas
   await expect(page).toHaveURL('/')
 }
 
+/**
+ * 定位约定（审核 F8）：部署目标列表按名称升序分页（每页 12 条），用户列表按
+ * 用户名升序分页（每页 10 条）。复用 E2E 数据库时新建记录可能不在第 1 页，
+ * 因此行定位统一走 findRowAcrossPages 按唯一名称找到行，不依赖顺序/页码。
+ */
 test('部署目标：创建、检查、启停、删除与管理员限制', async ({ page }) => {
   await login(page)
-  // 唯一名称，避免跨运行残留（数据库每次运行前重建）。
+  // 唯一名称，避免跨运行残留。
   const name = `target-${Date.now()}`
 
   // 通过真实向导创建目标：预发布、回环地址（允许不带凭据）、/healthz。
@@ -28,8 +34,7 @@ test('部署目标：创建、检查、启停、删除与管理员限制', async
   await page.getByRole('button', { name: '创建', exact: true }).click()
   await expect(page).toHaveURL('/deploy-targets')
 
-  const row = page.getByRole('row', { name: new RegExp(name) })
-  await expect(row).toBeVisible()
+  const row = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(name) }))
   await expect(row.getByText('预发布')).toBeVisible()
 
   // 列表行检查连通性：E2E 后端自身 /healthz 返回 2xx。
@@ -39,6 +44,7 @@ test('部署目标：创建、检查、启停、删除与管理员限制', async
   // 详情页：禁用后再启用，状态徽章随之变化。
   await row.getByRole('link', { name: new RegExp(name) }).click()
   await expect(page).toHaveURL(/\/deploy-targets\/[A-Za-z0-9_-]{16,64}$/)
+  const targetId = new URL(page.url()).pathname.split('/').pop()!
   await expect(page.getByRole('heading', { name: new RegExp(name) })).toBeVisible()
   await page.getByLabel('状态').selectOption('disabled')
   await page.getByRole('button', { name: '保存修改' }).click()
@@ -49,12 +55,22 @@ test('部署目标：创建、检查、启停、删除与管理员限制', async
   await expect(page.getByLabel('状态')).toHaveValue('active')
   await expect(page.locator('span').filter({ hasText: /^启用$/ })).toBeVisible()
 
-  // 删除后回到列表：该行消失。断言只针对本用例创建的行，因为同一测试库可能
-  // 保留早前运行创建的其他目标（空状态只在全新数据库时成立）。
+  // 删除后回到列表：该行在任一页都不再出现（顺序无关的断言方式是按 id 读
+  // 接口得到 404；列表页仍真实加载）。
   await page.getByRole('button', { name: '删除', exact: true }).click()
   await page.getByRole('button', { name: '确认删除' }).click()
   await expect(page).toHaveURL('/deploy-targets')
   await expect(page.getByRole('row', { name: new RegExp(name) })).toHaveCount(0)
+  const deleted = await page.evaluate(async (id) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    try {
+      await apiRequest(`/deployment-targets/${encodeURIComponent(id)}`)
+      return 200
+    } catch (error) {
+      return (error as { status: number }).status
+    }
+  }, targetId)
+  expect(deleted).toBe(404)
 
   // 普通成员：管理接口 403，直接访问管理员页面得到无权访问，且没有创建入口。
   const memberName = `target-viewer-${Date.now()}`
@@ -64,8 +80,9 @@ test('部署目标：创建、检查、启停、删除与管理员限制', async
   await page.getByLabel('显示名').fill('部署目标只读')
   await page.getByLabel('初始密码').fill('Target-viewer-password-2026')
   await page.getByLabel('角色').selectOption('member')
-  await page.getByRole('button', { name: '创建', exact: true }).click()
-  await expect(page.getByRole('row', { name: new RegExp(memberName) })).toBeVisible()
+  await submitUserCreation(page)
+  const memberRow = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(memberName) }))
+  await expect(memberRow).toBeVisible()
 
   const browser = page.context().browser()!
   const memberCtx = await browser.newContext()
@@ -109,8 +126,7 @@ test('部署目标凭据：配置后仅显示已配置，接口与页面不回�
   await page.getByRole('button', { name: '创建', exact: true }).click()
   await expect(page).toHaveURL('/deploy-targets')
 
-  const row = page.getByRole('row', { name: new RegExp(name) })
-  await expect(row).toBeVisible()
+  const row = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(name) }))
   await row.getByRole('link', { name: new RegExp(name) }).click()
   await expect(page).toHaveURL(/\/deploy-targets\/[A-Za-z0-9_-]{16,64}$/)
   await expect(page.getByRole('heading', { name: new RegExp(name) })).toBeVisible()

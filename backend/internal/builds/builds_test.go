@@ -135,6 +135,28 @@ func TestTriggerValidationAndSequence(t *testing.T) {
 
 func boolPtr(value bool) *bool { return &value }
 
+// TestTriggerRejectsLegacyInlineCredentialURL covers the F10 trigger guard for
+// projects saved before the project-level validation existed: an http(s) repoUrl
+// with inline userinfo must answer validation (400) instead of entering the
+// queue and leaking the URL through the build snapshot.
+func TestTriggerRejectsLegacyInlineCredentialURL(t *testing.T) {
+	s, registry := testService(t)
+	ctx := context.Background()
+	project := createProject(t, registry, "legacy-inline-url", "echo ok")
+	// Create/PATCH now reject userinfo, so the legacy row is written directly.
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE projects SET repo_url=$2 WHERE id=$1`, project.ID, "https://user:pass@example.com/repo.git"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Trigger(ctx, testActor, project.ID, ""); !errors.Is(err, ErrValidation) {
+		t.Fatalf("trigger with inline credentials error = %v, want ErrValidation", err)
+	}
+	// The rejected trigger did not enqueue a build.
+	if items, total, err := s.List(ctx, testActor, project.ID, 10, 0); err != nil || total != 0 || len(items) != 0 {
+		t.Fatalf("rejected trigger left builds = %d/%d err=%v", len(items), total, err)
+	}
+}
+
 func TestWorkerSuccessAndLogs(t *testing.T) {
 	s, registry := testService(t)
 	startWorker(t, s)

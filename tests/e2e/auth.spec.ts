@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
+import { createProjectAndGetId, findProjectRow, findRowAcrossPages, submitUserCreation } from './projectHelpers'
 
 const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
 async function login(page: Page, remember = true) {
@@ -135,8 +136,10 @@ test('账号管理：创建、重置、禁用、审计与自助安全', async ({
   await page.getByLabel('显示名').fill('账号测试')
   await page.getByLabel('初始密码').fill('Acct-password-2026')
   await page.getByLabel('角色').selectOption('member')
-  await page.getByRole('button', { name: '创建', exact: true }).click()
-  const row = page.getByRole('row', { name: new RegExp(memberName) })
+  await submitUserCreation(page)
+  // 用户列表按用户名升序、每页 10 条：复用 E2E 数据库时新用户可能不在第 1 页，
+  // 按唯一用户名在分页列表中定位（不依赖行顺序）。
+  const row = await findRowAcrossPages(page, page.getByRole('row', { name: new RegExp(memberName) }))
   await expect(row).toBeVisible()
   // 变更角色。
   await row.getByRole('combobox').selectOption('viewer')
@@ -215,17 +218,19 @@ test('账号管理：创建、重置、禁用、审计与自助安全', async ({
 
 test('项目管理：创建、归档恢复与角色限制', async ({ page }) => {
   await login(page)
-  // 通过真实 UI 创建项目（唯一名称，避免跨运行残留）。
-  await page.goto('/')
-  await page.getByRole('link', { name: '创建项目' }).click()
+  // 通过真实 UI 创建项目（唯一名称，避免跨运行残留）。创建成功由 API 按唯一
+  // 名称查到 id 证明：项目列表按名称升序分页（每页 12 条），复用 E2E 数据库时
+  // 新项目可能不在第 1 页，因此不依赖列表行/顺序。
   const name = `e2e-proj-${Date.now()}`
-  await page.getByLabel('项目名称').fill(name)
-  await page.getByLabel('描述').fill('E2E 验证项目')
-  await page.getByLabel('仓库地址 / 本地路径').fill('https://github.com/example/e2e.git')
-  await page.getByLabel('默认分支').fill('main')
-  await page.getByRole('button', { name: '创建项目', exact: true }).click()
-  await expect(page).toHaveURL('/')
-  const row = page.getByRole('row', { name: new RegExp(name) })
+  const projectID = await createProjectAndGetId(page, {
+    name,
+    description: 'E2E 验证项目',
+    repoUrl: 'https://github.com/example/e2e.git',
+    defaultBranch: 'main',
+  })
+  await expect(page.getByRole('heading', { level: 1, name: '项目' })).toBeVisible()
+  // 归档/恢复入口在项目列表行上：在分页列表中按唯一名称找到该行（不假设页码）。
+  const row = await findProjectRow(page, name)
   await expect(row.getByText('活跃')).toBeVisible()
   // 归档后只读，恢复后回到活跃。
   await row.getByRole('button', { name: '归档', exact: true }).click()
@@ -278,7 +283,18 @@ test('项目管理：创建、归档恢复与角色限制', async ({ page }) => 
   await viewer.getByRole('button', { name: '登录', exact: true }).click()
   await expect(viewer).toHaveURL('/')
   await expect(viewer.getByRole('link', { name: '创建项目' })).toHaveCount(0)
-  await expect(viewer.getByText(name)).toBeVisible()
+  // 项目列表可见（分页/顺序无关）：viewer 通过 id 深链能读到该项目。
+  await expect(viewer.getByRole('heading', { level: 1, name: '项目' })).toBeVisible()
+  const viewerRead = await viewer.evaluate(async (id) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    try {
+      await apiRequest(`/projects/${encodeURIComponent(id)}`)
+      return 200
+    } catch (error) {
+      return (error as { status: number }).status
+    }
+  }, projectID)
+  expect(viewerRead).toBe(200)
   const status = await viewer.evaluate(async () => {
     const { apiRequest } = await import('/src/stores/session.ts')
     try {

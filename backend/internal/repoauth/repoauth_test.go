@@ -283,14 +283,19 @@ func TestPermissions(t *testing.T) {
 }
 
 func TestValidation(t *testing.T) {
-	service, registry, _ := testService(t)
+	service, registry, db := testService(t)
 	ctx := context.Background()
 	https := createProject(t, registry, testActor, "validation-https", "https://git.example.com/team/validation.git")
 	ssh := createProject(t, registry, testActor, "validation-ssh", "git@github.com:example/validation.git")
 	file := createProject(t, registry, testActor, "validation-file", "file:///srv/repos/validation")
 	local := createProject(t, registry, testActor, "validation-local", "/srv/repos/validation")
 	empty := createProject(t, registry, testActor, "validation-empty", "")
-	inline := createProject(t, registry, testActor, "validation-inline", "https://user:secret@git.example.com/team/validation.git")
+	// Project create/PATCH now rejects inline userinfo (batch C), so the
+	// credential-store guard is exercised on a legacy row written directly.
+	inline := createProject(t, registry, testActor, "validation-inline", "https://git.example.com/team/validation-inline.git")
+	if _, err := db.ExecContext(ctx, `UPDATE projects SET repo_url=$2 WHERE id=$1`, inline.ID, "https://user:secret@git.example.com/team/validation.git"); err != nil {
+		t.Fatal(err)
+	}
 	nonLoopbackHTTP := createProject(t, registry, testActor, "validation-http", "http://git.example.com/team/validation.git")
 
 	cases := []struct {

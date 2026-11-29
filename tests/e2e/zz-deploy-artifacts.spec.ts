@@ -3,6 +3,12 @@ import { test, expect } from '@playwright/test'
 import type { Page } from '@playwright/test'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import {
+  createProjectAndGetId,
+  gotoProjectEdit,
+  login,
+  triggerAndOpenBuildFromProjectRow,
+} from './projectHelpers'
 
 /**
  * 批次 H4：部署产物关联端到端验收。
@@ -12,12 +18,10 @@ import type { AddressInfo } from 'node:net'
  * build artifacts 下载接口（Bearer fetch→Blob）下载真实字节。上游目标是本 spec
  * 的本地 Node stub，只负责接受部署 POST 与健康检查。
  *
- * 文件名以 zz- 开头：Playwright 按文件名字典序执行，本用例会新建一个项目，放在
- * 最后运行可以避免影响既有依赖项目列表分页的用例（项目列表每页 12 条）。同一
- * 理由，项目名与既有套件不冲突并带唯一时间戳。
+ * 定位约定（审核 F8）：用例不再依赖文件名排序，也不假定新建项目出现在项目
+ * 列表第一页；创建保留真实向导覆盖并由 API 按唯一名称查 id 证明，配置/重新
+ * 进入用 id 深链，触发构建走项目列表行按钮（分页列表中按唯一名称找行）。
  */
-const admin = { username: 'e2e-admin', password: 'E2e-admin-password-2026' }
-
 let upstream: Server
 let upstreamPort = 0
 
@@ -42,36 +46,9 @@ test.afterAll(async () => {
   })
 })
 
-async function login(page: Page) {
-  await page.goto('/login')
-  await page.getByLabel('用户名', { exact: true }).fill(admin.username)
-  await page.getByLabel('密码', { exact: true }).fill(admin.password)
-  await page.getByRole('checkbox').setChecked(true)
-  await page.getByRole('button', { name: '登录', exact: true }).click()
-  await expect(page).toHaveURL('/')
-}
-
-/** 通过真实向导创建带单条构建命令的项目，返回项目 id（从编辑页 URL 捕获）。 */
-async function createProjectWithCommand(page: Page, name: string, command: string): Promise<string> {
-  await page.goto('/')
-  await page.getByRole('link', { name: '创建项目' }).click()
-  await page.getByLabel('项目名称').fill(name)
-  await page.getByLabel('构建命令').fill(command)
-  await page.getByRole('button', { name: '创建项目', exact: true }).click()
-  await expect(page).toHaveURL('/')
-  const row = page.getByRole('row', { name: new RegExp(name) })
-  await expect(row).toBeVisible()
-  await row.getByRole('link', { name: '编辑' }).click()
-  await expect(page).toHaveURL(/\/projects\/[A-Za-z0-9_-]{16,64}\/edit$/)
-  return page.url().match(/\/projects\/([A-Za-z0-9_-]+)\/edit$/)?.[1] ?? ''
-}
-
-/** 在项目编辑页通过「构建产物」编辑器保存 artifactPaths。 */
-async function configureArtifactPaths(page: Page, projectName: string, paths: string[]) {
-  await page.goto('/')
-  const projectRow = page.getByRole('row', { name: new RegExp(projectName) })
-  await projectRow.getByRole('link', { name: '编辑' }).click()
-  await expect(page).toHaveURL(/\/projects\/[A-Za-z0-9_-]{16,64}\/edit$/)
+/** 在项目编辑页通过「构建产物」编辑器保存 artifactPaths（按 id 深链）。 */
+async function configureArtifactPaths(page: Page, projectId: string, projectName: string, paths: string[]) {
+  await gotoProjectEdit(page, projectId)
   await expect(page.getByRole('heading', { name: '构建产物' })).toBeVisible()
   for (const path of paths) {
     await page.getByLabel('产物路径（相对 glob）').fill(path)
@@ -80,19 +57,6 @@ async function configureArtifactPaths(page: Page, projectName: string, paths: st
   await page.getByRole('button', { name: '保存修改' }).click()
   await expect(page).toHaveURL('/')
   await expect(page.getByText(`项目「${projectName}」已更新`)).toBeVisible()
-}
-
-/** 从项目行触发构建并打开第一号构建详情，返回构建 id。 */
-async function triggerAndOpenBuild(page: Page, projectName: string): Promise<string> {
-  await page.goto('/')
-  const projectRow = page.getByRole('row', { name: new RegExp(projectName) })
-  await projectRow.getByRole('button', { name: '构建', exact: true }).click()
-  await expect(page).toHaveURL('/builds')
-  const buildRow = page.getByRole('row', { name: new RegExp(projectName) })
-  await expect(buildRow).toBeVisible()
-  await buildRow.getByRole('link', { name: '#1' }).click()
-  await expect(page).toHaveURL(/\/builds\/[A-Za-z0-9_-]{16,64}$/)
-  return page.url().split('/').pop()!
 }
 
 /** 通过真实接口创建部署目标（目标选项对所有角色只读），返回目标 id。 */
@@ -131,12 +95,11 @@ test('部署产物：创建部署关联成功构建的产物，详情展示并�
   const suffix = Date.now()
   const projectName = `deploy-artifact-${suffix}`
 
-  const projectId = await createProjectWithCommand(page, projectName, artifactCommand)
-  expect(projectId).not.toBe('')
-  await configureArtifactPaths(page, projectName, ['out/**'])
+  const projectId = await createProjectAndGetId(page, { name: projectName, buildCommand: artifactCommand })
+  await configureArtifactPaths(page, projectId, projectName, ['out/**'])
 
   // 真实构建 -> 成功 -> 收集到 1 个产物。
-  const buildId = await triggerAndOpenBuild(page, projectName)
+  const buildId = await triggerAndOpenBuildFromProjectRow(page, projectName, projectId)
   await expect(page.getByTestId('build-status')).toHaveText('成功', { timeout: 30_000 })
   await expect(page.getByTestId('artifact-row')).toHaveCount(1)
   await expect(page.getByTestId('artifact-name')).toHaveText('report.txt')

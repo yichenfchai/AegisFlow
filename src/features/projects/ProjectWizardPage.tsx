@@ -66,7 +66,7 @@ export function ProjectWizardPage() {
         <Field label="描述" hint="选填，最多 512 字节" htmlFor="project-description">
           <Input id="project-description" value={values.description} onChange={field('description')} disabled={busy} placeholder="主服务" />
         </Field>
-        <Field label="仓库地址 / 本地路径" hint="https:// 或 git@ 的 git 地址，或部署机上的绝对路径；选填" htmlFor="project-repo">
+        <Field label="仓库地址 / 本地路径" hint="https:// 或 git@ 的 git 地址，或部署机上的绝对路径；不得内联用户名/密码；选填" htmlFor="project-repo">
           <Input
             id="project-repo"
             mono

@@ -264,7 +264,7 @@ function ProjectEditForm({
         </Field>
         <Field
           label="仓库地址 / 本地路径"
-          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；选填。私有仓库凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；修改仓库地址会清除已保存的凭据，需要重新保存"
+          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；不得内联用户名/密码（私有仓库请用下方凭据保存）；选填。私有仓库凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；修改仓库地址会清除已保存的凭据，需要重新保存"
           htmlFor="project-repo"
         >
           <Input
