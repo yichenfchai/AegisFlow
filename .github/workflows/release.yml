@@ -5,7 +5,7 @@ name: Release
 # platforms, builds the web bundle, writes SHA256SUMS and creates a DRAFT GitHub
 # Release. Publishing the draft is a deliberate human step by the repository
 # owner after checking the artifacts and release notes; this workflow never
-# publishes a release, moves a tag or pushes one. See RELEASING.md.
+# publishes a release, creates or moves a tag, or pushes one. See RELEASING.md.
 #
 # Third-party actions are pinned to the same full commit SHAs as ci.yml/
 # codeql.yml (human-readable version in the trailing comment) so a moved tag
@@ -16,12 +16,15 @@ on:
     tags:
       - 'v*'
   # Manual re-run for a tag whose build failed before the draft Release was
-  # created; the version input must match VERSION and CHANGELOG.md on the
-  # selected ref. Normal releases are driven by the pushed tag.
+  # created. The tag must already exist on origin (an unknown tag fails before
+  # anything is built) and the job checks out that tag commit, so the selected
+  # ref only chooses which workflow definition runs: VERSION, CHANGELOG.md and
+  # the built tree always come from the tag, never from the branch. Normal
+  # releases are driven by the pushed tag.
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag to build, for example v1.0.0 (must match VERSION and CHANGELOG.md on the selected ref)'
+        description: 'Release tag to build, for example v1.0.0 (must already exist; the workflow checks out and builds that tag commit)'
         required: true
         type: string
 
@@ -42,13 +45,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full history/tags: the draft release is created for the pushed tag
-          # and RELEASING.md relies on tag context, so a shallow clone is not
-          # enough to reason about the release safely.
+          # Full history and tags: the resolve step requires the release tag to
+          # exist locally and checks out its commit (workflow_dispatch may be
+          # started from any branch), and a shallow clone cannot provide that.
           fetch-depth: 0
+          # The build steps (npm ci, go build) only need the source tree: they
+          # never push, tag or call the API, so do not persist the write token
+          # in the checkout for the whole job. Only the last step receives
+          # GH_TOKEN explicitly.
+          persist-credentials: false
 
-      # Validates the tag format, VERSION and the CHANGELOG section, and writes
-      # the release body. Any mismatch fails here before anything is built.
+      # Validates the tag format, VERSION, CHANGELOG and the tag/commit
+      # relationship, writes the release body, and pins the whole run to the
+      # tagged commit. A dispatch can start from any branch, so the build tree
+      # is forced to the tag here: the artifacts, COMMIT and -version output must
+      # belong to the tag, not to whatever the selected ref points at. A tag
+      # that does not exist is a hard failure: this workflow never creates tags.
       - name: Resolve and validate the release identity
         id: tag
         env:
@@ -61,10 +73,30 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             tag="$DISPATCH_VERSION"
           fi
+          # fetch-depth: 0 makes every tag on origin local, so a missing ref
+          # means the tag was never pushed (or was deleted) - fail closed here
+          # instead of letting GitHub create it implicitly when a release is
+          # created for an unknown tag.
+          if ! commit="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}")"; then
+            printf 'error: tag %s does not exist in this repository; release tags are created and pushed by the repository owner, never by this workflow\n' "$tag" >&2
+            exit 1
+          fi
+          # Build exactly the tagged tree even when the run was dispatched from a
+          # branch; notes.sh then validates the VERSION/CHANGELOG that belong to
+          # the tag instead of the selected ref.
+          git checkout --detach --force "$commit"
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$commit" ]; then
+            printf 'error: checked out %s but tag %s points at %s\n' "$head" "$tag" "$commit" >&2
+            exit 1
+          fi
           bash scripts/release/notes.sh "$tag" > "$RUNNER_TEMP/release-notes.md"
-          printf 'Release %s notes:\n' "$tag"
+          printf 'Release %s notes (tag commit %s):\n' "$tag" "$commit"
           cat "$RUNNER_TEMP/release-notes.md"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$tag"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -79,11 +111,12 @@ jobs:
       # CGO_ENABLED=0 is required to cross-compile all three targets from the
       # Linux runner, and it matches backend/Dockerfile's production build: the
       # release artifacts are pure-Go static binaries (no cgo-only code paths
-      # are used by cmd/server, cmd/tenant or cmd/artifact-gc).
+      # are used by cmd/server, cmd/tenant or cmd/artifact-gc). COMMIT is the
+      # commit the release tag points at (resolved above), never github.sha.
       - name: Cross-compile release binaries
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
         working-directory: backend
         run: |
           set -euo pipefail
@@ -116,11 +149,13 @@ jobs:
           ls -l ../release
 
       # Linux amd64 binaries run on the runner, so the injected identity is
-      # checked on a real executable rather than only on the source tree.
+      # checked on a real executable rather than only on the source tree. The
+      # expected commit is the tag commit: this is the check that proves the
+      # artifacts belong to the release tag even for a dispatch re-run.
       - name: Smoke-test the injected build identity
         env:
           TAG: ${{ steps.tag.outputs.tag }}
-          COMMIT: ${{ github.sha }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
@@ -162,19 +197,16 @@ jobs:
 
       # Draft only: the release is invisible to users until the repository owner
       # publishes it in the GitHub UI after verifying the artifacts and notes
-      # (AGENTS.md requires owner review for every change).
+      # (AGENTS.md requires owner review for every change). --verify-tag makes
+      # gh abort instead of creating the tag from the default branch when the
+      # tag does not exist remotely, so this workflow never creates, moves or
+      # pushes a tag (and no --target fallback exists).
       - name: Create the draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
-          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            gh release create "$TAG" release/* \
-              --draft --title "AegisFlow ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md"
-          else
-            printf 'tag %s is not present in this checkout; creating the draft release from %s\n' "$TAG" "$COMMIT"
-            gh release create "$TAG" release/* \
-              --draft --target "$COMMIT" --title "AegisFlow ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md"
-          fi
+          gh release create "$TAG" release/* \
+            --draft --verify-tag --title "AegisFlow ${TAG}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
