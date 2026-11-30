@@ -2,8 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
@@ -433,6 +438,207 @@ func TestRepoCredentialNotConfiguredHTTP(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM project_repo_credentials`).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("credential rows after rejected unconfigured writes = %d err=%v", rows, err)
 	}
+}
+
+// sshCredentialMaterial generates one unencrypted Ed25519 OpenSSH private key
+// and a known_hosts line for the SSH credential HTTP tests.
+func sshCredentialMaterial(t *testing.T) (privateKey, knownHosts string) {
+	t.Helper()
+	publicKey, privateKeyValue, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(privateKeyValue, "aegis-http-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey = string(pem.EncodeToMemory(block))
+	sshPublic, err := ssh.NewPublicKey(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	knownHosts = "git.example.com " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPublic))) + "\n"
+	return privateKey, knownHosts
+}
+
+// TestRepoCredentialSSHHTTP covers the batch-4 SSH deploy-key contract over HTTP:
+// an ssh_key credential is stored write-only, the metadata/response/DOM-safe view
+// never contains the key or known_hosts, the audit detail has no key material,
+// and every SSH-specific validation failure answers its documented 400 code
+// (instead of the generic validation_failed) so the UI can explain it.
+func TestRepoCredentialSSHHTTP(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	h, db := repoCredentialTestServer(t, key)
+	adminToken, _, _ := loginHTTP(t, h, "admin", "a-strong-password")
+	projectID := createProjectHTTP(t, h, adminToken, "repo-credential-ssh", "public")
+	projectPath := "/api/v1/projects/" + projectID
+	if w := request(h, "PATCH", projectPath, `{"repoUrl":"git@github.com:example/private.git"}`, adminToken); w.Code != 200 {
+		t.Fatalf("set ssh repo url: %d %s", w.Code, w.Body.String())
+	}
+	path := projectPath + "/repo-credential"
+	privateKey, knownHosts := sshCredentialMaterial(t)
+	body := credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": knownHosts})
+	w := request(h, "PUT", path, body, adminToken)
+	if w.Code != 200 {
+		t.Fatalf("ssh put: %d %s", w.Code, w.Body.String())
+	}
+	var envelope credentialMetadataEnvelope
+	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if !envelope.Data.Configured || envelope.Data.Kind != "ssh_key" || envelope.Data.Username != "" || envelope.Data.UpdatedAt == 0 {
+		t.Fatalf("ssh metadata: %s", w.Body.String())
+	}
+	for _, forbidden := range []string{"PRIVATE KEY", privateKey, knownHosts, `"privateKey"`, `"knownHosts"`, "ciphertext"} {
+		if strings.Contains(w.Body.String(), forbidden) {
+			t.Fatalf("ssh put response leaked %q: %s", forbidden, w.Body.String())
+		}
+	}
+	// The metadata read keeps working for any project viewer and stays key-free.
+	get := request(h, "GET", path, "", adminToken)
+	if get.Code != 200 || strings.Contains(get.Body.String(), "PRIVATE KEY") || strings.Contains(get.Body.String(), knownHosts) {
+		t.Fatalf("ssh get: %d %s", get.Code, get.Body.String())
+	}
+	// The row stores ciphertext and the URL binding, never key material.
+	var sealed []byte
+	var kind, username, boundURL string
+	if err := db.QueryRow(`SELECT ciphertext,kind,username,repo_url FROM project_repo_credentials WHERE project_id=$1`, projectID).
+		Scan(&sealed, &kind, &username, &boundURL); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "ssh_key" || username != "" || boundURL != "git@github.com:example/private.git" || len(sealed) <= 12 {
+		t.Fatalf("stored ssh row = kind=%q username=%q url=%q len=%d", kind, username, boundURL, len(sealed))
+	}
+	keyLines := strings.Split(strings.TrimSpace(privateKey), "\n")
+	for _, forbidden := range []string{"PRIVATE KEY", keyLines[len(keyLines)/2]} {
+		if strings.Contains(string(sealed), forbidden) {
+			t.Fatalf("stored ciphertext leaked key material %q", forbidden)
+		}
+	}
+	var detail string
+	if err := db.QueryRow(`SELECT detail FROM auth_audit WHERE action=$1 AND object_id=$2`, repoauth.ActionSet, projectID).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail, "kind=ssh_key") || strings.Contains(detail, "PRIVATE KEY") || strings.Contains(detail, keyLines[len(keyLines)/2]) || strings.Contains(detail, knownHosts) {
+		t.Fatalf("ssh audit detail = %q", detail)
+	}
+
+	// The upsert transport bound must fit two 32 KiB SSH fields: the shared
+	// 16 KiB bound would make the documented per-field 32768-byte caps
+	// unreachable. A payload above 16 KiB, still within both field caps, is
+	// accepted end to end.
+	hostKeyFields := strings.Fields(knownHosts)
+	hostKey := hostKeyFields[1] + " " + hostKeyFields[2]
+	var largeKnownHosts strings.Builder
+	for i := 0; i < 240; i++ {
+		largeKnownHosts.WriteString("git" + strconv.Itoa(i) + ".example.com " + hostKey + "\n")
+	}
+	largeBody := credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": largeKnownHosts.String()})
+	if len(largeBody) <= decodeBodyLimit || largeKnownHosts.Len() > 32768 {
+		t.Fatalf("large SSH payload = body %d bytes / knownHosts %d bytes, want body > %d and knownHosts <= 32768", len(largeBody), largeKnownHosts.Len(), decodeBodyLimit)
+	}
+	if w := request(h, "PUT", path, largeBody, adminToken); w.Code != 200 {
+		t.Fatalf("large SSH payload put: %d %s", w.Code, w.Body.String())
+	}
+	// Mixed content with one unparsable line is accepted: the parser skips it,
+	// matching the documented "at least one parsable host-key line" contract.
+	mixedKnownHosts := knownHosts + "this line is not a host-key entry\n"
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": mixedKnownHosts}), adminToken); w.Code != 200 {
+		t.Fatalf("mixed known_hosts put: %d %s", w.Code, w.Body.String())
+	}
+	// Moving the transport bound must not move the per-field business caps: an
+	// oversized single field still gets its dedicated 400 code, not the generic
+	// invalid_request of the shared decoder.
+	var oversizedKnownHosts strings.Builder
+	for i := 0; i < 400; i++ {
+		oversizedKnownHosts.WriteString("git" + strconv.Itoa(i) + ".example.com " + hostKey + "\n")
+	}
+	if oversizedKnownHosts.Len() <= 32768 {
+		t.Fatalf("oversized known_hosts = %d bytes, want > 32768", oversizedKnownHosts.Len())
+	}
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": oversizedKnownHosts.String()}), adminToken); w.Code != 400 || errorCode(t, w) != "invalid_known_hosts" {
+		t.Fatalf("oversized known_hosts: %d %s", w.Code, w.Body.String())
+	}
+	oversizedKey := privateKey + strings.Repeat("#", 32<<10)
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": oversizedKey, "knownHosts": knownHosts}), adminToken); w.Code != 400 || errorCode(t, w) != "invalid_private_key" {
+		t.Fatalf("oversized privateKey: %d %s", w.Code, w.Body.String())
+	}
+	// The raised transport bound is still finite and reports its own label.
+	hugeBody := credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": strings.Repeat("x", repoCredentialBodyLimit+1024), "knownHosts": knownHosts})
+	if len(hugeBody) <= repoCredentialBodyLimit {
+		t.Fatalf("huge payload = %d bytes, want > %d", len(hugeBody), repoCredentialBodyLimit)
+	}
+	if w := request(h, "PUT", path, hugeBody, adminToken); w.Code != 400 || errorCode(t, w) != "invalid_request" {
+		t.Fatalf("huge payload: %d %s", w.Code, w.Body.String())
+	}
+
+	// SSH-specific 400 codes and the strict JSON contract.
+	encryptedKey := func() string {
+		_, privateKeyValue, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := ssh.MarshalPrivateKeyWithPassphrase(privateKeyValue, "aegis-http-test", []byte("passphrase"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(pem.EncodeToMemory(block))
+	}()
+	invalidBodies := []struct {
+		name string
+		body string
+		code string
+	}{
+		{"encrypted key", credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": encryptedKey, "knownHosts": knownHosts}), "encrypted_private_key"},
+		{"garbage key", credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": "not a key", "knownHosts": knownHosts}), "invalid_private_key"},
+		{"missing known_hosts", credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey}), "invalid_known_hosts"},
+		{"malformed known_hosts", credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": "git.example.com ssh-ed25519 not-base64"}), "invalid_known_hosts"},
+		{"mixed username", credentialJSONBody(t, map[string]string{"kind": "ssh_key", "username": "bot", "privateKey": privateKey, "knownHosts": knownHosts}), "validation_failed"},
+		{"unknown field", `{"kind":"ssh_key","privateKey":"x","knownHosts":"y","extra":1}`, "invalid_request"},
+		{"null key", `{"kind":"ssh_key","privateKey":null,"knownHosts":"y"}`, "invalid_request"},
+	}
+	for _, invalid := range invalidBodies {
+		t.Run(invalid.name, func(t *testing.T) {
+			w := request(h, "PUT", path, invalid.body, adminToken)
+			if w.Code != 400 || errorCode(t, w) != invalid.code {
+				t.Fatalf("PUT %s: %d %s, want 400 %s", invalid.body, w.Code, w.Body.String(), invalid.code)
+			}
+		})
+	}
+
+	// The credential kind must match the project repoUrl transport in both
+	// directions, and the dedicated code tells the UI to point at the right form.
+	httpsProject := createProjectHTTP(t, h, adminToken, "repo-credential-ssh-https", "public")
+	httpsPath := "/api/v1/projects/" + httpsProject + "/repo-credential"
+	if w := request(h, "PATCH", "/api/v1/projects/"+httpsProject, `{"repoUrl":"https://git.example.com/team/app.git"}`, adminToken); w.Code != 200 {
+		t.Fatalf("set https repo: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(h, "PUT", httpsPath, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": knownHosts}), adminToken); w.Code != 400 || errorCode(t, w) != "repo_kind_mismatch" {
+		t.Fatalf("ssh kind on https project: %d %s", w.Code, w.Body.String())
+	}
+	if w := request(h, "PUT", path, `{"kind":"https_token","token":"some-token"}`, adminToken); w.Code != 400 || errorCode(t, w) != "repo_kind_mismatch" {
+		t.Fatalf("https token on ssh project: %d %s", w.Code, w.Body.String())
+	}
+
+	// Clear removes the SSH row and is audited with the project id only.
+	if w := request(h, "DELETE", path, "", adminToken); w.Code != 200 {
+		t.Fatalf("ssh clear: %d", w.Code)
+	}
+	if w := request(h, "GET", path, "", adminToken); w.Code != 200 {
+		t.Fatalf("ssh get after clear: %d", w.Code)
+	} else if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || envelope.Data.Configured {
+		t.Fatalf("ssh metadata after clear: %s err=%v", w.Body.String(), err)
+	}
+}
+
+// jsonBody renders one request body from a Go value.
+func credentialJSONBody(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
 }
 
 // TestRepoCredentialRoutesFailClosedWithoutService covers the unwired dependency:

@@ -879,12 +879,22 @@ func TestTenantIsolationBuildWorkerKeepsRowTenant(t *testing.T) {
 	}
 	// Log events were written for both builds and are only exposed through the
 	// owning tenant's visibility predicate.
+	// The log rows of the second build may trail its terminal status by one
+	// transaction, so wait for both tenants' rows instead of reading once right
+	// after the status poll above.
 	var logTenants int
-	if err := env.db.QueryRow(`SELECT COUNT(DISTINCT b.tenant_id) FROM build_log_events e JOIN builds b ON b.id=e.build_id WHERE e.build_id IN ($1,$2)`, a.BuildID, b.BuildID).Scan(&logTenants); err != nil {
-		t.Fatal(err)
-	}
-	if logTenants != 2 {
-		t.Fatalf("build log events span %d tenants, want 2", logTenants)
+	logDeadline := time.Now().Add(10 * time.Second)
+	for {
+		if err := env.db.QueryRow(`SELECT COUNT(DISTINCT b.tenant_id) FROM build_log_events e JOIN builds b ON b.id=e.build_id WHERE e.build_id IN ($1,$2)`, a.BuildID, b.BuildID).Scan(&logTenants); err != nil {
+			t.Fatal(err)
+		}
+		if logTenants == 2 {
+			break
+		}
+		if time.Now().After(logDeadline) {
+			t.Fatalf("build log events span %d tenants, want 2", logTenants)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	for _, tc := range []struct {
 		token, ownBuild, otherBuild string

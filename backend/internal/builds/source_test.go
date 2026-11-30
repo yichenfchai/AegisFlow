@@ -67,16 +67,53 @@ func readFileCommand(name string) string {
 
 func TestLocalRepoURL(t *testing.T) {
 	cases := map[string]bool{
-		"https://github.com/a/b.git": false,
-		"git@github.com:a/b.git":     false,
-		"file:///srv/repos/app.git":  true,
-		"/srv/repos/app":             true,
-		`C:\repos\app`:               true,
-		`C:/repos/app`:               true,
+		"https://github.com/a/b.git":   false,
+		"git@github.com:a/b.git":       false,
+		"ssh://git@github.com/a/b.git": false,
+		"file:///srv/repos/app.git":    true,
+		"/srv/repos/app":               true,
+		`C:\repos\app`:                 true,
+		`C:/repos/app`:                 true,
 	}
 	for input, want := range cases {
 		if got := localRepoURL(input); got != want {
 			t.Errorf("localRepoURL(%q)=%v want %v", input, got, want)
+		}
+	}
+}
+
+func TestSSHRepoURL(t *testing.T) {
+	cases := map[string]bool{
+		"git@github.com:example/app.git":            true,
+		"ssh://git@github.com/example/app.git":      true,
+		"ssh://git@github.com:2222/example/app.git": true,
+		"ssh://github.com/example/app.git":          true,
+		"https://github.com/example/app.git":        false,
+		"git@github.com":                            false,
+		"ssh://":                                    false,
+		"file:///srv/repos/app":                     false,
+		"/srv/repos/app":                            false,
+		"":                                          false,
+	}
+	for input, want := range cases {
+		if got := sshRepoURL(input); got != want {
+			t.Errorf("sshRepoURL(%q)=%v want %v", input, got, want)
+		}
+	}
+}
+
+func TestInlineCredentialURL(t *testing.T) {
+	cases := map[string]bool{
+		"https://user:secret@example.com/a.git": true,
+		"https://user@example.com/a.git":        true,
+		"ssh://git:secret@example.com/a.git":    true,
+		"ssh://git@example.com/a.git":           false,
+		"git@github.com:example/app.git":        false,
+		"https://example.com/a.git":             false,
+	}
+	for input, want := range cases {
+		if got := inlineCredentialURL(input); got != want {
+			t.Errorf("inlineCredentialURL(%q)=%v want %v", input, got, want)
 		}
 	}
 }
@@ -88,6 +125,42 @@ func TestDisplayRepoURLStripsCredentials(t *testing.T) {
 	}
 	if got := displayRepoURL("https://example.com/a.git"); got != "https://example.com/a.git" {
 		t.Fatalf("plain URL changed: %q", got)
+	}
+	// An SSH login name is transport syntax, not a credential: it stays readable.
+	if got := displayRepoURL("ssh://git@git.example.com/team/app.git"); got != "ssh://git@git.example.com/team/app.git" {
+		t.Fatalf("ssh login name redacted: %q", got)
+	}
+	if got := displayRepoURL("git@github.com:team/app.git"); got != "git@github.com:team/app.git" {
+		t.Fatalf("scp-like URL changed: %q", got)
+	}
+	// A legacy SSH password (rejected by the project validator, but present in a
+	// historical row) is still redacted.
+	if got := displayRepoURL("ssh://git:secret@git.example.com/team/app.git"); strings.Contains(got, "secret") {
+		t.Fatalf("ssh password survived: %q", got)
+	}
+}
+
+// TestSummarizeCloneOutputRedactsSSHKeyMaterial covers the SSH failure path: key
+// body lines and the temporary credential paths are redacted/dropped even if a
+// git or ssh diagnostic echoes them.
+func TestSummarizeCloneOutputRedactsSSHKeyMaterial(t *testing.T) {
+	privateKey, knownHosts := sshTestMaterial(t)
+	credential := &RepoCredential{Kind: credentialKindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}
+	lines := strings.Split(strings.TrimSpace(privateKey), "\n")
+	keyBody := lines[len(lines)/2]
+	keyPath := filepath.ToSlash(filepath.Join(t.TempDir(), ".aegis-ssh", "id_key"))
+	raw := "Cloning into 'repo'...\n" +
+		"fake-ssh: identity file " + keyPath + " rejected\n" +
+		"fake-ssh: key material " + keyBody + "\n" +
+		"fatal: Could not read from remote repository\n"
+	summary := summarizeCloneOutput(raw, append(credentialSensitiveValues(credential), keyPath)...)
+	for _, forbidden := range []string{keyBody, keyPath} {
+		if strings.Contains(summary, forbidden) {
+			t.Fatalf("summary leaked %q: %s", forbidden, summary)
+		}
+	}
+	if !strings.Contains(summary, "Could not read from remote repository") {
+		t.Fatalf("ordinary clone error was dropped: %s", summary)
 	}
 }
 

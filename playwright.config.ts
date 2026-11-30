@@ -28,7 +28,8 @@ const e2eArtifactDir = join(tmpdir(), `aegis-e2e-artifacts-${randomBytes(6).toSt
 // backend: a per-run unique temp directory, created and probed by the config
 // layer at startup. Enabling it keeps `project.cachePaths` writable in E2E; the
 // specs that create projects never configure cache paths, so the cache stays
-// inert for the existing suite (no behavior change, 36 cases unchanged).
+// inert for the existing suite (no behavior change; the default 36 cases stay
+// green and enhancement batch 4 adds one SSH credential case for 37 total).
 const e2eBuildCacheDir = join(tmpdir(), `aegis-e2e-build-cache-${randomBytes(6).toString('hex')}`)
 
 export default defineConfig({
