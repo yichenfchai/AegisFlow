@@ -25,7 +25,10 @@ dist-ssr
 
 # Backend runtime data and local credentials
 backend/data/
-backend/.env
+# Local environment files at every level: docker compose auto-loads a root .env
+# and Vite loads one too, so a real secret file must never be committable.
+# The committed templates stay as .env.example.
+.env
 backend/server
 backend/server.exe
 backend/coverage.out
