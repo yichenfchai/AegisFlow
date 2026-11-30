@@ -8,6 +8,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -150,6 +152,12 @@ func TestNewBuildsUsableMetadata(t *testing.T) {
 	if string(service.Metadata()) != document {
 		t.Fatal("SP metadata changed between reads")
 	}
+	// No validUntil window: the document is fixed at startup and served for as
+	// long as the process runs, so a startup-relative expiry (the library default
+	// is startup+48h) would make long-running deployments serve expired metadata.
+	if strings.Contains(document, "validUntil") {
+		t.Fatalf("SP metadata carries a validUntil that expires while the process runs: %s", document)
+	}
 	// The service never advertises a single-logout endpoint it does not serve.
 	if strings.Contains(document, "SingleLogoutService") {
 		t.Fatalf("SP metadata advertises SLO: %s", document)
@@ -177,6 +185,7 @@ func TestNewMetadataFailuresFailStartup(t *testing.T) {
 	}{
 		{"non-2xx status", "/missing"},
 		{"redirect to a non-http(s) scheme", "/redirect-ftp"},
+		{"redirect to plain http on a non-loopback host", "/redirect-internal-http"},
 		{"invalid metadata document", "/invalid"},
 		{"empty metadata", "/empty"},
 	}
@@ -186,6 +195,10 @@ func TestNewMetadataFailuresFailStartup(t *testing.T) {
 				switch r.URL.Path {
 				case "/redirect-ftp":
 					http.Redirect(w, r, "ftp://example.com/metadata", http.StatusFound)
+				case "/redirect-internal-http":
+					// The initial fetch is https in production; a redirect must
+					// not downgrade it to plain HTTP on an arbitrary host.
+					http.Redirect(w, r, "http://idp.example.com/metadata", http.StatusFound)
 				case "/invalid":
 					_, _ = w.Write([]byte("not xml"))
 				case "/empty":
@@ -236,6 +249,10 @@ func TestValidateIDPMetadataRejectsUnusableDocuments(t *testing.T) {
 				"</KeyDescriptor>", "</IgnoredKeyDescriptor>",
 			).Replace(string(redirect)),
 		},
+		{
+			name: "plain http non-loopback SSO location",
+			raw:  strings.ReplaceAll(string(redirect), "http://127.0.0.1:9099", "http://idp.example.com"),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			metadata, err := samlsp.ParseMetadata([]byte(tc.raw))
@@ -248,6 +265,37 @@ func TestValidateIDPMetadataRejectsUnusableDocuments(t *testing.T) {
 				t.Fatal("unusable metadata accepted")
 			}
 		})
+	}
+}
+
+func TestValidationCategoryIsFixedAndDoesNotLeakDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"invalid signature", fmt.Errorf("validate: %w", csaml.ErrInvalidSignature), "signature_invalid"},
+		{"expired assertion", &csaml.InvalidResponseError{PrivateErr: fmt.Errorf("assertion: %w", csaml.ErrExpired)}, "expired"},
+		{"inresponse to mismatch", csaml.ErrRequestIDMismatch, "request_id_mismatch"},
+		{"replayed assertion", csaml.ErrAssertionReplayed, "assertion_replayed"},
+		{"non-success status", csaml.ErrBadStatus{Status: "urn:oasis:names:tc:SAML:2.0:status:Requester"}, "status_not_success"},
+		{"unclassified failure", errors.New("Authentication failed"), "unclassified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validationCategory(tc.err); got != tc.want {
+				t.Fatalf("validationCategory(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+	// Some library parse errors embed fragments of the posted XML in PrivateErr;
+	// only a fixed category may be derived from them.
+	raw := `invalid xml: <samlp:Response ID="secret-assertion-id">assertion data</samlp:Response>`
+	category := validationCategory(&csaml.InvalidResponseError{PrivateErr: errors.New(raw)})
+	if category != "unclassified" {
+		t.Fatalf("validationCategory(malformed) = %q", category)
+	}
+	if strings.Contains(category, "<") || strings.Contains(category, "assertion data") {
+		t.Fatalf("validation category leaks library details: %q", category)
 	}
 }
 

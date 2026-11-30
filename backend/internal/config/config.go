@@ -217,10 +217,6 @@ type SAMLConfig struct {
 	// account email (AEGIS_SAML_EMAIL_ATTRIBUTE, default email). When the
 	// attribute is absent the NameID is used if it is a valid email address.
 	EmailAttribute string
-	// DefaultRole is documented as the audit/default-role hint for SAML
-	// logins (AEGIS_SAML_DEFAULT_ROLE, default member). It is never applied:
-	// the stored account role always wins and SAML can never elevate one.
-	DefaultRole string
 	// SPCertFile and SPKeyFile optionally provide the SP signing/encryption
 	// certificate and private key (PEM). Both are set or both are empty; an
 	// empty pair makes the process generate a temporary self-signed pair at
@@ -240,9 +236,6 @@ const DefaultSAMLACSPath = "/saml/acs"
 
 // DefaultSAMLEmailAttribute is the documented default attribute name.
 const DefaultSAMLEmailAttribute = "email"
-
-// DefaultSAMLDefaultRole is the documented default audit/default-role hint.
-const DefaultSAMLDefaultRole = "member"
 
 // OIDCConfig is the OIDC single sign-on configuration (P5 batch D). Issuer is
 // the master switch: an empty issuer disables the feature entirely, and every
@@ -1310,7 +1303,6 @@ var samlKeys = []string{
 	"AEGIS_SAML_ACS_PATH",
 	"AEGIS_SAML_TENANT_SLUG",
 	"AEGIS_SAML_EMAIL_ATTRIBUTE",
-	"AEGIS_SAML_DEFAULT_ROLE",
 	"AEGIS_SAML_SP_CERT_FILE",
 	"AEGIS_SAML_SP_KEY_FILE",
 }
@@ -1389,6 +1381,14 @@ func loadSAML(c *Config) error {
 	if acsPath == SAMLMetadataPath || acsPath == SAMLLoginPath {
 		return errors.New("AEGIS_SAML_ACS_PATH must differ from the fixed " + SAMLMetadataPath + " and " + SAMLLoginPath + " paths")
 	}
+	// The ACS is mounted on the top-level router next to the fixed health probes.
+	// A path under /api would duplicate an existing POST route (Gin panics at
+	// startup on a duplicate method+path) and the probes are reserved by the
+	// deployment; refuse both at configuration time so a typo is a clear startup
+	// error instead of a router panic.
+	if acsPath == "/api" || strings.HasPrefix(acsPath, "/api/") || acsPath == "/healthz" || acsPath == "/readyz" {
+		return errors.New("AEGIS_SAML_ACS_PATH must not use the reserved /api, /healthz or /readyz paths")
+	}
 	c.SAML.ACSPath = acsPath
 	tenantSlug := strings.TrimSpace(os.Getenv("AEGIS_SAML_TENANT_SLUG"))
 	if tenantSlug == "" {
@@ -1403,13 +1403,6 @@ func loadSAML(c *Config) error {
 		return errors.New("AEGIS_SAML_EMAIL_ATTRIBUTE must be a non-empty single line of at most 128 bytes")
 	}
 	c.SAML.EmailAttribute = emailAttribute
-	defaultRole := strings.TrimSpace(env("AEGIS_SAML_DEFAULT_ROLE", DefaultSAMLDefaultRole))
-	switch defaultRole {
-	case "admin", "member", "viewer":
-	default:
-		return errors.New("AEGIS_SAML_DEFAULT_ROLE must be admin, member or viewer")
-	}
-	c.SAML.DefaultRole = defaultRole
 	certFile := strings.TrimSpace(os.Getenv("AEGIS_SAML_SP_CERT_FILE"))
 	keyFile := strings.TrimSpace(os.Getenv("AEGIS_SAML_SP_KEY_FILE"))
 	if (certFile == "") != (keyFile == "") {

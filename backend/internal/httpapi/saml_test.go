@@ -533,6 +533,12 @@ func TestSAMLMetadataAndPublicConfig(t *testing.T) {
 	if !strings.Contains(recorder.Body.String(), "X509Certificate") {
 		t.Fatal("SP metadata carries no certificate for the IdP to encrypt to")
 	}
+	// The document is rendered once and served for the life of the process; a
+	// startup-relative validUntil (library default: startup+48h) would turn into
+	// an expired document after two days of uptime.
+	if strings.Contains(recorder.Body.String(), "validUntil") {
+		t.Fatal("SP metadata carries a validUntil that expires while the process runs")
+	}
 
 	// The public probe advertises the feature without the IdP URL or tenant.
 	probe := request(h.handler, http.MethodGet, "/api/v1/public-config", "", "")
@@ -810,6 +816,57 @@ func TestSAMLInvalidTenant(t *testing.T) {
 	follow, noRedirect := h.browser(t)
 	form := h.runSAMLFlow(t, follow, "/")
 	assertSAMLError(t, h.postToACS(t, noRedirect, form), "tenant_invalid")
+}
+
+// TestSAMLSuspendedTenantIsRejected proves a suspended (not merely missing)
+// configured tenant fails the SAML login closed with tenant_invalid and never
+// issues a session.
+func TestSAMLSuspendedTenantIsRejected(t *testing.T) {
+	h := newSAMLHarness(t, samlHarnessOptions{})
+	linkedMember(t, h.service, h.db, "suspended-saml", "suspended-saml@example.com")
+	h.idp.setIdentity(fakeSAMLIdentity{
+		nameID:       "suspended-saml@example.com",
+		nameIDFormat: string(csaml.PersistentNameIDFormat),
+		attributes:   []csaml.Attribute{emailAssertionAttribute("email", "suspended-saml@example.com")},
+	})
+	if _, err := h.db.Exec(`UPDATE tenants SET status='suspended' WHERE id=$1`, tenants.DefaultID); err != nil {
+		t.Fatal(err)
+	}
+	follow, noRedirect := h.browser(t)
+	form := h.runSAMLFlow(t, follow, "/")
+	assertSAMLError(t, h.postToACS(t, noRedirect, form), "tenant_invalid")
+}
+
+// TestSAMLSameEmailInAnotherTenantIsNotMatched proves the account lookup is
+// scoped to AEGIS_SAML_TENANT_SLUG: an identical email in a second workspace
+// must neither authenticate that workspace's user nor expose its role.
+func TestSAMLSameEmailInAnotherTenantIsNotMatched(t *testing.T) {
+	h := newSAMLHarness(t, samlHarnessOptions{})
+	member := linkedMember(t, h.service, h.db, "saml-scoped", "shared@example.com")
+	// A second tenant holds an admin account with the same email; the SAML
+	// lookup must still resolve the configured tenant's member.
+	const otherTenantID = "aaaaaaaa-0000-0000-0000-000000000123"
+	insertHTTPTenant(t, h.db, otherTenantID, "otherspace")
+	other, err := h.service.CreateUser(context.Background(), auth.Actor{TenantID: otherTenantID}, "other-admin", "a-strong-password", "", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.db.Exec(`UPDATE auth_users SET email=$1 WHERE id=$2`, "shared@example.com", other.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.idp.setIdentity(fakeSAMLIdentity{
+		nameID:       "shared@example.com",
+		nameIDFormat: string(csaml.PersistentNameIDFormat),
+		attributes:   []csaml.Attribute{emailAssertionAttribute("email", "shared@example.com")},
+	})
+	follow, noRedirect := h.browser(t)
+	form := h.runSAMLFlow(t, follow, "/")
+	session := assertSAMLSuccess(t, h.postToACS(t, noRedirect, form), "/")
+	tokens := refreshWithCookie(t, h.handler, session)
+	if tokens.User.ID != member.ID || tokens.User.Role != "member" ||
+		tokens.User.Tenant == nil || tokens.User.Tenant.Slug != tenants.DefaultSlug {
+		t.Fatalf("SAML login resolved a cross-tenant account: %+v", tokens.User)
+	}
 }
 
 // ---------------------------------------------------------------------------

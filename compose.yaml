@@ -176,13 +176,17 @@ x-api: &api
     # samlEnabled=false. Setting any other AEGIS_SAML_* variable while the switch
     # is false fails startup on purpose. Exactly one of the IdP metadata URL or
     # file is required; the URL must be https (loopback http only for local
-    # tests), and AEGIS_PUBLIC_BASE_URL above is then required (entityID/ACS
-    # origin; https, may carry a reverse-proxy path prefix). Users are mapped by
-    # the signed assertion email to existing accounts of AEGIS_SAML_TENANT_SLUG:
+    # tests) and every redirect hop follows the same policy, while
+    # AEGIS_PUBLIC_BASE_URL above is then required (entityID/ACS origin;
+    # https, may carry a reverse-proxy path prefix). Users are mapped by the
+    # signed assertion email to existing accounts of AEGIS_SAML_TENANT_SLUG:
     # no auto-provisioning, no IdP-initiated login, no SLO and no multiple IdPs.
     # The SP certificate pair is optional; without it a temporary self-signed
-    # pair is generated at startup and the SP metadata changes on every restart
-    # (mount the two PEM files read-only and set both paths for production, e.g.
+    # pair is generated at startup and the SP metadata changes on every restart.
+    # A temporary pair only works for a single replica (the request-tracking
+    # cookie is signed with it and the IdP encrypts assertions to it); every
+    # replica must mount the SAME fixed pair for multi-replica deployments.
+    # Mount the two PEM files read-only and set both paths for production, e.g.
     # volumes: ['/etc/aegisflow/saml-sp.crt:/etc/aegisflow/saml-sp.crt:ro',
     #           '/etc/aegisflow/saml-sp.key:/etc/aegisflow/saml-sp.key:ro']).
     AEGIS_SAML_ENABLED: ${AEGIS_SAML_ENABLED:-false}
@@ -192,7 +196,6 @@ x-api: &api
     AEGIS_SAML_ACS_PATH: ${AEGIS_SAML_ACS_PATH:-}
     AEGIS_SAML_TENANT_SLUG: ${AEGIS_SAML_TENANT_SLUG:-}
     AEGIS_SAML_EMAIL_ATTRIBUTE: ${AEGIS_SAML_EMAIL_ATTRIBUTE:-}
-    AEGIS_SAML_DEFAULT_ROLE: ${AEGIS_SAML_DEFAULT_ROLE:-}
     AEGIS_SAML_SP_CERT_FILE: ${AEGIS_SAML_SP_CERT_FILE:-}
     AEGIS_SAML_SP_KEY_FILE: ${AEGIS_SAML_SP_KEY_FILE:-}
     AEGIS_ALLOWED_ORIGINS: ${AEGIS_ALLOWED_ORIGINS:-http://localhost:5173}

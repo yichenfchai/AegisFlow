@@ -247,13 +247,21 @@ func New(ctx context.Context, accounts Accounts, options Options) (*Service, err
 		logger = slog.Default()
 	}
 	sp := saml.ServiceProvider{
-		EntityID:          entityID,
-		Key:               key,
-		Certificate:       certificate,
-		MetadataURL:       *joinBaseURL(base, MetadataPath),
-		AcsURL:            *joinBaseURL(base, acsPath),
-		IDPMetadata:       metadata,
-		AllowIDPInitiated: false,
+		EntityID:    entityID,
+		Key:         key,
+		Certificate: certificate,
+		// The SP metadata document is rendered once at startup and served for the
+		// life of the process (and imported into the IdP by an operator or
+		// refreshed from /saml/metadata periodically). The library default would
+		// stamp validUntil = startup + 48h, so after two days of uptime the served
+		// document would already be expired and a metadata-refreshing IdP would
+		// reject it. The document is fixed by the configured SP key pair instead,
+		// so omit the optional validity window entirely.
+		MetadataOmitValidUntil: true,
+		MetadataURL:            *joinBaseURL(base, MetadataPath),
+		AcsURL:                 *joinBaseURL(base, acsPath),
+		IDPMetadata:            metadata,
+		AllowIDPInitiated:      false,
 		// Only the HTTP-POST response binding is served; advertising the
 		// artifact binding would promise a back-channel endpoint that does not
 		// exist.
@@ -392,12 +400,12 @@ func (s *Service) Complete(ctx context.Context, w http.ResponseWriter, r *http.R
 		s.logger.WarnContext(ctx, "SAML request tracker cookie could not be cleared", "requestId", requestID)
 	}
 	if parseErr != nil {
-		// The library's public error is intentionally opaque
-		// ("Authentication failed"); PrivateErr names the failed check (signature,
-		// audience, destination, time conditions, InResponseTo, ...) and never
-		// contains the assertion itself, so operators get a diagnostic without
-		// exposing the document.
-		s.logger.WarnContext(ctx, "SAML assertion rejected", "requestId", requestID, "error", validationCause(parseErr))
+		// Log only a fixed failure category derived from the library's sentinel
+		// errors: the raw PrivateErr is diagnostic but some parse errors embed
+		// fragments of the posted XML (base64/XML decode failures), which must not
+		// reach the logs. Operators still get the failed check without the
+		// document.
+		s.logger.WarnContext(ctx, "SAML assertion rejected", "requestId", requestID, "category", validationCategory(parseErr))
 		return nil, "", fail(CodeAssertionInvalid, parseErr)
 	}
 	redirectTo = redirectFromTrackedURI(trackedRequest.URI)
@@ -446,15 +454,51 @@ func (s *Service) Complete(ctx context.Context, w http.ResponseWriter, r *http.R
 	return tokens, redirectTo, nil
 }
 
-// validationCause unwraps the library's opaque InvalidResponseError to the
-// internal cause for operator logs. The cause describes the failed check only
-// and never carries the assertion document.
-func validationCause(err error) error {
+// validationCategory maps a library validation error to a fixed,
+// low-cardinality operator category. The library's InvalidResponseError hides
+// the cause in PrivateErr; that cause is useful for diagnostics but some
+// parse/decode errors embed fragments of the posted XML, so only the matched
+// category is logged (never the raw error text).
+func validationCategory(err error) string {
 	var invalid *saml.InvalidResponseError
 	if errors.As(err, &invalid) && invalid.PrivateErr != nil {
-		return invalid.PrivateErr
+		err = invalid.PrivateErr
 	}
-	return err
+	var badStatus saml.ErrBadStatus
+	switch {
+	case errors.As(err, &badStatus):
+		return "status_not_success"
+	case errors.Is(err, saml.ErrAssertionReplayed):
+		return "assertion_replayed"
+	case errors.Is(err, saml.ErrRequestIDMismatch):
+		return "request_id_mismatch"
+	case errors.Is(err, saml.ErrInvalidSignature):
+		return "signature_invalid"
+	case errors.Is(err, saml.ErrUntrustedCertificate), errors.Is(err, saml.ErrInvalidCertificate):
+		return "certificate_untrusted"
+	case errors.Is(err, saml.ErrCertificateNotValidNow):
+		return "certificate_expired"
+	case errors.Is(err, saml.ErrAudienceMismatch):
+		return "audience_mismatch"
+	case errors.Is(err, saml.ErrDestinationMismatch):
+		return "destination_mismatch"
+	case errors.Is(err, saml.ErrIssuerMismatch):
+		return "issuer_mismatch"
+	case errors.Is(err, saml.ErrExpired):
+		return "expired"
+	case errors.Is(err, saml.ErrNotYetValid):
+		return "not_yet_valid"
+	case errors.Is(err, saml.ErrDecryptionFailed):
+		return "decryption_failed"
+	case errors.Is(err, saml.ErrMalformedMessage), errors.Is(err, saml.ErrMissingElement):
+		return "malformed_message"
+	case errors.Is(err, saml.ErrRelayStateTooLong):
+		return "relay_state_too_long"
+	case errors.Is(err, saml.ErrUnsupported):
+		return "unsupported"
+	default:
+		return "unclassified"
+	}
 }
 
 // recordFailure writes the audited failure row with a detached, bounded context
@@ -560,6 +604,21 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// validateMetadataFetchURL applies one policy to the configured IdP metadata URL
+// and to every redirect hop: http(s) only, and plain http only for a loopback
+// host. Reusing the initial policy on each hop prevents an https metadata URL
+// from being downgraded (or redirected into an arbitrary plain-HTTP host) by the
+// remote server.
+func validateMetadataFetchURL(parsed *url.URL) error {
+	if parsed == nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("SAML metadata URL must be an absolute http(s) URL")
+	}
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return errors.New("SAML metadata URL must use https unless the host is loopback")
+	}
+	return nil
+}
+
 // loadIDPMetadata reads the configured metadata source once. Only an http(s)
 // URL is accepted and every redirect hop is checked the same way; the document
 // size is bounded.
@@ -570,11 +629,11 @@ func loadIDPMetadata(ctx context.Context, options Options) (*saml.EntityDescript
 		return nil, errors.New("SAML metadata URL and file are mutually exclusive")
 	case options.MetadataURL != "":
 		parsed, err := url.Parse(options.MetadataURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		if err != nil {
 			return nil, errors.New("SAML metadata URL must be an absolute http(s) URL")
 		}
-		if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
-			return nil, errors.New("SAML metadata URL must use https unless the host is loopback")
+		if err = validateMetadataFetchURL(parsed); err != nil {
+			return nil, err
 		}
 		client := options.HTTPClient
 		if client == nil {
@@ -588,10 +647,7 @@ func loadIDPMetadata(ctx context.Context, options Options) (*saml.EntityDescript
 					if len(via) >= maxRedirects {
 						return errors.New("too many metadata redirects")
 					}
-					if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-						return errors.New("metadata redirect must stay on http(s)")
-					}
-					return nil
+					return validateMetadataFetchURL(req.URL)
 				},
 			}
 		}
@@ -682,6 +738,12 @@ func validateIDPMetadata(metadata *saml.EntityDescriptor) error {
 	parsed, err := url.Parse(redirectLocation)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return errors.New("SAML metadata SingleSignOnService location must be an absolute http(s) URL")
+	}
+	// The browser is redirected to this location with the AuthnRequest; plain
+	// HTTP would expose the request and the tracking cookie on the network, so
+	// apply the same non-loopback HTTPS rule as the metadata URL itself.
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return errors.New("SAML metadata SingleSignOnService location must use https unless the host is loopback")
 	}
 	if !hasSigningCertificate {
 		return errors.New("SAML metadata has no usable signing certificate")
