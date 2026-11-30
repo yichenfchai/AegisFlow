@@ -125,19 +125,35 @@ nginx -t && nginx -s reload
 
 - **与 `AEGIS_DB_MAX_OPEN` 的关系（最重要）**：运行中构建会持续使用连接池——每个构建 300ms 一次状态看门狗读、500ms 一次日志批量写、阶段状态更新与终态写入；HTTP 请求、迁移、`cmd/tenant`、备份与监控也要用同一 PostgreSQL。`AEGIS_BUILD_WORKERS` 不改变连接池上限，只增加并发占用，因此必须明显小于 `AEGIS_DB_MAX_OPEN`：保守起点是单副本预留 `workers + 8` 个连接（例如 `AEGIS_DB_MAX_OPEN=20`、2 副本时 workers ≤ 4），并为 PostgreSQL `max_connections` 保留 20–30% 冗余给迁移/备份/监控/人工操作。不要用大幅提高 `AEGIS_DB_MAX_OPEN` 的方式换并发：连接是部署级稀缺资源，连接总预算仍是「副本数 × `AEGIS_DB_MAX_OPEN`」。
 - **CPU/内存**：`none`/`user` 模式每个并发构建是一条独立进程树；`container` 模式每个并发构建是一个一次性容器，同时占用 `AEGIS_BUILD_CPU`、`AEGIS_BUILD_MEMORY`、`AEGIS_BUILD_PIDS` 上限。按 `workers × (单构建上限 + 编译工具链/语言运行时开销)` 预留宿主 CPU 与内存；示例 compose 的默认 1 是有意保守值，单机建议从 2 起步观察，不要超过宿主实际核数。
-- **磁盘**：每个并发构建都有自己的临时工作区，大小上限是 `AEGIS_BUILD_DISK`（默认 2g，超限由看门狗取消构建），因此临时目录所在磁盘至少按 `workers × AEGIS_BUILD_DISK` 预留（clone 与生成文件同时存在）；构建产物另受 `AEGIS_ARTIFACT_MAX_BYTES`/`AEGIS_ARTIFACT_MAX_FILES` 限制，`AEGIS_ARTIFACT_DIR` 的容量按成功构建速率与保留策略单独规划（见「构建产物存储、保留期与签名分发」）。构建缓存（批次 2）的容量按「项目/分支数 × 单缓存上限 `AEGIS_BUILD_CACHE_MAX_BYTES`」与保留策略规划：缓存目录与构建工作区通常在同一块共享盘上，恢复会额外占用最多一个缓存上限的空间（见「构建缓存存储」）。
+- **磁盘**：每个并发构建都有自己的临时工作区，大小上限是 `AEGIS_BUILD_DISK`（默认 2g，超限由看门狗取消构建），因此临时目录所在磁盘至少按 `workers × AEGIS_BUILD_DISK` 预留（clone 与生成文件同时存在）；构建产物另受 `AEGIS_ARTIFACT_MAX_BYTES`/`AEGIS_ARTIFACT_MAX_FILES` 限制。local 后端要按成功构建速率与保留策略规划 `AEGIS_ARTIFACT_DIR` 容量；s3 后端则规划 bucket 容量/请求成本与网络出口带宽（见「构建产物存储、保留期与签名分发」）。构建缓存（批次 2）的容量按「项目/分支数 × 单缓存上限 `AEGIS_BUILD_CACHE_MAX_BYTES`」与保留策略规划：缓存目录与构建工作区通常在同一块共享盘上，恢复会额外占用最多一个缓存上限的空间（见「构建缓存存储」）。
 - **连接**：开启构建缓存后，每次 restore/save 还会短暂占用一个**独立连接**持有 PostgreSQL 会话级 advisory lock（等待同一键的锁时也占着该连接，最多 30s）。连接预算在 `workers + 8` 之外再预留 `workers` 个连接（例如 `AEGIS_DB_MAX_OPEN=20`、workers=2 时共约 12 个），见「构建容量与并发调优」。
 - **关闭与接管**：worker ctx 取消后不再领取新构建，正在执行的构建按既有语义收尾（服务退出 → `interrupted`，阶段 running→cancelled、queued→skipped），构建 worker 有有界等待（执行协程 15s、进程退出前等待 10s）后才退出；`docker stop`/compose `stop_grace_period` 建议 ≥ 15s。进程被强杀时未收尾的 `running` 行由下一个持租约副本在启动时按既有 `RecoverInterrupted` 标记 `interrupted`，不会重复执行。
 - **观测**：启动日志 `build workers configured` 与租约日志 `build worker lease acquired` 都带 `workers` 字段；`AEGIS_METRICS_ADDR` 的 `aegisflow_builds{status="queued|running"}` 可观察队列水位。建议告警覆盖持续堆积（queued 上升且 running 长期不低于 workers）、构建超时率与失败率、构建临时目录磁盘水位与 PostgreSQL 连接使用率。
 
 ## 构建产物存储、保留期与签名分发
 
-批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端目录，并可通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR` 时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。增强批次 3 在此基础上增加**显式保留期 GC**（运维命令，默认 dry-run，服务端不自动删除）与**签名分发**（部署目标用短时签名 URL 拉取产物，未配置 secret 时保持关闭）。
+批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端存储，并可通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR`（且 `AEGIS_ARTIFACT_STORAGE` 保持默认 `local`）时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。增强批次 3 在此基础上增加**显式保留期 GC**（运维命令，默认 dry-run，服务端不自动删除）与**签名分发**（部署目标用短时签名 URL 拉取产物，未配置 secret 时保持关闭）。**增强批次 5 起字节存储可切换到 S3 兼容对象存储**（`AEGIS_ARTIFACT_STORAGE=s3`，无需本地共享目录，见下），API 与数据库契约不变。
 
-- **目录**：`AEGIS_ARTIFACT_DIR` 指向专用目录（示例 compose 为 `/var/lib/aegisflow/artifacts`，镜像已预建并由非 root 用户 `aegis` 持有）。不要指向系统目录、数据库数据目录或 Web 根目录；文件是服务端内部存储，只应通过 API 提供。单构建上限 `AEGIS_ARTIFACT_MAX_BYTES`（默认 512MiB，1MiB–10GiB）与 `AEGIS_ARTIFACT_MAX_FILES`（默认 1000，1–10000）用于限制一次构建可写出的量；注意产物复制发生在磁盘看门狗统计之外，这两个上限才是产物目录的保护。
+- **目录（local 后端，默认）**：`AEGIS_ARTIFACT_DIR` 指向专用目录（示例 compose 为 `/var/lib/aegisflow/artifacts`，镜像已预建并由非 root 用户 `aegis` 持有）。不要指向系统目录、数据库数据目录或 Web 根目录；文件是服务端内部存储，只应通过 API 提供。**s3 模式不使用也不允许配置该目录**（设置即启动失败），因此 s3 部署无需挂载该卷。单构建上限 `AEGIS_ARTIFACT_MAX_BYTES`（默认 512MiB，1MiB–10GiB）与 `AEGIS_ARTIFACT_MAX_FILES`（默认 1000，1–10000）用于限制一次构建可写出的量；注意产物写入发生在磁盘看门狗统计之外，这两个上限才是产物存储的保护（local 目录容量或对象存储配额）。
 - **权限与安全**：根目录/构建目录 `0700`、文件 `0600`；只收集工作目录内普通文件（不跟随符号链接，校验路径不逃逸），复制先写临时文件再 rename 并流式计算 sha256，绝不执行产物内容。产物内容本身不做脱敏：不要把秘密写进构建输出文件。**终态原子性（修复批次 C）**：构建 succeeded 状态与产物行在同一事务内 CAS 提交（仅当构建仍为 running），取消/中断竞态不会留下可下载的产物行；收集失败或事务回滚会删除已复制文件。构建日志里的收集失败 system 行只保留相对产物路径与操作系统原因，宿主产物根目录/临时工作区以 `<artifact root>`/`<build workspace>` 占位，项目可见者（含 viewer）看不到宿主绝对路径；API 返回的产物名与 `Content-Disposition` 会过滤控制字符与 Unicode 双向/格式控制符。
-- **多副本**：构建收集只由持 worker 租约的副本执行，但**下载可能落到任意副本**。单机多副本（示例 compose）必须让所有副本挂载同一个可写共享卷；跨主机部署需要 NFS/共享文件系统（或后续对象存储），否则一部分下载会 404。单副本部署（或下载只经同一主机）无此要求。
-- **保留期与 GC（增强批次 3）**：`AEGIS_ARTIFACT_RETENTION_DAYS`（整数 0–3650，默认 0）只被维护命令读取，服务端本身**从不自动删除**；0 表示永久保留，此时 `cmd/artifact-gc` 拒绝运行。设置 1–3650 后，通过**显式调度**执行 `artifact-gc`：默认 dry-run 只打印统计（`would_delete_rows/would_delete_files/bytes/missing_files/skipped_referenced/failed`），确认后加 `-apply`；`-batch`（默认 1000，1–10000）控制每页读取行数，`-include-referenced` 允许删除仍被部署引用的产物，`-prune-orphans` 额外清理没有 DB 行的文件与空目录，`-timeout` 为整体截止时间。命令需要 `AEGIS_DATABASE_URL`、`AEGIS_ARTIFACT_DIR`（**必须已挂载且存在**；缺失/不是目录会直接失败，绝不会把“卷没挂上”当成文件都已丢失）与保留期变量，只打印 `<artifact root>` 占位符、不输出宿主路径。单行失败会打印错误并以非 0 退出，但不会中止整次清理；建议先在低峰跑一次 dry-run 评估数量，再开启定时任务。
+- **多副本**：构建收集只由持 worker 租约的副本执行，但**下载可能落到任意副本**。local 后端：单机多副本（示例 compose）必须让所有副本挂载同一个可写共享卷；跨主机部署需要 NFS/共享文件系统，否则一部分下载会 404。**s3 后端没有这个限制**：所有副本直连同一个 bucket，任意副本都能下载任一副本收集的产物，跨主机部署优先选 s3。
+- **S3 兼容后端（增强批次 5）**：`AEGIS_ARTIFACT_STORAGE=s3` 后用 `AEGIS_ARTIFACT_S3_ENDPOINT`（如 `https://s3.example.com:9000` 或内网 `http://minio:9000`）、`AEGIS_ARTIFACT_S3_BUCKET`、`AEGIS_ARTIFACT_S3_ACCESS_KEY`/`AEGIS_ARTIFACT_S3_SECRET_KEY` 启用；`AEGIS_ARTIFACT_S3_REGION`（默认 `us-east-1`）、`AEGIS_ARTIFACT_S3_PATH_STYLE`（默认 true，MinIO/Ceph RGW 需要的 path-style）、`AEGIS_ARTIFACT_S3_PREFIX`（可选对象键前缀）与 `AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY`（默认 false）可选。**静态凭据只来自环境变量**（不读取实例角色/ambient 凭据链），启动只校验语法、不列桶/不做 HEAD（受限账号可以没有 ListBucket/HeadBucket 权限）；首次 Put/Get 失败会清晰地让构建 failed 或下载 500。使用**专用 IAM 用户/访问密钥**，最小权限策略（把 bucket/prefix 换成实际值）：
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+        "Resource": "arn:aws:s3:::<bucket>/<prefix>/*"
+      }
+    ]
+  }
+  ```
+  不需要 `s3:ListBucket`（本批不做对象枚举/`-prune-orphans`）；需要 bucket 生命周期策略时由存储管理员单独配置。**TLS**：https endpoint 复用全局 `AEGIS_TLS_CA_FILE`/`AEGIS_TLS_MIN_VERSION`（私有 CA 只需挂载 PEM 并设置该变量），自签端点优先配 CA；`AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY=true` 只是测试/自签内网 fallback，`cmd/server` 会告警，生产不要开启。plain `http://` endpoint（内网 MinIO 常见）允许，但**凭据与产物字节明文传输**，必须只在可信内部网络/服务网格内使用，跨主机/公网必须 https。
+- **切换与迁移**：从 local 切到 s3 **不迁移历史对象**——历史行的 `storage_key` 指向本地布局，切换后这些下载 404。保留历史下载的方案：先在 local 模式下用足够长的保留期继续服务，确认旧产物不再需要（或已按 GC 清理）后再切换；或保留原 `AEGIS_ARTIFACT_DIR` 卷只读归档（但旧二进制才能按其布局服务）。不要为了避免 404 在 s3 模式下继续配置本地目录（启动会失败）。反向切换同理：s3 收集的产物在 local 后端下无法读取。**凭据轮换**：本批只有静态 access/secret key，轮换需更新环境变量并**滚动重启所有副本**（收集/下载路径都持客户端），旧密钥在轮换期间若立即失效，正在进行的构建/下载会失败（构建不会留下部分行，下载返回 500/404）；建议先在对象存储侧创建新密钥、滚动重启、再停用旧密钥，并保持 bucket policy 不依赖单一密钥。多个部署/租户可通过 `AEGIS_ARTIFACT_S3_PREFIX` 隔离前缀，但共享 bucket 时的配额/生命周期要统一规划。
+- **保留期与 GC（增强批次 3/5）**：`AEGIS_ARTIFACT_RETENTION_DAYS`（整数 0–3650，默认 0）只被维护命令读取，服务端本身**从不自动删除**；0 表示永久保留，此时 `cmd/artifact-gc` 拒绝运行。设置 1–3650 后，通过**显式调度**执行 `artifact-gc`：默认 dry-run 只打印统计（`storage=local|s3 retention_days/would_delete_rows/would_delete_files/bytes/missing_files/skipped_referenced/failed`），确认后加 `-apply`；`-batch`（默认 1000，1–10000）控制每页读取行数，`-include-referenced` 允许删除仍被部署引用的产物，`-prune-orphans`（**仅 local**）额外清理没有 DB 行的文件与空目录，`-timeout` 为整体截止时间。命令读取与服务器相同的后端配置：local 模式需要 `AEGIS_DATABASE_URL`、`AEGIS_ARTIFACT_DIR`（**必须已挂载且存在**；缺失/不是目录会直接失败，绝不会把“卷没挂上”当成文件都已丢失）与保留期变量；s3 模式需要 `AEGIS_DATABASE_URL`、`AEGIS_ARTIFACT_S3_*`（含可选 `AEGIS_TLS_*` 私有 CA）与保留期变量，**不需要本地目录**。s3 模式拒绝 `-prune-orphans`（对象存储没有目录树可走、本批也没有 List/清单能力），请改用 bucket 生命周期/对象清单对账（见下）。local 只打印 `<artifact root>` 占位符、不输出宿主路径；s3 错误不含凭据。单行失败会打印错误并以非 0 退出，但不会中止整次清理；建议先在低峰跑一次 dry-run 评估数量，再开启定时任务。
+  - **s3 的孤儿对象与 lifecycle**：`-include-referenced`/保留期的行删除与对象删除是幂等的；数据库回滚清理失败可能留下**没有 DB 行的对象**，本批不提供在线枚举清理，可用对象清单（S3 Inventory）或 `ListObjectsV2` 对账后手工删除，或配置 bucket lifecycle **只针对确定无人引用的前缀/对象年龄**（lifecycle 无法感知 `build_artifacts` 引用，配置过期的生命周期会把仍被部署引用的产物一并删除——必须让对象保留期**明显长于**数据库保留期并留出人工恢复窗口）。另外建议在 bucket 上开启 `AbortIncompleteMultipartUpload`（本批只做单次 PUT，不会产生分片，但其它工具/未来版本可能产生）与版本控制/对象锁策略由存储管理员评估。
   - **被引用产物的语义**：默认**跳过**仍被 `deployments.artifact_id` 引用的产物（删除会让该部署的产物下载变成 404）；`-include-referenced` 时按保留期删除，行删除触发既有 `ON DELETE SET NULL`——部署记录里的 `artifact` 快照（name/path/size/sha256）仍保留、`artifact.id` 变空串、详情页提示「历史产物记录已清理」，但**下载返回 404**。需要保留可下载历史时不要加该 flag，或把保留期设得比部署保留期长。`-prune-orphans` 只清理数据库完全不知道的文件（含符号链接本身，不跟随目标）与清理后为空的目录；删除文件后空的 build 目录在 `-apply` 时自动清理。
   - **cron 示例**（维护主机或后端容器内，先构建二进制 `go build -o /usr/local/bin/artifact-gc ./cmd/artifact-gc`）：
     ```cron
@@ -146,6 +162,16 @@ nginx -t && nginx -s reload
       AEGIS_DATABASE_URL='postgres://...' AEGIS_ARTIFACT_DIR=/var/lib/aegisflow/artifacts \
       AEGIS_ARTIFACT_RETENTION_DAYS=30 \
       /usr/local/bin/artifact-gc -apply -prune-orphans >> /var/log/aegisflow-artifact-gc.log 2>&1
+    ```
+  - **s3 后端的 cron 示例**（不需要挂载产物卷；`-prune-orphans` 不能用于 s3）：
+    ```cron
+    # 每天 03:30 清理 30 天前的产物对象与行（s3 后端）
+    30 3 * * * cd /srv/aegisflow/backend && \
+      AEGIS_DATABASE_URL='postgres://...' \
+      AEGIS_ARTIFACT_STORAGE=s3 AEGIS_ARTIFACT_S3_ENDPOINT=https://s3.example.com:9000 \
+      AEGIS_ARTIFACT_S3_BUCKET=aegis-artifacts AEGIS_ARTIFACT_S3_ACCESS_KEY=... \
+      AEGIS_ARTIFACT_S3_SECRET_KEY=... AEGIS_ARTIFACT_RETENTION_DAYS=30 \
+      /usr/local/bin/artifact-gc -apply >> /var/log/aegisflow-artifact-gc.log 2>&1
     ```
   - **Kubernetes CronJob 示例**（镜像默认只构建 `server`；可自行构建包含 `artifact-gc` 的维护镜像，或用带 Go 工具链的镜像挂载源码执行 `go run ./cmd/artifact-gc`）：
     ```yaml
@@ -185,10 +211,10 @@ nginx -t && nginx -s reload
                   persistentVolumeClaim:
                     claimName: aegisflow-artifacts
     ```
-    多副本部署时建议只由**一个**调度入口执行（命令本身幂等、重复运行安全，但没有跨副本互斥锁；`-apply` 期间与正在执行的构建/下载并发是安全的：GC 只处理早于保留期的行，文件被删除后下载返回 404，Windows 上被占用文件会保留到下次重试）。**磁盘规划**：按「每日成功构建数 × 平均产物大小 × 保留天数」估算目录容量并额外留 inode 余量；产物不压缩、不去重，同一内容被多个构建收集时各存一份，GC 只释放保留期外的文件。
-- **备份**：构建产物文件与 PostgreSQL 分开备份。可以用文件系统快照/对象存储同步备份整个根目录；`build_artifacts` 行在数据库备份中，但**没有文件时下载只能 404**，因此数据库与产物目录应尽量在同一备份时点。恢复后建议抽样下载验证。若启用了保留期，恢复旧备份时注意 GC 可能已经删除了比备份更老的行/文件：按备份时点重建目录后再跑 dry-run 核对，不要直接对恢复库执行 `-apply` 直到确认保留策略。
-- **监控建议**：监控产物目录容量与 inode 数、构建失败日志中的 `build artifacts could not be collected`/`could not be recorded`、下载 404 率、`artifact-gc` 的退出码与 `failed=`/`skipped_referenced=` 统计，以及 `AEGIS_ARTIFACT_MAX_BYTES` 触发频率（频繁触发说明项目 glob 或构建输出需要调整）。
-- **边界**：无压缩、无对象存储/分布式存储抽象、无 Range/断点续传约定；单文件上限即总上限；产物原样保存，不提供病毒扫描或内容类型校验。GC 是显式运维命令，无自动调度、无对象存储后端、无多副本互斥锁。构建缓存是独立目录（见「构建缓存存储」），不与产物共用保留/备份策略。
+    多副本部署时建议只由**一个**调度入口执行（命令本身幂等、重复运行安全，但没有跨副本互斥锁；`-apply` 期间与正在执行的构建/下载并发是安全的：GC 只处理早于保留期的行，文件被删除后下载返回 404，Windows 上被占用文件会保留到下次重试；s3 DeleteObject 幂等，重复运行安全）。s3 后端的 CronJob 把上例的 `AEGIS_ARTIFACT_DIR` 与 `volumeMounts`/`volumes` 换成 `AEGIS_ARTIFACT_STORAGE=s3` 与 `AEGIS_ARTIFACT_S3_*`（凭据用 Secret），不需要 PVC。**容量规划**：local 按「每日成功构建数 × 平均产物大小 × 保留天数」估算目录容量并额外留 inode 余量；s3 同样按对象总量估算 bucket 容量与请求成本（GET 下载、PUT 上传、DELETE 清理各计一次请求），产物不压缩、不去重，同一内容被多个构建收集时各存一份，GC 只释放保留期外的对象。
+- **备份**：构建产物字节与 PostgreSQL 分开备份。local 模式用文件系统快照/对象存储同步备份整个根目录；s3 模式由对象存储自身的版本控制/跨区复制/备份策略负责（开启 bucket versioning 后误删可恢复，但注意对象版本也会计费；审计/合规场景按组织策略保留），并把**同一套 S3 配置（endpoint/bucket/prefix/凭据来源）纳入部署配置备份**。`build_artifacts` 行在数据库备份中，但**没有对象时下载只能 404**，因此数据库与产物存储应尽量在同一备份时点。恢复后建议抽样下载验证；local→s3 或 s3→local 切换后历史对象不迁移（见上「切换与迁移」）。若启用了保留期，恢复旧备份时注意 GC 可能已经删除了比备份更老的行/对象：按备份时点重建存储后再跑 dry-run 核对，不要直接对恢复库执行 `-apply` 直到确认保留策略。
+- **监控建议**：local 监控产物目录容量与 inode 数；s3 监控 bucket 对象数/容量、请求 4xx/5xx 与延迟（`s3:PutObject`/`GetObject`/`DeleteObject`）、凭据过期/权限错误（`AccessDenied`/`NoSuchBucket`）；两者都监控构建失败日志中的 `build artifacts could not be collected`/`could not be recorded`、下载 404/500 率、`artifact-gc` 的退出码与 `failed=`/`skipped_referenced=` 统计，以及 `AEGIS_ARTIFACT_MAX_BYTES` 触发频率（频繁触发说明项目 glob 或构建输出需要调整）。
+- **边界**：无压缩、无 Range/断点续传约定；单文件上限即总上限；产物原样保存，不提供病毒扫描或内容类型校验。**S3 后端**：单次 `PutObject` 上限（AWS S3 为 5GiB）以下才能成功——未实现 multipart 上传，`AEGIS_ARTIFACT_MAX_BYTES` 超过存储单 PUT 上限时大产物会让构建失败；无服务端加密/KMS/Object Lock/存储类配置（由 bucket 策略负责）；无 List/对象清单清理与 lifecycle 自动化（`-prune-orphans` 仅 local）；只支持静态 access/secret key（无 STS/AssumeRole/session token），轮换需重启全部副本；从 local 切换 s3 不迁移历史对象。GC 是显式运维命令，无自动调度、无多副本互斥锁。构建缓存是独立目录（见「构建缓存存储」），**本批未迁移到 S3**，不与产物共用保留/备份策略。
 - **部署记录与产物关联（批次 H4）**：部署创建/回滚可选择性关联一条同项目成功构建收集到的产物（schema v24 在 `deployments` 上保存产物元数据快照）。这是**追溯记录**；增强批次 3 起，若配置了签名分发，部署 payload 会额外携带产物元数据与短时签名下载 URL（见下），由目标自行拉取，平台不主动推送内容。产物行/磁盘文件被清理后，历史部署仍显示快照（`artifact.id` 为空、详情页提示「历史产物记录已清理」，下载 404）；若用 `-include-referenced` 清理，即使部署行仍在也会进入该状态。备份时部署记录的产物快照随 PostgreSQL 一起备份，产物明文文件按上文单独备份。回滚会继承被回滚源部署的产物快照，但不会重新上传/分发产物文件（回滚部署的 payload 也会携带继承快照的元数据；快照的产物行已清理时没有 URL）。
 - **签名分发（增强批次 3，默认关闭）**：设置 `AEGIS_ARTIFACT_DOWNLOAD_SECRET`（16–256 字节，独立随机值）后，部署执行时会在 payload 的 `artifact` 块中追加 `downloadUrl` 与 `expiresAt`：
   ```json
@@ -258,7 +284,8 @@ nginx -t && nginx -s reload
 | 对象 | 说明 | 丢失的后果 |
 | --- | --- | --- |
 | PostgreSQL 数据 | 用户、密码哈希、会话/refresh 哈希、项目（含多阶段构建配置 `project_build_stages`、构建产物 glob `project_artifact_paths` 与构建缓存 glob `project_cache_paths`）、构建与构建日志（含阶段快照 `build_stages`）、构建产物行（`build_artifacts`，文件在磁盘上）、部署目标（含密文 `secret_cipher`）、部署任务（含 schema v24 的产物关联快照 `artifact_id/artifact_name/artifact_path/artifact_size/artifact_sha256`）与部署事件、审批、审批通知 outbox、审查记录与部署的审查引用（`deployments.review_id`）、审查外部结果与审查通知 outbox、项目自动化策略（`project_policies`）、项目私有仓库凭据（`project_repo_credentials`，密文）、审计 | 无法恢复账号、历史、审查记录与待处理审批；未投递的通知事件丢失（审批/审查状态本身在各自业务表）；项目策略丢失后该项目回到默认关闭门禁（部署不再被策略拦截）；仓库凭据丢失后私有仓库构建失败，需重新保存 token；阶段配置/快照丢失后已触发构建无法展示阶段时间线（但仍按快照执行），需从备份恢复；产物行丢失后即使文件还在也无法通过接口下载，需从备份恢复；构建缓存配置丢失后项目不再恢复/保存缓存（构建仍正确，只是变慢），磁盘缓存文件可丢弃重建；部署的产物关联快照丢失后历史部署不再显示关联产物（`artifact:null`），需从备份恢复 |
-| 构建产物文件 | `AEGIS_ARTIFACT_DIR` 下的 `<buildId>/<sha256[:12]>-<name>` 文件（构建产物内容，见「构建产物存储、保留期与签名分发」） | 数据库行仍在但下载返回 404；需要重新构建或从文件备份恢复。与数据库备份放在同一时点并分开存放介质；若配置了 `AEGIS_ARTIFACT_RETENTION_DAYS` 定时 GC，旧备份恢复后可能已缺少 GC 删除的行/文件，恢复演练要以 dry-run 核对而不是直接 `-apply` |
+| 构建产物文件（local 后端） | `AEGIS_ARTIFACT_DIR` 下的 `<buildId>/<序号>-<name>` 文件（构建产物内容，见「构建产物存储、保留期与签名分发」） | 数据库行仍在但下载返回 404；需要重新构建或从文件备份恢复。与数据库备份放在同一时点并分开存放介质；若配置了 `AEGIS_ARTIFACT_RETENTION_DAYS` 定时 GC，旧备份恢复后可能已缺少 GC 删除的行/文件，恢复演练要以 dry-run 核对而不是直接 `-apply` |
+| 构建产物对象（s3 后端） | `AEGIS_ARTIFACT_S3_BUCKET`（含可选 prefix）下的对象；备份由对象存储的版本控制/复制/备份策略负责 | 同上：行在而对象缺失时下载 404；跨区复制/版本控制要覆盖到该 bucket/prefix 且与数据库备份时点尽量一致。恢复演练时用 `artifact-gc` dry-run 核对行与对象的保留期，确认对象保留策略比数据库保留期更长再执行清理 |
 | 构建缓存文件（通常不必备份） | `AEGIS_BUILD_CACHE_DIR` 下的 `<projectID>/<branchHash>/current/`（可丢弃的构建加速数据，见「构建缓存存储」） | 无数据损失：下一次构建会重新生成；只是首批构建变慢。若需要保留热缓存，可在低峰对目录做文件系统快照，无需与数据库备份同一时点 |
 | `AEGIS_SECRET_KEY` | 部署目标凭据、独立密钥库与项目私有仓库凭据共用的 AES-256-GCM 当前密钥（base64 恰好 32 字节） | `deployment_targets.secret_cipher` 永久不可解密（受影响目标需重新录入凭据）；`secrets` 历史密文不可解析（无读取路径，影响有限）；`project_repo_credentials.ciphertext` 永久不可解密，相关项目的私有仓库构建失败，需在项目编辑页重新保存凭据 |
 | `AEGIS_SECRET_KEY_PREVIOUS` | 密钥轮换期间只用于解密旧密文的退役密钥 | 轮换未完成时旧密文同样不可解密，`rekey` 无法迁移；轮换完成并移除后可不备份 |

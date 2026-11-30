@@ -207,9 +207,9 @@ func TestMatchArtifactsRejectsLinkedPrefix(t *testing.T) {
 		t.Fatalf("matches through a linked prefix = %+v", candidates)
 	}
 	full := New(nil, nil).WithArtifacts(t.TempDir(), 1<<20, 100)
-	files, buildDir, err := full.collectArtifacts(root, t.TempDir(), "build-linked", []string{"out/**"})
-	if err != nil || len(files) != 0 || buildDir != "" {
-		t.Fatalf("collect through a linked prefix = %+v dir=%q err=%v", files, buildDir, err)
+	files, err := full.collectArtifacts(context.Background(), root, "build-linked", []string{"out/**"})
+	if err != nil || len(files) != 0 {
+		t.Fatalf("collect through a linked prefix = %+v err=%v", files, err)
 	}
 
 	// Defence in depth: even if a candidate bypassed the match, the workspace
@@ -219,18 +219,15 @@ func TestMatchArtifactsRejectsLinkedPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer workRoot.Close()
-	dest := filepath.Join(t.TempDir(), "build-direct")
-	if err := os.MkdirAll(dest, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := copyArtifact(workRoot, artifactCandidate{rel: "out/secret.txt", abs: filepath.Join(root, "out", "secret.txt"), size: 11}, "build-direct", dest, 1<<20); err == nil {
-		t.Fatal("copyArtifact read a file through a link that escapes the workspace")
+	if _, err := full.storeArtifact(context.Background(), workRoot, artifactCandidate{rel: "out/secret.txt", abs: filepath.Join(root, "out", "secret.txt"), size: 11}, 0, "build-direct"); err == nil {
+		t.Fatal("storeArtifact read a file through a link that escapes the workspace")
 	}
 }
 
 // TestCollectArtifactsLimitsAndStorage covers the per-build byte/file caps
-// (including cleanup when a cap trips) and the success shape: content-addressed
-// storage names below the build id, 0600 files, correct sizes and SHA-256.
+// (including cleanup when a cap trips) and the success shape: per-build objects
+// below the build id, 0600 files, 0700 build directories, correct sizes and
+// SHA-256.
 func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 	workspace := t.TempDir()
 	writeArtifactWorkspaceFile(t, workspace, "out/small.txt", "small")
@@ -239,7 +236,7 @@ func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 	// File count cap fails before copying, leaving no files behind.
 	limitedRoot := t.TempDir()
 	limited := New(nil, nil).WithArtifacts(limitedRoot, 1<<20, 1)
-	files, _, err := limited.collectArtifacts(workspace, limitedRoot, "build-files", []string{"out/**"})
+	files, err := limited.collectArtifacts(context.Background(), workspace, "build-files", []string{"out/**"})
 	if err == nil || !strings.Contains(err.Error(), "file count") {
 		t.Fatalf("file limit error = %v", err)
 	}
@@ -254,7 +251,7 @@ func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 	writeArtifactWorkspaceFile(t, workspace, "out/big.bin", strings.Repeat("b", 100))
 	byteRoot := t.TempDir()
 	limited = New(nil, nil).WithArtifacts(byteRoot, 16, 100)
-	files, _, err = limited.collectArtifacts(workspace, byteRoot, "build-bytes", []string{"out/**"})
+	files, err = limited.collectArtifacts(context.Background(), workspace, "build-bytes", []string{"out/**"})
 	if err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("byte limit error = %v", err)
 	}
@@ -266,18 +263,15 @@ func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 	}
 
 	// Success: all three files are stored under one build directory with a
-	// <sha256[:12]>-<base> name, mode 0600, and the SHA-256 of the bytes.
+	// stable position-prefixed name, mode 0600, and the SHA-256 of the bytes.
 	successRoot := t.TempDir()
 	full := New(nil, nil).WithArtifacts(successRoot, 1<<20, 100)
-	files, buildDir, err := full.collectArtifacts(workspace, successRoot, "build-ok", []string{"out/**"})
+	files, err = full.collectArtifacts(context.Background(), workspace, "build-ok", []string{"out/**"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(files) != 3 {
 		t.Fatalf("collected %d files, want 3: %+v", len(files), files)
-	}
-	if filepath.Base(buildDir) != "build-ok" {
-		t.Fatalf("build directory = %q", buildDir)
 	}
 	for _, file := range files {
 		if file.size == 0 && file.path != "out/empty.txt" {
@@ -286,15 +280,16 @@ func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 		if !strings.HasPrefix(file.storageKey, "build-ok/") {
 			t.Fatalf("storage key = %q", file.storageKey)
 		}
+		storedPath := filepath.Join(successRoot, filepath.FromSlash(file.storageKey))
 		if runtime.GOOS != "windows" {
-			info, statErr := os.Stat(file.absolutePath)
+			info, statErr := os.Stat(storedPath)
 			if statErr != nil {
 				t.Fatal(statErr)
 			}
 			if info.Mode().Perm() != 0o600 {
 				t.Fatalf("artifact file mode = %o, want 0600", info.Mode().Perm())
 			}
-			buildInfo, statErr := os.Stat(buildDir)
+			buildInfo, statErr := os.Stat(filepath.Join(successRoot, "build-ok"))
 			if statErr != nil {
 				t.Fatal(statErr)
 			}
@@ -302,7 +297,7 @@ func TestCollectArtifactsLimitsAndStorage(t *testing.T) {
 				t.Fatalf("artifact build directory mode = %o, want 0700", buildInfo.Mode().Perm())
 			}
 		}
-		content, readErr := os.ReadFile(file.absolutePath)
+		content, readErr := os.ReadFile(storedPath)
 		if readErr != nil {
 			t.Fatal(readErr)
 		}
@@ -546,10 +541,10 @@ func TestArtifactReadVisibility(t *testing.T) {
 	}
 }
 
-// runningArtifactBuild creates a project, a queued build and the artifact file a
+// runningArtifactBuild creates a project, a queued build and the stored object a
 // successful collection would produce, then moves the build into the running
-// state the finalize compare-and-set expects. The returned buildDir is the
-// artifact directory finalizeSucceeded removes on a discarded/failed result.
+// state the finalize compare-and-set expects. The returned storage path is the
+// local file the backend wrote, so a test can assert cleanup.
 func runningArtifactBuild(t *testing.T, s *Service, root, name string) (*Build, storedArtifact, string) {
 	t.Helper()
 	project := createArtifactProject(t, s, name, artifactCommand("hello-artifact"), []string{"out/**"})
@@ -561,24 +556,19 @@ func runningArtifactBuild(t *testing.T, s *Service, root, name string) (*Build, 
 		`UPDATE builds SET status=$2, started_at=$3 WHERE id=$1`, build.ID, StatusRunning, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	buildDir := filepath.Join(root, build.ID)
-	if err = os.MkdirAll(buildDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	content := "hello-artifact"
-	target := filepath.Join(buildDir, "collected-report.txt")
-	if err = os.WriteFile(target, []byte(content), 0o600); err != nil {
+	storageKey := build.ID + "/collected-report.txt"
+	if err = s.artifactStore.Put(context.Background(), storageKey, strings.NewReader(content), int64(len(content))); err != nil {
 		t.Fatal(err)
 	}
 	file := storedArtifact{
-		name:         "report.txt",
-		path:         "out/report.txt",
-		size:         int64(len(content)),
-		sha256:       sha256Hex(content),
-		storageKey:   filepath.ToSlash(filepath.Join(build.ID, "collected-report.txt")),
-		absolutePath: target,
+		name:       "report.txt",
+		path:       "out/report.txt",
+		size:       int64(len(content)),
+		sha256:     sha256Hex(content),
+		storageKey: storageKey,
 	}
-	return build, file, buildDir
+	return build, file, filepath.Join(root, filepath.FromSlash(storageKey))
 }
 
 // TestFinalizeSucceededCommitsStatusAndArtifactsTogether is the F9 success path:
@@ -586,9 +576,9 @@ func runningArtifactBuild(t *testing.T, s *Service, root, name string) (*Build, 
 // so no reader observes a succeeded build without its artifacts (or the reverse).
 func TestFinalizeSucceededCommitsStatusAndArtifactsTogether(t *testing.T) {
 	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
-	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-success")
+	build, file, storedPath := runningArtifactBuild(t, s, root, "finalize-success")
 
-	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	applied, err := s.finalizeSucceeded(build.ID, []storedArtifact{file})
 	if err != nil {
 		t.Fatalf("finalizeSucceeded: %v", err)
 	}
@@ -609,25 +599,25 @@ func TestFinalizeSucceededCommitsStatusAndArtifactsTogether(t *testing.T) {
 	if items[0].Name != "report.txt" || items[0].Path != "out/report.txt" {
 		t.Fatalf("artifact identity after finalize = %+v", items[0])
 	}
-	// A succeeded build keeps its file: only a discarded/failed result removes it.
-	if _, statErr := os.Stat(file.absolutePath); statErr != nil {
-		t.Fatalf("succeeded artifact file missing: %v", statErr)
+	// A succeeded build keeps its object: only a discarded/failed result removes it.
+	if _, statErr := os.Stat(storedPath); statErr != nil {
+		t.Fatalf("succeeded artifact object missing: %v", statErr)
 	}
 }
 
 // TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled is the F9 race the
 // transaction exists for: a cancel already made the build terminal, so the
-// compare-and-set matches nothing, no artifact row is written, and the copied
-// files are removed instead of becoming downloadable output of a cancelled build.
+// compare-and-set matches nothing, no artifact row is written, and the stored
+// objects are removed instead of becoming downloadable output of a cancelled build.
 func TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled(t *testing.T) {
 	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
-	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-cancelled")
+	build, file, storedPath := runningArtifactBuild(t, s, root, "finalize-cancelled")
 	if _, err := s.db.ExecContext(context.Background(),
 		`UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1`, build.ID, StatusCancelled, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
 
-	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	applied, err := s.finalizeSucceeded(build.ID, []storedArtifact{file})
 	if err != nil {
 		t.Fatalf("finalizeSucceeded: %v", err)
 	}
@@ -645,10 +635,10 @@ func TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatalf("cancelled build kept artifacts = %+v err=%v", items, err)
 	}
-	if _, statErr := os.Stat(file.absolutePath); !errors.Is(statErr, fs.ErrNotExist) {
-		t.Fatalf("discarded artifact file still exists: %v", statErr)
+	if _, statErr := os.Stat(storedPath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("discarded artifact object still exists: %v", statErr)
 	}
-	if _, statErr := os.Stat(buildDir); !errors.Is(statErr, fs.ErrNotExist) {
+	if _, statErr := os.Stat(filepath.Dir(storedPath)); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("discarded artifact directory still exists: %v", statErr)
 	}
 }
@@ -656,15 +646,16 @@ func TestFinalizeSucceededDiscardsArtifactsWhenBuildCancelled(t *testing.T) {
 // TestFinalizeSucceededRollsBackStatusWhenArtifactInsertFails proves the status
 // update is inside the artifact transaction: a database failure on the row insert
 // rollback leaves the build running (the worker's existing failure path then
-// settles it as failed) and removes the files, so no partial success is visible.
+// settles it as failed) and removes the stored objects, so no partial success is
+// visible.
 func TestFinalizeSucceededRollsBackStatusWhenArtifactInsertFails(t *testing.T) {
 	s, root := artifactTestService(t, DefaultArtifactMaxBytes, DefaultArtifactMaxFiles)
-	build, file, buildDir := runningArtifactBuild(t, s, root, "finalize-db-failure")
+	build, file, storedPath := runningArtifactBuild(t, s, root, "finalize-db-failure")
 	if _, err := s.db.ExecContext(context.Background(), `DROP TABLE build_artifacts CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 
-	applied, err := s.finalizeSucceeded(build.ID, buildDir, []storedArtifact{file})
+	applied, err := s.finalizeSucceeded(build.ID, []storedArtifact{file})
 	if err == nil {
 		t.Fatal("finalizeSucceeded succeeded with the artifact table dropped")
 	}
@@ -678,8 +669,8 @@ func TestFinalizeSucceededRollsBackStatusWhenArtifactInsertFails(t *testing.T) {
 	if stored.Status != StatusRunning || stored.FinishedAt != 0 {
 		t.Fatalf("failed artifact transaction leaked the status update: status %q finishedAt %d", stored.Status, stored.FinishedAt)
 	}
-	if _, statErr := os.Stat(file.absolutePath); !errors.Is(statErr, fs.ErrNotExist) {
-		t.Fatalf("failed artifact transaction kept its files: %v", statErr)
+	if _, statErr := os.Stat(storedPath); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed artifact transaction kept its objects: %v", statErr)
 	}
 }
 

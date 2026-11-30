@@ -2,15 +2,20 @@
 // retention window.
 //
 // It is a maintenance command, not a server: it connects to the same PostgreSQL
-// database as the API, reads the artifact storage root from AEGIS_ARTIFACT_DIR,
-// and reads the retention window from AEGIS_ARTIFACT_RETENTION_DAYS (0 = keep
-// everything, in which case the command refuses to run and the reason is
-// printed). The default is a dry run that only reports what it would delete;
-// re-run with -apply to perform the deletion. Rows still referenced by a
-// deployment are skipped unless -include-referenced is passed (their deployment
-// snapshot survives, but artifact_id becomes NULL and the download then 404s).
-// -prune-orphans additionally removes files/directories under the storage root
-// that no build_artifacts row references.
+// database as the API and reads the artifact storage backend from
+// AEGIS_ARTIFACT_STORAGE (local by default, s3 for an S3-compatible bucket) with
+// the same validation the server uses. The retention window comes from
+// AEGIS_ARTIFACT_RETENTION_DAYS (0 = keep everything, in which case the command
+// refuses to run and the reason is printed). The default is a dry run that only
+// reports what it would delete; re-run with -apply to perform the deletion. Rows
+// still referenced by a deployment are skipped unless -include-referenced is
+// passed (their deployment snapshot survives, but artifact_id becomes NULL and
+// the download then 404s).
+//
+// The row/object pass works for both backends. -prune-orphans (local files and
+// empty directories under the storage root with no build_artifacts row) is only
+// supported by the local backend and is rejected with an explanation in s3 mode:
+// an object store must use its bucket lifecycle policy or an object inventory.
 //
 // Single failures are reported and the pass continues; the command exits
 // non-zero when any entry failed so a cron job notices. Logs use
@@ -72,11 +77,11 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	root, configuredRetention, err := config.ArtifactStorage()
+	storage, err := config.ArtifactStorage()
 	if err != nil {
 		return err
 	}
-	retentionDays := configuredRetention
+	retentionDays := storage.RetentionDays
 	if *retention >= 0 {
 		retentionDays = *retention
 	}
@@ -85,6 +90,47 @@ func run(args []string) error {
 	}
 	if retentionDays > config.MaxArtifactRetentionDays {
 		return fmt.Errorf("retention must be between 1 and %d days", config.MaxArtifactRetentionDays)
+	}
+	options := builds.ArtifactGCOptions{
+		RetentionDays:     retentionDays,
+		Batch:             *batch,
+		IncludeReferenced: *includeReferenced,
+		PruneOrphans:      *pruneOrphans,
+		Apply:             *apply,
+	}
+	switch storage.Mode {
+	case config.ArtifactStorageS3:
+		// An object store has no directory to walk for unreferenced objects and no
+		// list/scan in this batch: the bucket lifecycle policy (or an inventory)
+		// is the documented answer, so the flag fails before any row is touched.
+		if *pruneOrphans {
+			return errors.New("-prune-orphans is only supported when AEGIS_ARTIFACT_STORAGE=local; with S3-compatible storage use the bucket lifecycle policy or an object inventory to remove unreferenced objects")
+		}
+		store, storeErr := builds.NewS3ArtifactStore(builds.S3ArtifactOptions{
+			Endpoint:           storage.S3.Endpoint,
+			Bucket:             storage.S3.Bucket,
+			AccessKey:          storage.S3.AccessKey,
+			SecretKey:          storage.S3.SecretKey,
+			Region:             storage.S3.Region,
+			PathStyle:          storage.S3.PathStyle,
+			Prefix:             storage.S3.Prefix,
+			InsecureSkipVerify: storage.S3.InsecureSkipVerify,
+			TLSConfig:          storage.TLS.ClientConfig,
+		})
+		if storeErr != nil {
+			return storeErr
+		}
+		if storage.S3.InsecureSkipVerify || storage.TLS.InsecureSkipVerify {
+			fmt.Fprintln(os.Stderr, "warning: artifact storage TLS certificate verification is disabled")
+		}
+		options.Store = store
+	default:
+		store, storeErr := builds.NewLocalArtifactStore(storage.LocalDir)
+		if storeErr != nil {
+			return storeErr
+		}
+		options.Root = storage.LocalDir
+		options.Store = store
 	}
 
 	db, err := sql.Open("pgx", databaseURL)
@@ -103,15 +149,8 @@ func run(args []string) error {
 		return errors.New("PostgreSQL is unavailable")
 	}
 
-	report, err := builds.GCArtifacts(ctx, db, builds.ArtifactGCOptions{
-		Root:              root,
-		RetentionDays:     retentionDays,
-		Batch:             *batch,
-		IncludeReferenced: *includeReferenced,
-		PruneOrphans:      *pruneOrphans,
-		Apply:             *apply,
-	})
-	printReport(report, retentionDays, *pruneOrphans)
+	report, err := builds.GCArtifacts(ctx, db, options)
+	printReport(report, retentionDays, *pruneOrphans, storage.Mode)
 	if err != nil {
 		return err
 	}
@@ -124,15 +163,15 @@ func run(args []string) error {
 // printReport renders the pass result. It never prints a host path or a URL:
 // every row-level error the engine records has already replaced the storage root
 // with "<artifact root>".
-func printReport(report builds.ArtifactGCReport, retentionDays int, pruneOrphans bool) {
+func printReport(report builds.ArtifactGCReport, retentionDays int, pruneOrphans bool, storageMode string) {
 	mode := "dry run"
 	rowsLabel, filesLabel := "would_delete_rows", "would_delete_files"
 	if report.Applied {
 		mode = "applied"
 		rowsLabel, filesLabel = "deleted_rows", "deleted_files"
 	}
-	fmt.Printf("%s: retention_days=%d cutoff=%d scanned=%d %s=%d %s=%d bytes=%d missing_files=%d skipped_referenced=%d skipped_concurrent=%d failed=%d\n",
-		mode, retentionDays, report.Cutoff, report.Scanned, rowsLabel, report.Rows, filesLabel, report.Files,
+	fmt.Printf("%s: storage=%s retention_days=%d cutoff=%d scanned=%d %s=%d %s=%d bytes=%d missing_files=%d skipped_referenced=%d skipped_concurrent=%d failed=%d\n",
+		mode, storageMode, retentionDays, report.Cutoff, report.Scanned, rowsLabel, report.Rows, filesLabel, report.Files,
 		report.Bytes, report.MissingFiles, report.ReferencedSkipped, report.ConcurrentSkipped, report.Failed)
 	if pruneOrphans {
 		if report.Applied {

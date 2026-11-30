@@ -8,10 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -118,11 +116,11 @@ func (s *Service) VerifyArtifactDownload(buildID, artifactID, expiresRaw, signat
 
 // OpenPublicArtifact resolves one artifact for the signed public endpoint
 // without any user session: the verified token is the authorization and a
-// storage key never leaves the server. A database row whose file is missing or
-// no longer a regular file is ErrNotFound (404), never an internal error, so a
-// concurrent artifact GC and a stale download token behave like the authenticated
-// route. The caller owns the returned file handle.
-func (s *Service) OpenPublicArtifact(ctx context.Context, buildID, artifactID string) (*Artifact, *os.File, error) {
+// storage key never leaves the server. A database row whose object is missing is
+// ErrNotFound (404), never an internal error, so a concurrent artifact GC and a
+// stale download token behave like the authenticated route. The caller owns the
+// returned reader.
+func (s *Service) OpenPublicArtifact(ctx context.Context, buildID, artifactID string) (*Artifact, io.ReadCloser, error) {
 	if !auth.ValidID(buildID) {
 		return nil, nil, fmt.Errorf("%w: invalid build id", ErrValidation)
 	}
@@ -137,36 +135,28 @@ func (s *Service) OpenPublicArtifact(ctx context.Context, buildID, artifactID st
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := s.openStoredArtifact(artifact)
+	reader, err := s.openStoredArtifact(ctx, artifact)
 	if err != nil {
 		return nil, nil, err
 	}
-	return artifact, file, nil
+	return artifact, reader, nil
 }
 
-// openStoredArtifact opens the stored bytes of one artifact after proving the
-// storage key resolves inside the artifact root. It is shared by the
-// authenticated and the signed download paths so both behave identically on a
-// missing file (ErrNotFound) and on a key that escaped the root (internal error).
-func (s *Service) openStoredArtifact(artifact *Artifact) (*os.File, error) {
+// openStoredArtifact opens the stored bytes of one artifact through the
+// configured backend. It is shared by the authenticated and the signed download
+// paths so both behave identically on a missing object (ErrNotFound) and on a
+// corrupt storage key or backend failure (internal error). The caller owns the
+// returned reader.
+func (s *Service) openStoredArtifact(ctx context.Context, artifact *Artifact) (io.ReadCloser, error) {
 	if !s.artifactsEnabled() {
 		return nil, ErrNotFound
 	}
-	target := filepath.Join(s.artifactRoot, filepath.FromSlash(artifact.StorageKey))
-	if err := ensureWithinRoot(s.artifactRoot, target); err != nil {
-		return nil, fmt.Errorf("artifact storage key is invalid: %w", err)
-	}
-	file, err := os.Open(target)
-	if errors.Is(err, fs.ErrNotExist) {
+	reader, err := s.artifactStore.Open(ctx, artifact.StorageKey)
+	if errors.Is(err, errArtifactNotFound) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open stored artifact: %w", err)
 	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, ErrNotFound
-	}
-	return file, nil
+	return reader, nil
 }

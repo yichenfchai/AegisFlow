@@ -158,7 +158,7 @@ func TestArtifactGCDryRunHasNoSideEffects(t *testing.T) {
 	seedStoredArtifact(t, s, root, "fresh bytes", now.Add(-24*time.Hour).Unix())
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestArtifactGCApplyDeletesOldUnreferencedOnly(t *testing.T) {
 	_, newArtifact := seedStoredArtifact(t, s, root, "fresh bytes", now.Add(-time.Hour).Unix())
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +248,7 @@ func TestArtifactGCIncludeReferencedDeletesRowButKeepsSnapshot(t *testing.T) {
 	deploymentID := seedReferencedDeployment(t, s, artifactID, buildID, "release.bin", int64(len("referenced bytes")), sha)
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true, IncludeReferenced: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true, IncludeReferenced: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -291,7 +291,7 @@ func TestArtifactGCMissingFileIsCleanedGracefully(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestArtifactGCRetentionBoundaryAndBatch(t *testing.T) {
 	_, thirdOld := seedStoredArtifact(t, s, root, "old three", cutoff-3)
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 2, Now: now, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 2, Now: now, Apply: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +361,7 @@ func TestArtifactGCPruneOrphans(t *testing.T) {
 	}
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 3650, Batch: 100, PruneOrphans: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 3650, Batch: 100, PruneOrphans: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -375,7 +375,7 @@ func TestArtifactGCPruneOrphans(t *testing.T) {
 	}
 
 	report, err = GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 3650, Batch: 100, PruneOrphans: true, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 3650, Batch: 100, PruneOrphans: true, Apply: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -436,7 +436,7 @@ func TestArtifactGCSingleFailureContinuesAndRedactsPaths(t *testing.T) {
 	_, goodArtifact := seedStoredArtifact(t, s, root, "good bytes", now.Add(-30*24*time.Hour).Unix())
 
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -472,11 +472,11 @@ func TestArtifactGCRejectsInvalidOptions(t *testing.T) {
 		name string
 		opts ArtifactGCOptions
 	}{
-		{"retention zero", ArtifactGCOptions{Root: root, RetentionDays: 0, Now: now}},
-		{"retention too large", ArtifactGCOptions{Root: root, RetentionDays: 3651, Now: now}},
-		{"batch too large", ArtifactGCOptions{Root: root, RetentionDays: 7, Batch: MaxArtifactGCBatch + 1, Now: now}},
+		{"retention zero", ArtifactGCOptions{Store: newLocalArtifactStore(root), Root: root, RetentionDays: 0, Now: now}},
+		{"retention too large", ArtifactGCOptions{Store: newLocalArtifactStore(root), Root: root, RetentionDays: 3651, Now: now}},
+		{"batch too large", ArtifactGCOptions{Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: MaxArtifactGCBatch + 1, Now: now}},
 		{"missing root", ArtifactGCOptions{RetentionDays: 7, Now: now}},
-		{"not a directory", ArtifactGCOptions{Root: filepath.Join(root, "nope"), RetentionDays: 7, Now: now}},
+		{"not a directory", ArtifactGCOptions{Store: newLocalArtifactStore(filepath.Join(root, "nope")), Root: filepath.Join(root, "nope"), RetentionDays: 7, Now: now}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := GCArtifacts(context.Background(), s.db, tc.opts); err == nil {
@@ -484,7 +484,7 @@ func TestArtifactGCRejectsInvalidOptions(t *testing.T) {
 			}
 		})
 	}
-	if _, err := GCArtifacts(context.Background(), nil, ArtifactGCOptions{Root: root, RetentionDays: 7, Now: now}); err == nil {
+	if _, err := GCArtifacts(context.Background(), nil, ArtifactGCOptions{Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Now: now}); err == nil {
 		t.Fatal("nil database accepted")
 	}
 }
@@ -507,7 +507,7 @@ func TestArtifactGCOpenFileRaceIsHandled(t *testing.T) {
 	}
 	defer file.Close()
 	report, err := GCArtifacts(context.Background(), s.db, ArtifactGCOptions{
-		Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
+		Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true,
 	})
 	if err != nil {
 		t.Fatalf("GC panicked or aborted on an open file: %v", err)
@@ -538,7 +538,7 @@ func TestArtifactGCContextCancellation(t *testing.T) {
 	seedStoredArtifact(t, s, root, "old bytes", now.Add(-30*24*time.Hour).Unix())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := GCArtifacts(ctx, s.db, ArtifactGCOptions{Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true}); !errors.Is(err, context.Canceled) {
+	if _, err := GCArtifacts(ctx, s.db, ArtifactGCOptions{Store: newLocalArtifactStore(root), Root: root, RetentionDays: 7, Batch: 100, Now: now, Apply: true}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled pass error = %v", err)
 	}
 	if countArtifacts(t, s) != 1 {
