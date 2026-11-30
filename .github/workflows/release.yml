@@ -163,7 +163,7 @@ jobs:
             output="$(./release/aegisflow-${cmd}-linux-amd64 -version)"
             printf '%s\n' "$output"
             case "$output" in
-              *"aegisflow-${cmd} ${version} (commit ${COMMIT} "*) ;;
+              *"aegisflow-${cmd} ${version} (commit ${COMMIT},"*) ;;
               *)
                 printf 'error: %s did not report the injected version/commit\n' "$cmd" >&2
                 exit 1
