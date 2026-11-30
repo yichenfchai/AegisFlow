@@ -1,4 +1,226 @@
+# AegisFlow Go 后端
+
+Go 1.27（构建、CI 与镜像使用 1.27 线最新补丁；`go.mod` 最低要求 1.26），Gin 1.12 + slog，PostgreSQL（pgx）+ Redis 共享限流，多应用实例部署，bcrypt，HS256 JWT。浏览器鉴权采用短期 Bearer access token + HttpOnly refresh Cookie；推荐前后端通过**同源代理**部署。项目注册表、最小构建闭环（触发、列表、详情、取消、游标日志）、构建产物（成功构建收集、认证下载、项目 `artifactPaths` 配置、保留期 GC CLI 与签名分发下载）、按项目/分支的构建缓存（restore/save、`cachePaths` 配置、默认关闭、失败不影响构建）、部署目标、部署任务（可选关联构建产物快照）、部署审批与审批 Webhook 通知、审查中心（门禁式变更审查的请求/决策/取消、编号与审计、签名外部结果回写与审查事件通知）、安全扫描（外部工具签名回写结果登记、按项目可见性查询）、攻击防御事件（外部检测工具签名回写、admin 查询与确认+审计）、知识库、独立密钥管理、项目自动化策略与审计 CSV 导出、OIDC 单点登录（真实授权码 + PKCE，可选自动开通 member）、LDAP 目录认证（真实 bind，可选自动开通 member 与目录组→租户角色映射，默认关闭）已实现；多租户基础（`tenants` 表、用户/会话/JWT/审计的租户归属、默认租户与 `AEGIS_DEFAULT_TENANT_SLUG`）与**业务数据全量租户隔离 + 租户运维 CLI**（阶段 F2：14 张业务表 tenant_id；全部查询按租户过滤、跨租户一律 404；唯一约束租户化；入站证据按资源归属；worker/outbox 携带租户；`cmd/tenant` 开通/列出租户与管理员）已交付。阶段 F3 交付租户前端与双租户验收：登录/刷新/`/auth/me` 以及用户列表与创建返回的 User 统一带 `tenant:{id,slug,name}`；登录页在 `tenant_required` 时展开「工作空间标识」输入（支持 `?tenant=<slug>` 预填、格式校验、保留已填账号密码），顶栏展示当前工作空间名称（title 提示 slug）；E2E 用真实 `cmd/tenant` CLI 开通第二租户，验收跨租户项目列表/深链/API/审计隔离与同标识登录提示。批次 G2 交付**部署级平台管理员**（schema v20 `auth_users.is_platform_admin`、bootstrap 开关、`cmd/tenant promote-platform/demote-platform`）与**平台控制台**（`/api/v1/platform/tenants` 跨租户列表/创建租户+首位管理员/更新状态，platform admin only，前端 `/platform/tenants` 页面）以及 `/t/{tenantSlug}` 租户路径深链；子域路由、租户切换、每租户品牌、租户配额与计费仍未开始。完整接口契约见 [openapi.yaml](openapi.yaml)。
+
+## 本地启动（PowerShell）
+
+在 backend 目录执行：
+
+```powershell
+go mod download
+# 先创建独立数据库并启动 Redis；生产 URL 启用 TLS，凭据按 URL 编码。
+$env:AEGIS_DATABASE_URL = 'postgres://aegis:CHANGE_ME@127.0.0.1:5432/aegisflow?sslmode=disable'
+$env:AEGIS_REDIS_URL = 'redis://127.0.0.1:6379/0'
+$env:AEGIS_REDIS_NAMESPACE = 'aegisflow'
+$keyBytes = New-Object byte[] 48
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($keyBytes)
+$rng.Dispose()
+$env:AEGIS_JWT_SECRET = [Convert]::ToBase64String($keyBytes)
+$env:AEGIS_BOOTSTRAP_USERNAME = 'admin'
+# 密码为 12–72 UTF-8 字节，避免写入脚本或提交 Git。
+$credential = Get-Credential -UserName 'admin' -Message '设置首次管理员密码'
+$env:AEGIS_BOOTSTRAP_PASSWORD = $credential.GetNetworkCredential().Password
+$env:AEGIS_ALLOWED_ORIGINS = 'http://localhost:5173'
+$env:AEGIS_COOKIE_SECURE = 'false' # 本地 HTTP；生产 HTTPS 必须 true
+# 后端仅读取环境变量，不自动加载 .env 文件。
+go run ./cmd/server
+```
+
+默认监听 http://127.0.0.1:8080。PostgreSQL 数据库须预先创建，服务自动执行版本化表迁移；advisory 事务锁保证多实例并发启动安全。首次空库原子创建一位管理员；已有用户时不覆盖。迁移 v18 创建 `tenants` 并 seed 一个固定 id 的默认租户；启动时按 `AEGIS_DEFAULT_TENANT_SLUG` 保证该租户存在（首次可原子重命名 seed slug），仍不存在则拒绝启动。迁移 v19（阶段 F2）为全部业务表回填默认租户并加 `tenant_id` NOT NULL 外键、把唯一约束租户化、重建租户优先的列表索引；租户开通走 `cmd/tenant`，不再有第二租户入口与业务隔离之间的时间窗。迁移 v20（批次 G2）为 `auth_users` 增加 `is_platform_admin BOOLEAN NOT NULL DEFAULT false`（纯加法，既有账号保持 false、不隐式提权）与 `(tenant_id) WHERE is_platform_admin` 部分索引。第 1 次启动时可用 `AEGIS_BOOTSTRAP_PLATFORM_ADMIN=true` 把 bootstrap 管理员设为平台管理员（只在真正插入首位账号时生效）；已有部署改用 `cmd/tenant promote-platform`。初始化后移除 bootstrap 环境变量。迁移 v21–v25（批次 H1–H4 + 安全修复 FIX-A）都是**纯加法迁移**：新增项目私有仓库凭据表（v21）、多阶段构建配置/快照表（v22）、构建产物与项目产物 glob 表（v23）、`deployments` 的产物关联列（v24：可空 `artifact_id` 外键 `ON DELETE SET NULL` + `artifact_name/path/size/sha256` 快照列 + 部分索引），以及 `project_repo_credentials.repo_url`（v25：`TEXT NOT NULL DEFAULT ''` 并从 `projects.repo_url` 回填，把凭据绑定到保存时的仓库地址）；迁移 v26（批次 2）新增项目构建缓存 glob 表 `project_cache_paths`（同样纯加法）。增强批次 3（产物保留期 GC + 签名分发）、批次 5（S3 对象存储）、批次 6（发布流程/HA 监控）、批次 7（子域路由/租户切换）与 SAML 登录（批次 8）**均不新增迁移**，schema 保持 v27。增强批次 4（SSH 仓库凭据）**schema v27** 把 `project_repo_credentials.kind` 的 CHECK 从仅 `https_token` 宽化为 `('https_token','ssh_key')`（删除并同名重建 `project_repo_credentials_kind_check`，既有行不变）。既有部署行的产物快照为空、响应为 `artifact:null`，已存凭据升级后获得 URL 绑定（项目 URL 为空/非 http(s) 的历史行回填空串，worker 对空绑定 fail-closed），可按「滚动升级」逐副本替换。JWT 密钥至少 32 字节，所有实例必须使用同一密钥、issuer/audience、Cookie 与来源配置；通过部署密钥管理保存并保持一致，重启无需粘性会话。
+
+环境配置见 [.env.example](.env.example)。AEGIS_DATABASE_URL 和 AEGIS_REDIS_URL 均必填，无 SQLite/进程内限流自动回退；旧 AEGIS_DATABASE_PATH 会使启动失败。每个实例默认最多 20 个数据库连接、空闲 5 个，可通过 AEGIS_DB_MAX_OPEN/IDLE 调整，连接总数需按副本数控制。**AEGIS_ACCESS_TTL** 是 access token 有效期（默认 15m，必须不超过 1h 且短于 AEGIS_REFRESH_TTL）；**AEGIS_REFRESH_TTL** 是会话绝对期限（默认 720h，refresh 轮换保留原绝对期限、不延长）；AEGIS_BUILD_TIMEOUT 是单次构建（含全部阶段）的执行上限（默认 10m，最大 24h）；**AEGIS_BUILD_WORKERS** 是持 worker 租约的副本内并发执行的构建数（默认 1，范围 1–16；1 保持原有串行行为，0/负数/超过 16/非数字启动失败；租约与部署级单副本语义不变，资源预算与调优见下文「并行构建」与 [部署说明](../deploy/README.md)「构建容量与并发调优」）；AEGIS_LOGIN_RATE_LIMIT 是每 IP 每分钟的登录配额（默认 10，取值 1-1000，仅供测试环境在单地址多账号时放宽）；**AEGIS_DEFAULT_TENANT_SLUG** 是部署默认租户的 slug（默认 `default`，1–32 个小写字母、数字和中间短横线，不可首尾为短横线；首次启动且只有 seed 租户时原子改名，之后配置值必须已存在，否则启动失败）；**AEGIS_BOOTSTRAP_PLATFORM_ADMIN** 默认 `false`，只接受 `true/false`，为 `true` 时把首次 bootstrap 插入的管理员设为平台管理员（`is_platform_admin`，可访问 `/api/v1/platform/*`；只在真正插入首位账号时生效，已有管理员不会被隐式提权），该开关要求同时配置 bootstrap 用户名/密码，否则启动失败，已有部署改用 `cmd/tenant promote-platform/demote-platform`；AEGIS_AUDIT_RETENTION 是审计保留窗口（默认 `0` 永久保留；取值 24h–8760h 时每小时清理更早的审计行）。**AEGIS_OIDC_ISSUER** 是 OIDC issuer（https，测试允许 loopback http；无 userinfo/query/fragment；未设置则单点登录完全关闭，且只设置其他 `AEGIS_OIDC_*` 会启动失败）；启用时 **AEGIS_OIDC_CLIENT_ID** 与 **AEGIS_OIDC_REDIRECT_URL**（本服务 callback 的绝对 URL，同样遵守 https/loopback 规则）必填，**AEGIS_OIDC_CLIENT_SECRET** 可选（配置即 `client_secret_post` 保密客户端，不配置为 public client PKCE），**AEGIS_OIDC_SCOPES** 默认 `openid profile email`（必须含 `openid`），**AEGIS_OIDC_AUTO_PROVISION** 默认 false（true 时首次登录只自动创建 member，永不 admin），**AEGIS_OIDC_LABEL** 默认 `企业单点登录`，**AEGIS_OIDC_DISCOVERY_TIMEOUT** 默认 5s、上限 30s。启用时启动会先拉取 `{issuer}/.well-known/openid-configuration` 并校验 issuer 与端点（discovery/JWKS/token 响应上限 256 KiB，不跟随 3xx），失败拒绝启动。**AEGIS_SECRET_KEY** 是部署目标凭据、独立密钥库与项目私有仓库凭据共用的 AES-256-GCM 密钥（base64 恰好 32 字节；留空表示禁用凭据存储，无凭据目标仍可用，写入凭据返回 400/503）；**AEGIS_SECRET_KEY_PREVIOUS** 是轮换期间只用于解密旧密文的退役密钥（同样 base64 32 字节，必须与当前钥不同，且不能单独配置；写入永远用当前钥）；**AEGIS_DEPLOY_CHECK_TIMEOUT** 是单次部署目标连通性探测的上限（默认 5s，最大 1m）；**AEGIS_DEPLOY_TIMEOUT** 是单次部署执行的上限（默认 10m，最大 1h）；**AEGIS_DEPLOY_HEALTH_ATTEMPTS** 是部署端点返回 2xx 后对目标健康路径的复查次数（默认 3，0 关闭，最大 20），**AEGIS_DEPLOY_HEALTH_INTERVAL** 是两次复查的间隔（默认 2s，1s–1m）。**AEGIS_BUILD_SANDBOX** 选择构建执行方式：`none`（默认，开发用）以服务账号执行并在启动时打印警告；`container` 为每个构建启动一次性容器，配合 `AEGIS_BUILD_IMAGE`（默认 `alpine:3.20`）、`AEGIS_BUILD_CPU`（默认 2）、`AEGIS_BUILD_MEMORY`（默认 2g）、`AEGIS_BUILD_PIDS`（默认 512）使用，启动时探测容器运行时，不可用即拒绝启动；`user` 在 Linux 上通过 `setpriv` 降权到 `AEGIS_BUILD_USER` 指定的专用账号，服务必须以 root 启动，否则启动失败（Windows 不支持该模式）。**AEGIS_BUILD_DISK**（默认 2g，范围 16MiB–1TiB）限制单次构建的工作区大小；**AEGIS_BUILD_CLONE**（默认 false）开启仓库 clone，**AEGIS_BUILD_ALLOW_LOCAL_REPO**（默认 false）额外允许 `file:///` 与绝对本地路径。数据库和 Redis 应使用隔离网络、访问控制、TLS 与备份保护。
+
+**出站 TLS（批次 G3）**：服务作为客户端发起的全部 TLS 连接共用一份启动时构建、之后只读的配置——部署目标探测与部署 POST、审批/审查 Webhook、OIDC discovery/JWKS/token、LDAP LDAPS/StartTLS。**AEGIS_TLS_CA_FILE** 是可选 PEM CA bundle 路径，启动时读取（≤1 MiB、至少一张证书）并追加到系统根证书池；文件不存在/为空/非 PEM/含非法证书/超限会使启动失败，错误信息不含文件内容。**AEGIS_TLS_INSECURE_SKIP_VERIFY** 默认 `false`，只接受 true/false；`true` 时跳过所有出站证书校验并打 WARN，仅用于调试/内网自签兜底，生产不建议使用。**AEGIS_TLS_MIN_VERSION** 默认 `1.2`，只允许 `1.2`/`1.3`。三者对上述所有出站客户端一致生效；不覆盖入站 HTTPS 服务端（反向代理职责）与构建 `git clone`（git 自身配置）。私有 CA 的部署方式、证书链顺序与轮换建议见 [部署说明](../deploy/README.md)「出站 TLS 与私有 CA」。未配置时行为与之前完全一致（系统根证书、校验开启、TLS 1.2 下限）。
+
+租户运维命令 `cmd/tenant` 复用既有连接配置：只需要 `AEGIS_DATABASE_URL`（与 server 相同；数据库须先由 server 完成迁移），不需要 Redis、JWT 等运行配置。命令失败以非 0 退出并给出明确原因：
+
+```powershell
+# 开通租户；可选同时创建首位 admin。未给密码时生成 24 字节随机口令，仅在 stdout 显示一次。
+go run ./cmd/tenant create --slug acme --name 'Acme Corp' [--admin-email ops@acme.example] [--admin-password <password>]
+# 在既有租户创建 admin（用户名由 email local part 派生，冲突自动加 -2/-3… 后缀）
+go run ./cmd/tenant create-admin --tenant acme --email dev@acme.example [--password <password>]
+# 列出 id/slug/name/status/用户数/平台管理员标记/创建时间（不含任何凭据）
+go run ./cmd/tenant list
+# 暂停/恢复租户（suspended 期间登录、刷新与既有 access token 均被拒绝）
+go run ./cmd/tenant disable --tenant acme
+go run ./cmd/tenant enable --tenant acme
+# 部署级平台管理员（可访问 /api/v1/platform/* 平台控制台）：按租户内 email 定位；
+# 省略 --tenant 时若 email 命中多个租户会报歧义并列出候选 slug。输出不含邮箱/密码。
+go run ./cmd/tenant promote-platform --email ops@acme.example [--tenant acme]
+go run ./cmd/tenant demote-platform --email ops@acme.example [--tenant acme]
+```
+
+生成的初始口令只打印一次，不写日志、不写审计明文；`--password`/`--admin-password` 会出现在进程列表与 shell 历史中，应优先使用生成口令或由密钥注入工具传入。CLI 与 HTTP 用户接口共用同一套校验、bcrypt 哈希、租户内唯一约束与审计写入（审计 actor 记为 `tenant-cli` 系统标签，只写用户名）。G2 起 `create`/`create-admin` 会保存管理员 email（租户内唯一；同一 email 第二次创建时账号仍创建但不关联该 email），因为 `promote-platform`/`demote-platform` 按租户内 email 定位账号；**G2 之前的存量账号（含 bootstrap 管理员）没有 email，需先创建带 email 的运维管理员再 promote**。E2E（阶段 F3）用 Node `child_process` 以 `cwd=backend` 执行真实 `go run ./cmd/tenant` 开通第二租户：`tests/e2e/tenantCli.ts` 把 `AEGIS_E2E_DATABASE_URL` 映射为 CLI 需要的 `AEGIS_DATABASE_URL`、只从 stdout 捕获一次性口令，并继承 Go 缓存/代理环境；因此本地与 CI 跑 E2E 需要 Go 工具链，且数据库已由后端 webServer 完成迁移。
+
+## 构建版本与发布产物
+
+发布版本以仓库根目录 `VERSION` 为唯一来源（发布 PR 手动 bump），完整发布流程、产物清单与回滚
+见 [RELEASING.md](../RELEASING.md) 与根 [CHANGELOG.md](../CHANGELOG.md)。正式构建通过 `-ldflags`
+注入版本，`GET /version` 与三个命令的 `-version` 报告同一组值；不注入时如实报告开发默认值
+（`0.0.0-dev`/`unknown`/`unknown`），服务启动日志也会打印该组值。
+
+```powershell
+# 版本注入（PowerShell 5.1+；不连接数据库，-version 只打印并退出）
+$commit = (git rev-parse HEAD).Trim()
+$date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$ldflags = "-X main.version=1.0.0 -X main.commit=$commit -X main.date=$date"
+go build -trimpath -ldflags $ldflags -o server.exe ./cmd/server
+.\server.exe -version        # aegisflow-server 1.0.0 (commit <sha>, built <UTC>)
+go build -trimpath -ldflags $ldflags -o tenant.exe ./cmd/tenant
+go build -trimpath -ldflags $ldflags -o artifact-gc.exe ./cmd/artifact-gc
+.\tenant.exe -version
+.\artifact-gc.exe -version
+```
+
+release workflow 用同一组 ldflags 交叉编译 `linux/amd64`、`linux/arm64`、`windows/amd64` 的
+server/tenant/artifact-gc（`CGO_ENABLED=0`，与生产镜像一致），打包前端 zip 并生成
+`SHA256SUMS`；容器镜像用 `--build-arg VERSION/COMMIT/DATE` 注入（见 [Dockerfile](Dockerfile)
+注释与 [部署说明](../deploy/README.md)「发布产物与版本化部署」）。`/version` 是只读构建身份，
+不改变任何 `/api/v1` 契约；OpenAPI 中登记为 `Health` 分组的公开操作。
+
+## 推荐部署：同源代理
+
+浏览器只访问前端源，例如本地 `http://localhost:5173` 或生产 `https://aegis.example.com`，所有 `/api` 请求代理到后端。前端始终用相对 `/api/v1/...`，不要在浏览器中混用 localhost 与 127.0.0.1，也不要把生产 API 部署到不同站点再依赖跨站 Cookie。
+
+本地 Vite 配置示例（供前端维护者使用；本次后端实现不会修改前端配置）：
+
+```ts
+server: {
+  proxy: {
+    '/api': { target: 'http://127.0.0.1:8080', changeOrigin: false },
+  },
+}
+```
+
+必须保留浏览器原始 `Origin`，且将**浏览器看到的前端源**加入 `AEGIS_ALLOWED_ORIGINS`。允许列表使用逗号分隔、精确匹配 scheme/host/port、无路径/尾斜杠/通配符。默认只允许 `http://localhost:5173`；使用 `http://127.0.0.1:5173` 需显式增加。同源请求仍必须带 Origin，代理不得删除或伪造它。
+
+生产在 TLS 反向代理后运行，后端绑定回环或受控内部网络；**显式设 `AEGIS_COOKIE_SECURE=true`**。本地默认 false，服务不会根据 X-Forwarded-Proto、Host 等可伪造头推断 Secure，也没有隐含的“生产环境检测”。代理需要透传 Cookie/Set-Cookie/Origin，不能缓存 auth 响应。请勿用明文 HTTP 传输账号和令牌。完整的入口代理、证书与 SSE 超时示例见 [deploy/nginx-tls.example.conf](../deploy/nginx-tls.example.conf)，运维步骤（TLS、备份恢复、滚动升级）见 [部署说明](../deploy/README.md)。
+
+`SameSite=Strict` 拒绝跨站发送 Cookie；即使配置允许某源，`Sec-Fetch-Site: cross-site` 仍拒绝。CORS 仅兼容受控同站/调试源，不是跨站部署方案。Gin 默认不信任转发地址；AEGIS_TRUSTED_PROXIES 可配置实际入口代理的精确 CIDR，只在来自可信代理时解析 X-Forwarded-For，忽略 X-Real-IP。代理必须覆盖客户端传入的转发头，不可开放所有地址。登录使用 Redis Lua 原子共享限流，每 IP 固定一分钟最多 10 次（AEGIS_LOGIN_RATE_LIMIT 可调），所有副本共享同一 AEGIS_REDIS_NAMESPACE；Redis 故障登录返回 503，不回退本地计数。
+
+## HTTP 契约
+
+成功：`{"data": ..., "requestId":"..."}`；失败：`{"error":{"code":"unauthorized","message":"..."},"requestId":"..."}`。所有响应有 `X-Request-ID`、`Cache-Control: no-store`。写请求需要 `Content-Type: application/json`，单个 JSON 对象，拒绝未知字段、null 字段、额外 JSON、数组、非对象和超过 16 KiB 的正文。
+
+| 方法 | 路径 | 请求与权限 | 成功 data |
+| --- | --- | --- | --- |
+| GET | /healthz | 无鉴权 | `{status:"ok"}` |
+| GET | /readyz | 无鉴权，PostgreSQL + Redis 检查（结果缓存 1s） | `{status:"ready"}` |
+| GET | /version | 无鉴权，公开端点（位于 `/api/v1` 之外，不要求 Bearer/会话） | `{version,commit,date}`：发布构建由 `-ldflags` 注入；本地未注入的构建为 `0.0.0-dev`/`unknown`/`unknown`。只含这三个构建字段，不含环境变量、路径或凭据 |
+| POST | /api/v1/auth/login | `{username,password,remember?:boolean,tenantSlug?:string}`；Origin 必需；未提供 `tenantSlug` 时用户名须跨租户唯一，同名返回 400 `tenant_required` | `{user（含 tenant{id,slug,name}）,accessToken,expiresIn}` |
+| POST | /api/v1/auth/refresh | **`{}`** + Cookie；Origin 必需 | `{user（含 tenant{id,slug,name}）,accessToken,expiresIn}` |
+| POST | /api/v1/auth/logout | **`{}`** + Cookie（可缺省）；Origin 必需 | `{loggedOut:true}` |
+| GET | /api/v1/auth/oidc/config | 无鉴权（公开探针） | `{enabled,label}`；未配置时 `enabled=false,label=""`，不泄露 issuer/client id |
+| GET | /api/v1/auth/oidc/start | 无鉴权；`?redirectTo=`（仅站内相对路径，否则回退 `/`）；计入共享登录限流 | 302 到授权端点（PKCE S256 + state + nonce），设置一次性 `aegis_oidc_state` Cookie（HttpOnly、SameSite=Lax、Path=/api/v1/auth/oidc、Max-Age=600）；未配置 503，限流 429/503 |
+| GET | /api/v1/auth/oidc/callback | 无鉴权；`?code=&state=` + state Cookie；计入共享登录限流 | 成功 302 到站内 redirectTo 并设置既有 refresh Cookie（会话 Cookie）；失败 302 `/login?sso_error=<state_expired\|token_exchange_failed\|invalid_token\|email_unverified\|account_not_found\|account_disabled\|server_error>`，不泄露 IdP 原文；未配置 503 |
+| GET | /api/v1/auth/ldap/config | 无鉴权（公开探针） | `{enabled,label}`；未配置时 `enabled=false,label=""`，不泄露目录 URL/BaseDN/过滤器 |
+| POST | /api/v1/auth/ldap/login | 无鉴权但 Origin 必需，计入共享登录限流（fail-closed）；严格 JSON `{username,password,tenantSlug?}` | `{user（含 tenant{id,slug,name} 与同步后的 role）,accessToken,expiresIn}` + refresh Cookie（非持久会话）；未配置 503（`ldap is not configured`）；目录不可达/超时/服务 bind 失败 503 `dependencies_unavailable`（通用消息）；凭证错误与目录歧义统一 401；无本地账号/未知租户 403 `account_not_found`；账号禁用 403 `account_disabled`；跨租户歧义 400 `tenant_required`；开启组映射时返回/写入同步后的 admin/viewer/member（最后管理员保护触发时保持 admin 并告警审计） |
+| GET | /api/v1/auth/me | `Authorization: Bearer <accessToken>` | User（含 `tenant{id,slug,name}`） |
+| POST | /api/v1/auth/password | Bearer；`{currentPassword,newPassword}`；Origin 必需 | `{changed:true}`，撤销其他会话 |
+| GET | /api/v1/auth/sessions | Bearer | SessionInfo[]（标记当前会话，不含令牌） |
+| DELETE | /api/v1/auth/sessions | Bearer | `{revoked:N}`（撤销除当前外全部） |
+| DELETE | /api/v1/auth/sessions/{id} | Bearer，仅自己的会话；未知 404 | `{revoked:true}` |
+| GET | /api/v1/users | Bearer + admin；`?limit=&offset=`（1-100，默认 20） | `{items,total,limit,offset}` |
+| POST | /api/v1/users | Bearer + admin；`{username,password,displayName?,role}` | User，201 |
+| PATCH | /api/v1/users/{id} | Bearer + admin；`{role?,disabled?}` 至少一项 | `{updated:true}` |
+| POST | /api/v1/users/{id}/password-reset | Bearer + admin；`{password}` | `{reset:true}`，撤销目标全部会话 |
+| GET | /api/v1/platform/tenants | **平台管理员** Bearer；`?limit=&offset=&status=active\|suspended` | `{items,total,limit,offset}`：部署内全部租户（跨租户），每项 `{id,slug,name,status,userCount,projectCount,createdAt,updatedAt}`，按 createdAt/id 稳定排序；非平台管理员 403 |
+| POST | /api/v1/platform/tenants | **平台管理员** Bearer；`{slug,name,adminEmail,adminPassword}` | `{tenant,admin:{id,username,email}}`，201；租户与首位 admin 原子创建、失败整体回滚；绝不返回密码；slug 冲突 409 |
+| PATCH | /api/v1/platform/tenants/{tenantId} | **平台管理员** Bearer；`{name?,status?}` 至少一项 | PlatformTenant；禁止停用自己所属租户（409 `self_suspend_forbidden`）；停用即时使该租户登录/refresh/既有 token 失效；未知 id 404 |
+| GET | /api/v1/audit | Bearer + admin；`?limit=&offset=` | `{items,total,limit,offset}`，最新在前 |
+| GET | /api/v1/audit/export.csv | Bearer + admin；与审计列表相同的 `action`/`objectType`/`result`/`actor`/`from`/`to` 筛选 | `text/csv; charset=utf-8`（RFC 4180，表头 `id,createdAt,action,objectType,objectId,result,actor,detail`，createdAt 为 RFC3339 UTC）；最多 10000 行，超出时响应头 `X-Audit-Truncated: true`；无匹配也返回表头行；不含凭据/令牌/请求正文 |
+| GET | /api/v1/projects | Bearer（所有角色）；`?limit=&offset=&status=active\|archived` | `{items,total,limit,offset}`，按名称排序，仅列调用者可见项目 |
+| POST | /api/v1/projects | Bearer + admin/member；`{name,description?,repoUrl?,defaultBranch?,buildCommand?,stages?,artifactPaths?,cachePaths?,visibility?}`（`stages` 0–20 个 `{name,command}`，`artifactPaths`/`cachePaths` 各 0–10 个相对 glob） | Project，201；创建者自动成为 maintainer；服务端未配置产物存储时非空 `artifactPaths` 返回 400 `artifact_paths_disabled`，未配置缓存存储时非空 `cachePaths` 返回 400 `cache_paths_disabled` |
+| GET | /api/v1/projects/{id} | Bearer（可见者） | Project（含按 position 排序的 `stages`、`artifactPaths` 与 `cachePaths`，空数组表示单命令模式 / 不收集产物 / 不使用构建缓存）；私有项目对非成员 404 |
+| PATCH | /api/v1/projects/{id} | Bearer + admin/member；`{name?,description?,repoUrl?,defaultBranch?,buildCommand?,stages?,artifactPaths?,cachePaths?,visibility?,archived?}` 至少一项；`stages`/`artifactPaths`/`cachePaths` 非 null 时整体替换（`[]` 清空） | Project（含替换后的 `stages`/`artifactPaths`/`cachePaths`）；归档项目只接受恢复；不可见项目 404、字段校验失败 400；**`repoUrl` 实际变化时自动清除该项目已存私有仓库凭据**（`project.repo_credential.clear`，detail `reason=repo_url_changed`），之后需重新保存凭据 |
+| POST | /api/v1/projects/{id}/builds | Bearer + admin/member；`{branch?}`；项目须活跃且配置了阶段或 buildCommand（两者都空则 400） | Build，201（queued，含 queued 阶段快照）；不可见项目 404 |
+| GET | /api/v1/projects/{id}/members | Bearer（可见者） | ProjectMember[]，maintainer 在前 |
+| POST | /api/v1/projects/{id}/members | Bearer + admin/member；`{userId,role}` | ProjectMember，201；重复成员 409，账号不存在 404 |
+| PATCH | /api/v1/projects/{id}/members/{userId} | Bearer + admin/member；`{role}` | ProjectMember；无该成员 404 |
+| DELETE | /api/v1/projects/{id}/members/{userId} | Bearer + admin/member | `{removed:true}`；创建者不可移除（400） |
+| GET | /api/v1/projects/{id}/policy | Bearer（可见者） | ProjectPolicy；无策略行时返回默认值（requireReview=false、requiredScanVerdict=none、updatedBy 空、updatedAt=0）；不可见项目 404 |
+| PUT | /api/v1/projects/{id}/policy | Bearer + 全局 admin 或项目 maintainer；严格 JSON `{requireReview,requiredScanVerdict}`（两者必填，`requiredScanVerdict ∈ none\|passed`） | ProjectPolicy（含 updatedBy/updatedAt）；不可见 404、可见但无权 403；upsert 与 `policy.update` 审计同事务 |
+| GET | /api/v1/projects/{id}/repo-credential | Bearer（可见者） | RepoCredentialMetadata：`{configured,kind?,username?,updatedByUsername?,updatedAt?}`；未配置 `configured=false`；**任何响应都不含 token 或密文**；凭据与保存时的 repoUrl 绑定；不可见 404 |
+| PUT | /api/v1/projects/{id}/repo-credential | Bearer + 全局 admin 或项目 maintainer；严格 JSON `{kind,username?,token}`（`kind=https_token`，username ≤256B 无控制字符，token 1–4096B 无控制字符；项目 repoUrl 必须是 https 或本机回环 http，且无内联凭据） | RepoCredentialMetadata（token 只写不读，AES-256-GCM 加密入库；schema v25 同时存绑定 URL）；项目不存在/不可见 404、可见但无权 403、非 https/非回环 http 仓库或 SSH kind 400；未配置 `AEGIS_SECRET_KEY` 503 `secrets are not configured`；upsert 与 `project.repo_credential.set` 审计同事务 |
+| DELETE | /api/v1/projects/{id}/repo-credential | Bearer + 全局 admin 或项目 maintainer | `{cleared:true}`；幂等（无行也 200 且不重复审计）；不可见 404、可见但无权 403；未配置 `AEGIS_SECRET_KEY` 503；删除行与 `project.repo_credential.clear` 审计同事务；项目 PATCH 改变 repoUrl 时自动清除并审计 `reason=repo_url_changed` |
+| GET | /api/v1/builds | Bearer（所有角色）；`?limit=&offset=&projectId=` | `{items,total,limit,offset}`，最新在前，仅含可见项目的构建；列表省略 `stages` |
+| GET | /api/v1/builds/{id} | Bearer（可见者） | Build + 阶段快照 `stages:[{position,name,command,status,startedAt?,finishedAt?,exitCode?}]`；不可见项目的构建 404；schema v22 之前的构建省略 `stages` |
+| GET | /api/v1/builds/{id}/logs | Bearer（可见者）；`?after=&limit=`（after 为事件 id 游标，limit 1-1000，默认 200） | `{items}`，按事件 id 升序（SSE 的回退通道）；不可见 404 |
+| GET | /api/v1/builds/{id}/events | Bearer（所有角色）；`?after=` 或 `Last-Event-ID` 续传 | `text/event-stream`：`status` / `logs` / `done` 帧 + `: ping` 心跳 |
+| POST | /api/v1/builds/{id}/cancel | Bearer + admin/member；**`{}`** | Build；重复取消幂等 200，终态构建 409 |
+| POST | /api/v1/builds/{id}/retry | Bearer + admin/member；**`{}`** | 新 Build（201，queued，含阶段快照）；沿用原构建的分支、使用项目**当前**命令/阶段配置；排队/运行中的构建 409 |
+| GET | /api/v1/builds/{id}/artifacts | Bearer（可见者） | `{items}`：`[{id,name,path,size,sha256,createdAt,downloadUrl}]`，按 `createdAt`/`id` 稳定排序，最多 100 条；不可见项目/跨租户 404；未配置产物存储时为空数组 |
+| GET | /api/v1/builds/{id}/artifacts/{artifactId} | Bearer（可见者） | 流式下载已存储的产物：`application/octet-stream`、`Content-Disposition: attachment; filename="<安全文件名>"`、`Content-Length`、`ETag: "<sha256>"`、`Cache-Control: private, no-store`；行存在但文件被清理 404；文件长度与 DB 不符时按实际长度响应并记录不含路径的告警；不可见 404 |
+| GET | /api/v1/artifacts/download | **签名令牌（无用户会话）**：query `buildId`、`artifactId`、`expires`（Unix 秒）、`signature`（`hex(HMAC-SHA256(AEGIS_ARTIFACT_DOWNLOAD_SECRET, buildId+"\n"+artifactId+"\n"+expires))`） | 流式下载目标产物（头与 Bearer 下载一致：`application/octet-stream`、ASCII 安全 `Content-Disposition`、`Content-Length`、`ETag: "<sha256>"`、`Cache-Control: private, no-store`）；缺参/签名错误/过期统一 401（同一消息）；未知产物或文件已清理 404；未配置 `AEGIS_ARTIFACT_DOWNLOAD_SECRET` 时 503 `dependencies_unavailable`；供部署目标机器拉取，token 在 TTL 内即授权 |
+| GET | /api/v1/deployment-targets/options | Bearer（所有已登录角色） | `{items}`，启用中目标的只读投影（id/name/environment/endpoint） |
+| GET | /api/v1/deployment-targets | Bearer + admin；`?limit=&offset=` | `{items,total,limit,offset}`，按名称排序 |
+| POST | /api/v1/deployment-targets | Bearer + admin；`{name,endpoint,kind?,environment?,healthPath?,deployPath?,secret?,status?}` | DeploymentTarget，201；名称重复 409 |
+| GET | /api/v1/deployment-targets/{id} | Bearer + admin | DeploymentTarget |
+| PATCH | /api/v1/deployment-targets/{id} | Bearer + admin；至少一字段；`secret` 省略保留、空串清除、非空替换 | DeploymentTarget；重名 409 |
+| DELETE | /api/v1/deployment-targets/{id} | Bearer + admin | `{removed:true}`；被部署历史引用 409 |
+| POST | /api/v1/deployment-targets/{id}/check | Bearer + admin；**`{}`** | DeploymentTargetCheck（探测结果同时落库并写审计） |
+| GET | /api/v1/projects/{id}/deployments | Bearer（可见者）；`?limit=&offset=&status=` | 部署分页，最新在前；不可见项目 404 |
+| POST | /api/v1/projects/{id}/deployments | Bearer + 项目写权限（admin，或可写项目的 member）；`{targetId,version,buildId?,artifactId?,reviewId?}` | Deployment，201（含 `artifact` 快照，未关联为 `null`）；`queued`，命中审批环境为 `awaiting_approval`；`artifactId` 必须是同项目/同租户成功构建收集到的产物（不存在/跨项目/跨租户/构建未成功统一 400 `validation_failed`），只给产物时自动采用其构建作为 `buildId` 快照、两者同时给出必须一致；命中审查门禁环境或项目策略 requireReview 时缺 `reviewId`/审查未批准 400，项目策略要求最新扫描通过而最新扫描未通过 400；不可见 404 |
+| GET | /api/v1/deployments | Bearer（所有角色）；`?limit=&offset=&projectId=&status=` | 部署分页，最新在前，仅含可见项目的部署 |
+| GET | /api/v1/deployments/{id} | Bearer（可见者） | Deployment；不可见 404 |
+| GET | /api/v1/deployments/{id}/events | Bearer（可见者）；`?after=&limit=`（after 为事件 id 游标，limit 1-1000，默认 200） | `{items}`，按事件 id 升序；不可见 404 |
+| POST | /api/v1/deployments/{id}/cancel | Bearer + 项目写权限；**`{}`** | Deployment；重复取消幂等 200，终态 409 |
+| POST | /api/v1/deployments/{id}/rollback | Bearer + 项目写权限；**`{reviewId?}`** | 新 Deployment，201（queued；命中审批环境为 awaiting_approval；源部署有产物快照时继承同一快照：产物行仍存在则带 id 并保留源 `buildId` 快照，产物行已清理则 id 为空、快照仍可读）；无更早成功 400，源非终态 409；与创建相同地叠加环境审查门禁与项目策略（审查/最新扫描） |
+| GET | /api/v1/approvals | Bearer + admin；`?limit=&offset=&status=` | `{items,total,limit,offset}`，最新在前 |
+| POST | /api/v1/approvals/{id}/approve | Bearer + admin；**`{}`** | Approval；重复批准幂等 200，冲突 409 |
+| POST | /api/v1/approvals/{id}/reject | Bearer + admin；`{reason?}`（可选、trim、单行、≤512 字节） | Approval；重复拒绝幂等 200，冲突 409 |
+| GET | /api/v1/projects/{id}/reviews | Bearer（可见者）；`?status=&limit=&offset=` | `{items,total,limit,offset}`，最新在前；不可见项目 404 |
+| POST | /api/v1/projects/{id}/reviews | Bearer + 项目写权限（admin，或可写项目的 member）；`{subject,description?,version?,externalUrl?}` | Review，201（pending）；不可见 404 |
+| GET | /api/v1/reviews | Bearer（所有角色）；`?limit=&offset=&projectId=&status=` | `{items,total,limit,offset}`，最新在前，仅含可见项目的审查；不可见 `projectId` 过滤返回空列表（与全局部署列表一致，不可枚举） |
+| GET | /api/v1/reviews/{id} | Bearer（可见者） | Review；不可见 404 |
+| POST | /api/v1/reviews/{id}/approve | Bearer + 全局 admin 或项目 maintainer；**`{reason?}`**（可选、trim、单行、≤512 字节） | Review；重复批准幂等 200，终态 409 |
+| POST | /api/v1/reviews/{id}/reject | Bearer + 全局 admin 或项目 maintainer；**`{reason}`**（必填、trim、单行、≤512 字节） | Review；重复拒绝幂等 200，终态 409 |
+| POST | /api/v1/reviews/{id}/cancel | Bearer + 发起人本人或 admin/maintainer；**`{}`** | Review；重复取消幂等 200，终态 409 |
+| POST | /api/v1/reviews/{id}/external-results | **HMAC 签名（无会话）**：`X-AegisFlow-Timestamp` + `X-AegisFlow-Signature` + `X-AegisFlow-Delivery`，`Content-Type: application/json`，`{source,verdict,summary?,url?}` | ReviewExternalResult，201；重复 `deliveryId` 幂等 200 返回既有记录；签名/时间戳/头缺失 401；未知审查 404；未配置 `AEGIS_REVIEW_WEBHOOK_SECRET` 503 |
+| GET | /api/v1/reviews/{id}/external-results | Bearer（可见者） | `{items}`，按 `receivedAt` 倒序最多 50 条；不可见 404 |
+| GET | /api/v1/projects/{id}/scans | Bearer（可见者）；`?verdict=&limit=&offset=` | `{items,total,limit,offset}`，最新在前；不可见项目 404 |
+| POST | /api/v1/projects/{id}/scans | **HMAC 签名（无会话）**：`X-AegisFlow-Timestamp` + `X-AegisFlow-Signature` + `X-AegisFlow-Delivery`，`Content-Type: application/json`，`{source,tool?,version?,verdict,summary?,reportUrl?}` | Scan，201；重复 `deliveryId` 幂等 200 返回既有记录；签名/时间戳/头缺失 401；未知项目 404；未配置 `AEGIS_INGEST_WEBHOOK_SECRET` 503 |
+| GET | /api/v1/scans | Bearer（所有角色）；`?limit=&offset=&projectId=&verdict=` | `{items,total,limit,offset}`，最新在前，仅含可见项目的扫描；不可见 `projectId` 过滤返回空列表（不可枚举） |
+| GET | /api/v1/scans/{id} | Bearer（可见者） | Scan（含 projectName）；不可见/不存在 404 |
+| POST | /api/v1/security-events | **HMAC 签名（无会话）**：同上三个签名头，`{source,severity,eventType,summary,occurredAt?,detailsUrl?}` | SecurityEvent，201；重复 `deliveryId` 幂等 200；`occurredAt` 不得晚于 now+300s；未配置 `AEGIS_INGEST_WEBHOOK_SECRET` 503 |
+| GET | /api/v1/security-events | Bearer + admin；`?severity=&status=&source=&limit=&offset=` | `{items,total,limit,offset}`，按 `occurredAt` 倒序；非 admin 403 |
+| GET | /api/v1/security-events/{id} | Bearer + admin | SecurityEvent；不存在 404；非 admin 403 |
+| POST | /api/v1/security-events/{id}/ack | Bearer + admin；**`{}`** | SecurityEvent；open→acknowledged，重复确认幂等 200 且不重复审计；不存在 404 |
+| GET | /api/v1/knowledge | Bearer（所有已登录角色）；`?q=&limit=&offset=` | `{items,total,limit,offset}`，按 `updatedAt` 倒序；q 为标题 ILIKE 子串（`%`/`_` 转义），列表项不含 body |
+| POST | /api/v1/knowledge | Bearer + admin；`{title,body,tags?}` | KnowledgeDocument，201；title 1–200B 单行、body ≤100KB（原样存储，不做富文本服务端渲染）、tags ≤200B 单行逗号分隔；同事务写 `knowledge.create` |
+| GET | /api/v1/knowledge/{id} | Bearer（所有已登录角色） | KnowledgeDocument（含 body）；不存在 404 |
+| PUT | /api/v1/knowledge/{id} | Bearer + admin；`{title,body,tags?}` | KnowledgeDocument；不存在 404；同事务写 `knowledge.update` |
+| DELETE | /api/v1/knowledge/{id} | Bearer + admin | `{deleted:true}`；不存在 404；同事务写 `knowledge.delete` |
+| GET | /api/v1/secrets | Bearer + admin；`?limit=&offset=` | `{items,total,limit,offset}`，按 createdAt 倒序；只返回元数据（id/name/createdBy/createdByName/createdAt/updatedAt），不含值或密文 |
+| POST | /api/v1/secrets | Bearer + admin；`{name,value}` | SecretMetadata，201；name 1–128B 单行唯一（冲突 409），value 1–4096B 以 AES-256-GCM 加密后入库；未配置 `AEGIS_SECRET_KEY` 时 503 `secrets are not configured`；同事务写 `secret.create` |
+| PUT | /api/v1/secrets/{id} | Bearer + admin；`{value}` | SecretMetadata（轮换，`key_version` +1）；不存在 404；未配置密钥 503；同事务写 `secret.update` |
+| DELETE | /api/v1/secrets/{id} | Bearer + admin | `{deleted:true}`；不存在 404；同事务写 `secret.delete` |
+
+**所有 auth POST（包括 login）强制恰好一个 Origin，且精确匹配允许列表**；缺失、不匹配、`null` 或跨站请求返回 `403 origin_denied`，在登录、轮换和退出之前拦截。非浏览器 curl/脚本也必须带该 Origin。其他请求如果携带 Origin 也须符合允许列表。全局拒绝 `Sec-Fetch-Site: cross-site`。允许来源响应包含 `Access-Control-Allow-Origin: <原始允许源>`、`Access-Control-Allow-Credentials: true`，`Vary: Origin, Sec-Fetch-Site`；OPTIONS 额外 Vary 请求方法与请求头，允许 `GET, POST, PATCH, DELETE, OPTIONS` 和 Authorization/Content-Type（覆盖全部 PATCH/DELETE 端点）。
+
+### 项目可见性与成员（P1 + P2）
+
+- `projects.visibility` 为 `public`（默认）或 `private`。全局 admin 永远可见；其他角色可见 public 项目，以及自己创建或被加入的项目（`project_members`）。
+- 可见性在服务端逐请求解析：项目列表、项目详情、构建列表/详情/日志/SSE、成员列表、触发构建与改项目都带同一条可见性谓词。**不可见一律 404**（而非 403），避免用私有 id 枚举项目。
+- **写权限叠加（P2）**：全局角色是上限（viewer 永不可写、admin 永远可写）；private 项目另外要求调用者是该项目 `maintainer`，否则 **403**（可见但无权）。public 项目保持「任意 member 可写」。判定集中在 `projects.AuthorizeWrite`，项目修改、归档、触发/取消/重试构建、成员增删改都复用它；构建侧在自己的事务里传入同一个 `*sql.Tx`。
+- 成员变更与状态同事务写审计：`project.member_add` / `project.member_update` / `project.member_remove`（objectType `project`，detail 只写用户名与角色）。
+- 创建者在同一事务内写入 maintainer 成员行，语义上是 owner：不能被移除（400）。成员目标是真实账号（不存在 404），重复添加 409。
+- 迁移 v5 为存量项目补写创建者的 maintainer 行，并把 `visibility` 默认为 `public`，因此升级后行为不变。
+- 已知的决策待确认点：public 项目的成员管理目前允许任意 admin/member（P1 行为），设计稿矩阵写作「member 仅成员列表」；若按后者收紧，只需调整 `AuthorizeWrite` 的一个分支。
+
+### 构建执行（P3 第一批）
+
+- 状态机六态：`queued → running → succeeded/failed/cancelled`，只有持有 worker 租约的实例在启动后把遗留的 `running` 统一转为 `interrupted`。`interrupted` 表示进程被打断而不是业务失败，需要重新触发。租约是 PostgreSQL 会话级 advisory lock（按 database + schema 隔离）：同一部署只有一个副本执行与恢复，其余副本待命并在下一重试周期接管；连接或进程消失时锁自动释放。持有人在执行期间每 5 秒（单次 3 秒超时）用租约专用连接探活，失败即记录告警、取消本次执行上下文并回到待命循环，避免锁已释放却继续领取、与接管副本并行。它保证"同一时刻只有一个副本执行 worker"；该副本内可并发执行多个构建（`AEGIS_BUILD_WORKERS`，默认 1 串行，见下节「并行构建」），并发不改变部署级租约语义。
+- 触发时固化命令、分支、仓库地址（`repoUrl`）与触发人快照，构建号在每个项目内自增；之后修改项目不影响已触发的构建。命令在系统临时目录执行（Unix `sh -c`、Windows `cmd /c`），结束后删除目录。目录显式以 0700 创建；构建命令只获得显式白名单环境变量（`PATH`、`HOME`、`TMPDIR`/`TMP`/`TEMP`、`LANG` 等，Windows 另加 `SYSTEMROOT` 等系统变量），**不继承** `AEGIS_*` 服务凭据。
+- 仓库 clone（`AEGIS_BUILD_CLONE=true` 且构建有 `repoUrl`）：开始时用 `git clone --depth 1 --single-branch --branch <构建分支>` 把仓库拉到 `repo/`，命令在该目录执行；clone 在宿主侧完成（容器模式容器无网络），并沿用同一执行身份（`user` 模式下即为构建账号）。公共仓库直接克隆；**私有仓库凭据（批次 H1）** 另见下节：项目保存 https_token 后，worker 仅在 repoUrl 为 http(s) 且**凭据绑定的 URL 与该构建快照 repoUrl 一致**（trim 精确相等）时通过进程环境注入一次性 `http.extraHeader`（`Authorization: Basic base64(username:token)`，username 为空用 `x-access-token`），命令行与日志都不含 token；不一致/绑定为空则构建 fail-closed（通用 system 错误，不发送任何带凭据请求）。含内联凭据的 URL（http/https）直接失败；`file:///` 与绝对路径仅在 `AEGIS_BUILD_ALLOW_LOCAL_REPO=true` 时允许；SSH（`git@`）仓库克隆本身可用，但本批不提供 SSH 私钥凭据。clone 失败写一条脱敏后的 `git clone failed: ...` system 日志并把构建置 `failed`（凭据加载/解密失败则写通用 `repository credential unavailable` 日志并失败，绝不静默重试无凭据克隆）。未开启 clone 时若项目配了 `repoUrl`，会显式记录"cloning is disabled"并在空工作区执行。
+- 每个构建工作区受 `AEGIS_BUILD_DISK` 限制：worker 每 2 秒统计 `repo/` 与生成文件的大小，超限即取消构建（含容器）并写 system 日志置 `failed`。看门狗 fail-closed：遍历中出现任何错误（目录不可读、`stat`/`Info` 失败、条目在统计途中消失）都视为"无法确认上限"，同样立即取消构建、置 `failed`，并在 system 日志写明原因；不会把"读不到大小"当成"未超限"放行。这是尽力而为的看门狗，不是文件系统配额，正常统计时超限最多会越过上限一个轮询周期的写入量。
+- worker 随服务进程启动；持有租约的副本用 `SELECT ... FOR UPDATE SKIP LOCKED` 领取任务，并按 `AEGIS_BUILD_WORKERS`（默认 1）在该副本内并发执行多个构建——每个执行协程独立领取/执行、互不共享工作区与日志 writer，租约仍是部署级单副本。`AEGIS_BUILD_TIMEOUT`（默认 10m，最大 24h，启动时经 config 接到 worker）到期、收到取消请求、服务退出或磁盘超限时终止整个进程树：Unix 使用独立进程组并对组发 `SIGKILL`，Windows 使用 `taskkill /PID <pid> /T /F`（失败回退 `Process.Kill`），并设置 10 秒 `WaitDelay` 兜底被继承的输出管道。取消通过 300ms 状态看门狗传播到正在运行的命令；看门狗读库失败只记录错误并在下个周期重试，不当作取消，终态写入失败同样记录错误日志。待命副本不领取、不恢复，只定期重试租约。批次 H2 起 `AEGIS_BUILD_TIMEOUT` 是**整次构建（所有阶段共享）**的预算：阶段之间也会检查截止时间，任一阶段吃满预算后构建以既有 `failed` + `build timed out` 语义结束。
+- 日志按行写入 `build_log_events`，批量 500ms 落库；单行超过 4096 字节按 rune 边界截断并追加 `…[truncated]`，但读取继续到 EOF——单行超长不再丢失后续输出或让子进程卡在写满的管道上；单构建最多记录 5000 条事件，超限后追加一条 system 截断说明。读取有两条通道：`GET /builds/{id}/events` 的 SSE 推送（`status`/`logs`/`done` 帧，`Last-Event-ID` 或 `after` 续传，15s 心跳，终态后等日志静默 3s 再结束，单连接上限 10 分钟后发 `reconnect`，并发连接上限默认 64（超出时新流立即返回 503 `not_ready`），单帧写入有 10s 超时以隔离不读数据的慢客户端；服务关停时向活跃流发 `{"reason":"shutdown"}` 帧后立即返回，不阻塞优雅退出），以及保留的 `after` 游标轮询作为回退。SSE 由前端用 `fetch` 流式读取并携带 Bearer——`EventSource` 无法设置 Authorization 头，token 不放进 URL。
+- 执行隔离由 `AEGIS_BUILD_SANDBOX` 决定。`container` 模式下每个构建是一个一次性容器：`--network none`、`--read-only` 根文件系统、`--cap-drop ALL`、`no-new-privileges`，只把构建目录挂到 `/workspace`，CPU/内存/进程数由 `--cpus`/`--memory`/`--pids-limit` 限制；在非 Windows 平台还以服务进程的 uid/gid 通过 `--user <uid>:<gid>` 运行（绑定挂载的 0700 工作区因此对容器可写，且容器内进程不是 root）；Windows（Docker Desktop）的宿主 uid 不映射进其 Linux VM，因此不添加该参数，隔离依赖 Docker Desktop 自身的文件共享与用户映射。超时、取消或服务退出时显式 `docker kill` 容器，避免留下孤儿进程。`user` 模式在 Linux 上把 clone 与命令都经 `setpriv` 降权到 `AEGIS_BUILD_USER`，工作区 chown 给该账号，启动时校验 root、账号存在、目标账号 uid 不为 0（root 不能作为构建账号）与 `setpriv` 可用，否则拒绝启动；Windows 不支持该模式。`none` 模式仍以服务账号执行，只用于开发。所有模式都只注入最小环境变量白名单，不继承 `AEGIS_*` 服务凭据。
+- 输出脱敏已实现：所有落库行（stdout/stderr 与 system 生命周期行）在写入前经过同一套规则——`AEGIS_*=...`、`Bearer ...`、`Authorization: Basic <base64>`/`Basic <base64>`、任意 scheme 的内联凭据 URL（`postgres://`/`redis://`/`mysql://`、带 userinfo 的 `https://` 等，用户部分可省略）替换为 `[redacted]`；`ghp_`/`github_pat_`/`glpat-`/`AKIA`/`xox[baprs]-`/`sk-` 前缀、JWT、PEM 私钥头替换为对应的 `[redacted-*]` 标记。多行 PEM 私钥由跨行状态机处理：从 `-----BEGIN ... PRIVATE KEY-----`（RSA/EC/OPENSSH/普通）到匹配的 `-----END ... PRIVATE KEY-----` 之间的每一行（含首尾）都以 system 流写成 `[redacted]`，块内任意内容不落库；缺少 END 时该流后续行持续脱敏（fail closed）；stdout/stderr 各自维护块状态，块外正常输出不受影响。构建结束时追加一条 system 统计行（只记数量）。命中但无法确认移除的行整行丢弃并计数（fail closed）。自由文本口令仍不覆盖。
 - 本批边界（仍不做）：构建缓存、跨副本并行/分布式构建 worker、每租户构建并发配额与优先级、阶段并行/依赖图、阶段级超时与失败重试策略；SSH 私钥凭据已由增强批次 4 交付（无口令 deploy key + known_hosts，见「私有仓库凭据」），有口令私钥与多密钥管理仍不做；构建产物已在批次 H3 交付（见下节，含无保留期/GC、无压缩的边界；保留期/GC 与签名分发见增强批次 3，S3 兼容对象存储后端见增强批次 5）。`container` 与 `user` 模式已提供隔离和资源上限；`none` 模式仅用于开发。
+
 ### 并行构建（批次 B1）
 
 - 定位与配置：`AEGIS_BUILD_WORKERS`（默认 1，范围 1–16，`0`/负数/大于 16/非数字启动失败）决定**持有构建 worker 租约的副本内**同时执行的构建数。默认 1 与升级前的串行行为完全一致；调大只提高单副本吞吐，部署级租约语义不变——同一时刻仍只有一个副本执行构建，其余副本待命接管。
@@ -36,6 +258,8 @@
 - 前端：项目编辑页新增「构建产物」编辑器（输入相对 glob → 添加/删除，客户端校验数量/长度/绝对路径/`..`/反斜杠/控制字符/未闭合 glob，保存时只发送变化的 `artifactPaths`，`artifact_paths_disabled` 有明确中文提示；创建向导保持最小、产物路径在编辑页配置）；构建详情页新增「构建产物」区块（名称、目录短显示、人性化大小、sha256 前 12 位，下载按钮走 Blob 并给出 `download` 文件名；空态区分「未匹配到产物」与「本次构建没有产物」），构建状态变为 succeeded 后自动加载，下载失败 404/403 有中文映射。
 - 测试：`internal/config` 覆盖未设置/合法目录/目录被占用（文件）/控制字符/上限边界；`internal/dbmigrate` 从 v22 + 存量项目/构建验证 v23 列类型、主键、`UNIQUE(build_id,path)`、级联与索引；`internal/projects` 覆盖相对 glob 校验、禁用时 400、create/get/list/update 的顺序与替换/清空、归档只读、审计不含 glob；`internal/builds` 覆盖多 pattern 合并去重、`**`、空匹配、0 字节、文件数/字节上限与清理、符号链接跳过（Windows 无权限创建符号链接时跳过该断言，Linux CI 覆盖）、路径逃逸、sha256/0600、worker 成功收集/空匹配提示/超限失败/数据库失败清理/存储关闭提示/可见性 404/文件被清理 404，以及**终态原子性**：成功路径状态与产物行同事务提交、预置 cancelled 后 finalize 不写行且删除已复制文件、产物插入失败时状态回滚（保持 running）并清理文件、收集失败 system 日志不出现宿主产物根目录（占位符替换）、`displayArtifactName` 过滤控制字符与 Cf；`internal/httpapi` 覆盖列表/下载契约（Content-Type/Disposition/ETag/Cache-Control/长度，含 bidi/Cf 文件名的 ASCII 安全化）、401/404/400、租户与可见性、文件缺失 404、空态、非法 glob 400 与 `artifact_paths_disabled`，以及 OpenAPI 双向契约；前端 Vitest 覆盖产物大小/sha 短显示/空态/文件名（含控制字符与 Cf 清理）、API 路径与 Blob 下载；E2E 覆盖真实构建产物显示与浏览器下载（文件名与内容）以及未匹配空态。
 - 本批边界（未做/风险）：**保留期与 GC 由增强批次 3 的 `cmd/artifact-gc` 提供（显式运维命令、默认 dry-run，服务端从不自动删除）**；无压缩（**对象存储后端由增强批次 5 提供**，见下节；local 后端多副本部署必须让所有副本挂载同一可写共享目录，否则下载可能命中没有该文件的副本；单 worker 租约保证只有持锁副本收集）；跨构建复用由独立构建缓存批次提供（见「构建缓存」章节）；无 Range/断点续传约定（整体流式下载，大文件依赖长连接与代理超时配置）；无产物内容脱敏（产物原样存储，构建命令不要产出秘密）；无跨阶段产物声明；单个产物的“单文件上限”等于总上限，超限构建失败而不是部分成功。
+
+
 
 ### 构建产物存储后端：local / S3 兼容对象存储（增强批次 5）
 
@@ -105,19 +329,19 @@
 
 ### 构建产物保留期 GC 与签名分发（增强批次 3）
 
-- 定位：H3/H4 建立了产物收集、认证下载与部署关联快照，但产物目录只增不减，部署目标也无法在无用户会话的情况下拉取产物。本批交付两件互补的能力，**默认都不改变既有行为**：运维显式执行的保留期清理 CLI（默认 dry-run、服务端无后台删除任务），以及由部署目标消费的短时签名下载 URL（未配置 secret 时端点关闭、payload 不含 URL）。本批**不新增数据库迁移**（本批时 schema 仍为 v26；之后的增强批次 4 新增 v27 仓库凭据 kind 枚举），也不修改既有 Bearer 下载路由。
-- 保留期配置：`AEGIS_ARTIFACT_RETENTION_DAYS` 为整数 0–3650，默认 0（不自动清理，`cmd/server` 只校验并记录日志、从不删除任何东西）；非法值启动失败。`cmd/artifact-gc` 读取该值，`-retention-days` 可显式覆盖；运行期解析到 0 时命令拒绝运行并提示未启用（避免“保留 0 天=清空全部”的误操作）。配置与 CLI 的 `ArtifactStorage` 共用一个校验入口，并同时读取 `AEGIS_ARTIFACT_STORAGE` 选择后端：**local** 模式要求 `AEGIS_ARTIFACT_DIR` 已设置且存在/是目录（**存储卷未挂载时绝不能被当成“文件都已消失”而删光行**）；**s3** 模式读取同一套 `AEGIS_ARTIFACT_S3_*`（含 `AEGIS_TLS_*` 私有 CA）且不需要本地目录。
-- CLI（`backend/cmd/artifact-gc`）：默认 dry-run，只输出统计；`-apply` 执行删除；`-batch`（默认 1000，1–10000）为每页读取行数；`-include-referenced`（默认 false）允许删除仍被 `deployments.artifact_id` 引用的产物；`-prune-orphans`（默认 false）仅 local 模式可用，额外清理 `AEGIS_ARTIFACT_DIR` 中没有 DB 行的文件与空目录（dry-run 只统计；s3 模式直接拒绝并提示用 bucket lifecycle/对象清单）；`-timeout`（默认 30m）为整体截止时间。输出示例 `dry run: storage=local retention_days=… scanned=… would_delete_rows=… would_delete_files=… bytes=… missing_files=… skipped_referenced=… skipped_concurrent=… failed=…`（s3 后端为 `storage=s3`），`-apply` 时对应 `applied: deleted_rows/deleted_files`；任何单行失败都会打印错误并让退出码非 0，但不会中止整次清理。
-- 清理语义：按 `build_artifacts.created_at < now - retention` 用 `(created_at, id)` keyset 分页扫描（与列表同款稳定排序，删除行不会造成跳页）；**严格小于**截止时间，恰好等于截止时间的行保留。默认跳过仍被部署引用的行（删除会破坏部署下载）；`-include-referenced` 时按保留期删除，行删除触发既有 `ON DELETE SET NULL`：部署快照保留、`artifact.id` 变为空串、该部署的产物下载返回 404（文档与部署说明均警告此取舍）。`-apply` 先经 store 删除对象（local：文件不存在视为已清理并计入 `missing_files`；s3：DeleteObject 对缺失对象幂等返回成功，按已删除计数），再删除行；行删除语句在非 `-include-referenced` 时再次检查 `NOT EXISTS(deployments.artifact_id)`，关闭“扫描后新建部署引用”的竞态。对象无法删除（例如 Windows 下本地文件正被下载占用，或对象存储返回错误）时保留该行并计入失败，下一次运行重试；local 删除后顺手清理空的 build 目录（失败忽略，交给 `-prune-orphans`）。dry-run 通过 store 的 `Open` 判断对象存在（s3 为一次 GET 后立即关闭，不下载大对象内容），因此能报告 `missing_files`；`-prune-orphans` 只删除没有 DB 行的本地文件（符号链接只删链接本身、绝不跟随）与清理后为空的目录，需要 DB 引用列表读取失败时整步中止（不冒险猜“孤儿”）。
-- 并发安全：与下载/worker 竞争时行为收敛——对象先被 GC 删除则下载 404、行先被删除则下载 404、POSIX 上已打开的本地句柄继续流式读取；单行失败不会 panic 或中断整次清理。GC 只处理早于保留期的行，正在写入/刚落库的新产物不在扫描窗口内。
-- 日志与路径：CLI 与库的错误信息把 local 宿主存储根替换为 `<artifact root>` 占位符，不打印绝对路径、数据库 URL、endpoint 或任何签名材料；s3 模式的错误只有后端操作与 SDK 原因（不含凭据）；`-prune-orphans` 的“空目录”只按目录名处理，不执行内容。
+- 定位：H3/H4 建立了产物收集、认证下载与部署关联快照，但产物目录只增不减，部署目标也无法在无用户会话的情况下拉取产物。本批交付两件互补的能力，**默认都不改变既有行为**：运维显式执行的保留期清理 CLI（默认 dry-run、服务端无后台删除任务），以及由部署目标消费的短时签名下载 URL（未配置 secret 时端点关闭、payload 不含 URL）。本批**不新增数据库迁移**（schema 仍为 v26），也不修改既有 Bearer 下载路由。
+- 保留期配置：`AEGIS_ARTIFACT_RETENTION_DAYS` 为整数 0–3650，默认 0（不自动清理，`cmd/server` 只校验并记录日志、从不删除任何东西）；非法值启动失败。`cmd/artifact-gc` 读取该值，`-retention-days` 可显式覆盖；运行期解析到 0 时命令拒绝运行并提示未启用（避免“保留 0 天=清空全部”的误操作）。配置与 CLI 的 `ArtifactStorage` 共用一个校验入口，`AEGIS_ARTIFACT_DIR` 未设置或不存在/不是目录时直接失败（**存储卷未挂载时绝不能被当成“文件都已消失”而删光行**）。
+- CLI（`backend/cmd/artifact-gc`）：默认 dry-run，只输出统计；`-apply` 执行删除；`-batch`（默认 1000，1–10000）为每页读取行数；`-include-referenced`（默认 false）允许删除仍被 `deployments.artifact_id` 引用的产物；`-prune-orphans`（默认 false）额外清理 `AEGIS_ARTIFACT_DIR` 中没有 DB 行的文件与空目录（dry-run 只统计）；`-timeout`（默认 30m）为整体截止时间。输出示例 `dry run: retention_days=… scanned=… would_delete_rows=… would_delete_files=… bytes=… missing_files=… skipped_referenced=… skipped_concurrent=… failed=…`，`-apply` 时对应 `applied: deleted_rows/deleted_files`；任何单行失败都会打印错误并让退出码非 0，但不会中止整次清理。
+- 清理语义：按 `build_artifacts.created_at < now - retention` 用 `(created_at, id)` keyset 分页扫描（与列表同款稳定排序，删除行不会造成跳页）；**严格小于**截止时间，恰好等于截止时间的行保留。默认跳过仍被部署引用的行（删除会破坏部署下载）；`-include-referenced` 时按保留期删除，行删除触发既有 `ON DELETE SET NULL`：部署快照保留、`artifact.id` 变为空串、该部署的产物下载返回 404（文档与部署说明均警告此取舍）。`-apply` 先删除文件（不存在视为已清理并计入 `missing_files`）再删除行；行删除语句在非 `-include-referenced` 时再次检查 `NOT EXISTS(deployments.artifact_id)`，关闭“扫描后新建部署引用”的竞态。文件无法删除（例如 Windows 下正被下载占用）时保留该行并计入失败，下一次运行重试；删除后顺手清理空的 build 目录（失败忽略，交给 `-prune-orphans`）。`-prune-orphans` 只删除没有 DB 行的文件（符号链接只删链接本身、绝不跟随）与清理后为空的目录，需要 DB 引用列表读取失败时整步中止（不冒险猜“孤儿”）。
+- 并发安全：与下载/worker 竞争时行为收敛——文件先被 GC 删除则下载 404、行先被删除则下载 404、POSIX 上已打开的句柄继续流式读取；单行失败不会 panic 或中断整次清理。GC 只处理早于保留期的行，正在写入/刚落库的新产物不在扫描窗口内。
+- 日志与路径：CLI 与库的错误信息都把宿主存储根替换为 `<artifact root>` 占位符，不打印绝对路径、数据库 URL 或任何签名材料；`-prune-orphans` 的“空目录”只按目录名处理，不执行内容。
 - 签名分发配置（全部可选，未配置时零行为变化）：`AEGIS_ARTIFACT_DOWNLOAD_SECRET`（16–256 字节）为总开关；设置后要求 `AEGIS_PUBLIC_BASE_URL`（http(s)、无 userinfo/query/fragment、≤2048 字节，可含路径前缀，用于拼绝对 URL）与 `AEGIS_ARTIFACT_DOWNLOAD_TTL`（默认 15m，1m–60m）。secret 为空时 URL/TTL 不生效但仍做格式校验（便于 compose 等配置携带默认 TTL 而不影响启动）；secret 设置后缺少 base URL 启动失败，secret 长度非法启动失败；secret 与 base URL 都不进入日志/审计/错误信息。未配置时公开端点返回 503 `dependencies_unavailable`。
 - 签名算法：`expires` 为 Unix 秒（该秒是最后可用时刻，含该秒）；`signature = hex(HMAC-SHA256(secret, buildId + "\n" + artifactId + "\n" + expires))`。公开端点 `GET /api/v1/artifacts/download?buildId=&artifactId=&expires=&signature=` **不检查用户会话/租户/角色**：token 即授权，只能取一条产物且受 TTL 约束；签名常量时间比较、hex 必须合法，任何缺参/格式错误/过期/被篡改统一 401 且消息相同（不构成探测面）；签名有效但产物不存在是 404。TTL 在部署执行时按当前时间重新签名（不为创建时预签），覆盖“排队后执行”的时间差。
 - 部署执行 payload：当部署带产物快照时新增 `artifact:{name,size,sha256}`（元数据始终来自部署行快照，不受产物行清理影响）；配置了 secret+base URL 且快照仍有 live `artifact_id`/`build_id` 时追加 `downloadUrl`（绝对签名 URL）与 `expiresAt`。没有产物时 payload 保持既有结构（`artifact` 字段不出现，`omitempty`），未配置分发时只有元数据、没有 URL；快照的产物行已被清理时同样只有元数据（无可下载文件）。审计与部署事件不写 `downloadUrl`/签名，worker 日志只写生命周期文本。
 - 安全边界：签名 URL 是 **bearer capability**——拿到 URL 即可在 TTL 内下载该产物，因此应使用独立随机 secret、保持短 TTL、把 URL 视为秘密（目标侧访问日志/代理日志会记录它）；轮换 `AEGIS_ARTIFACT_DOWNLOAD_SECRET` 立即作废全部未过期 URL（无吊销列表）；公开端点不返回产物列表、不能枚举其它产物；响应头与 Bearer 下载完全一致（`application/octet-stream`、ASCII 安全文件名、`Content-Length`、`ETag: "<sha256>"`、`Cache-Control: private, no-store`）；全局 Origin/`Sec-Fetch-Site` 中间件仍生效（目标用普通 HTTP 客户端，不受浏览器跨站导航限制影响），不提供 Range/断点续传。
 - 部署/运维文档：`deploy/README.md` 提供按保留期的 cron/k8s CronJob 示例、`-include-referenced` 语义与备份/磁盘规划、目标侧如何拉取签名 URL、secret 轮换与公网暴露/反向代理注意事项（`PUBLIC_BASE_URL` 必须与目标可达的对外地址一致，TLS 终止在代理、下载走同一 API）。
-- 测试：`internal/config` 覆盖保留期默认/边界/非法值、`ArtifactStorage`（local：未设置/不存在/不是目录；s3：合法/缺参/非法值并复用 TLS 配置）、分发 secret 长度与不泄露、base URL 的 scheme/userinfo/query/fragment/长度、TTL 范围、secret 缺少 base URL 时失败、未配置 secret 时默认关闭；`internal/builds`（真实 PostgreSQL + 临时产物目录）覆盖 dry-run 无副作用、旧行删除/新行保留、截止边界（等于截止时间保留）、被引用默认跳过、`-include-referenced` 删除后部署 `artifact_id=NULL` 且快照保留、缺失文件/对象优雅处理、keyset 分页跨 batch、local `-prune-orphans` 孤儿文件/空目录（含嵌套目录变空）与引用文件保留、s3 模式 `-prune-orphans` 拒绝、s3 dry-run/apply 删除对象+行、单行失败继续并统计、错误信息路径脱敏、无效 storage key 拒绝、打开中的文件（并发下载）不 panic、context 取消、非法选项拒绝；签名侧覆盖 URL 形状/算法独立复算、TTL 边界、逐字段篡改、过期、错误 secret、密钥轮换失效、公开打开路径的字节/缺失文件/非法 id、未配置/部分配置关闭；`internal/deployments` 用 httptest 目标捕获 payload，断言 artifact 元数据与签名 URL、未配置时无 URL、无产物时 payload 无 `artifact` 键、链接器拒绝/快照降级时不编造 URL，并断言部署事件不含 URL；`internal/httpapi` 覆盖签名端点下载字节/sha 与头一致、篡改/过期/缺参统一 401、未知/错配产物 404、未配置 503、恶意文件名安全化、跨包端到端（worker → 目标 payload → 用 URL 从应用 handler 下载到文件并校验 sha256）以及 OpenAPI 双向契约（该端点 `security: []` 且列入公开端点白名单）；`cmd/artifact-gc` 进程内集成测试覆盖 dry-run/apply、环境值 vs flag 覆盖、retention=0 拒绝、flag 与目录校验、`-prune-orphans`、s3 后端的 dry-run/apply 与 `-prune-orphans` 拒绝、s3 配置矩阵、单行失败非 0 退出与输出不含宿主路径/凭据。
-- 边界（未做/风险）：**对象存储后端由增强批次 5 提供**（见「构建产物存储后端」；GC 用 store 删除对象，`-prune-orphans` 仍仅 local）；无自动调度（需运维配置 cron/CronJob），无多副本 GC 互斥锁（建议只在单个运维入口运行；删除是幂等的，重复运行安全但可能重复统计）；无带宽限制/Range/断点续传；签名 URL 无一次性使用与吊销列表（轮换 secret 才整体作废）；`AEGIS_PUBLIC_BASE_URL` 必须由运维保证从目标网络可达（反向代理/防火墙/NAT 不在本批验证范围）；分发重试由目标侧负责（payload 只给 URL 与 TTL）；GC 的 `created_at` 排序在当前索引下可能对大表做排序扫描，建议低峰执行并在容量规划中评估。
+- 测试：`internal/config` 覆盖保留期默认/边界/非法值、`ArtifactStorage`（未设置/不存在/不是目录）、分发 secret 长度与不泄露、base URL 的 scheme/userinfo/query/fragment/长度、TTL 范围、secret 缺少 base URL 时失败、未配置 secret 时默认关闭；`internal/builds`（真实 PostgreSQL + 临时产物目录）覆盖 dry-run 无副作用、旧行删除/新行保留、截止边界（等于截止时间保留）、被引用默认跳过、`-include-referenced` 删除后部署 `artifact_id=NULL` 且快照保留、缺失文件优雅处理、keyset 分页跨 batch、`-prune-orphans` 孤儿文件/空目录（含嵌套目录变空）与引用文件保留、单行失败继续并统计、错误信息路径脱敏、无效 storage key 拒绝、打开中的文件（并发下载）不 panic、context 取消、非法选项拒绝；签名侧覆盖 URL 形状/算法独立复算、TTL 边界、逐字段篡改、过期、错误 secret、密钥轮换失效、公开打开路径的字节/缺失文件/非法 id、未配置/部分配置关闭；`internal/deployments` 用 httptest 目标捕获 payload，断言 artifact 元数据与签名 URL、未配置时无 URL、无产物时 payload 无 `artifact` 键、链接器拒绝/快照降级时不编造 URL，并断言部署事件不含 URL；`internal/httpapi` 覆盖签名端点下载字节/sha 与头一致、篡改/过期/缺参统一 401、未知/错配产物 404、未配置 503、恶意文件名安全化、跨包端到端（worker → 目标 payload → 用 URL 从应用 handler 下载到文件并校验 sha256）以及 OpenAPI 双向契约（该端点 `security: []` 且列入公开端点白名单）；`cmd/artifact-gc` 进程内集成测试覆盖 dry-run/apply、环境值 vs flag 覆盖、retention=0 拒绝、flag 与目录校验、`-prune-orphans`、单行失败非 0 退出与输出不含宿主路径。
+- 边界（未做/风险）：无对象存储后端（GC 只清理本地/共享目录）；无自动调度（需运维配置 cron/CronJob），无多副本 GC 互斥锁（建议只在单个运维入口运行；删除是幂等的，重复运行安全但可能重复统计）；无带宽限制/Range/断点续传；签名 URL 无一次性使用与吊销列表（轮换 secret 才整体作废）；`AEGIS_PUBLIC_BASE_URL` 必须由运维保证从目标网络可达（反向代理/防火墙/NAT 不在本批验证范围）；分发重试由目标侧负责（payload 只给 URL 与 TTL）；GC 的 `created_at` 排序在当前索引下可能对大表做排序扫描，建议低峰执行并在容量规划中评估。
 
 ### 构建缓存（批次 2：按项目/分支的 restore/save，默认关闭）
 
@@ -242,7 +466,15 @@
 - 可选启用：`AEGIS_METRICS_ADDR=127.0.0.1:9090` 时服务在**独立监听地址**提供 `GET /metrics`（Prometheus 文本格式，`text/plain; version=0.0.4`）。默认关闭；该端点**没有用户鉴权**（scraper 无法持会话），因此只应绑定回环地址，或仅经受保护的代理暴露，且不要与 API 端口共用。
 - 指标：`aegisflow_http_requests_total{method,route,status}`、`aegisflow_http_request_duration_seconds`（histogram，桶 5ms–10s），标签使用 **Gin 匹配到的路由模板**（如 `/api/v1/builds/:id`），未匹配请求归入 `unmatched`，因此原始路径、资源 id 不会进入标签；另有 `aegisflow_builds{status}` 在抓取时按状态统计构建数（含 0，保证序列稳定）。
 - 抓取失败时 `aegisflow_builds` 整组缺失并记录错误日志，HTTP 计数器不受影响；指标端点自身不计入 HTTP 指标（它不在 API 监听器上）。
-- 不提供告警规则与链路追踪：告警按部署环境在 Prometheus/Alertmanager 侧配置，追踪按需另行引入。
+- **告警规则与 dashboard 随仓库提供**：[`deploy/monitoring/`](../deploy/monitoring/README.md) 含
+  Prometheus 抓取配置、基于上述真实指标的告警规则（服务不可用 `up==0`、`/api/v1` 5xx 比例、
+  p95 延迟、构建队列停滞、构建状态 gauge 缺失）与可导入的 Grafana dashboard（固定 UID、
+  `DS_PROMETHEUS` 数据源变量）；`compose.yaml` 提供默认不启动的 `monitoring` profile。
+  `internal/metrics` 的测试会校验告警/面板只引用本包/`cmd/server` 真实暴露的指标族，防止指标
+  改名后规则静默失效。PostgreSQL 连接池、Redis、磁盘/产物目录容量需要可选 exporter，规则以
+  注释占位（服务本身不暴露这些指标）。链路追踪仍未引入，按需另行评估。
+- **版本可观测**：`GET /version`（公开，`/api/v1` 之外）与三个命令的 `-version` 返回发布构建注入的
+  `version`/`commit`/`date`，用于部署后核对线上版本；不含环境变量、路径或凭据。
 
 ### Cookie 与前端对齐
 
@@ -339,6 +571,19 @@ gofmt -l ./cmd ./internal   # 输出为空
 go vet ./...
 go build ./...
 go test ./internal/config ./internal/metrics -count=1
+# 版本注入自检（不连接数据库）：输出应包含注入的版本/提交/时间
+go build -trimpath -ldflags "-X main.version=0.0.0-test -X main.commit=deadbeef -X main.date=2026-01-01T00:00:00Z" -o server-test.exe ./cmd/server
+.\server-test.exe -version
+# 交叉编译发布目标（与 release workflow 相同；Windows 本机可验证 GOOS/GOARCH）
+$env:CGO_ENABLED = '0'
+$ld = "-s -w -X main.version=0.0.0-test -X main.commit=deadbeef -X main.date=2026-01-01T00:00:00Z"
+$env:GOOS = 'linux';   $env:GOARCH = 'amd64'; go build -trimpath -ldflags $ld -o server-linux-amd64 ./cmd/server
+$env:GOOS = 'linux';   $env:GOARCH = 'arm64'; go build -trimpath -ldflags $ld -o server-linux-arm64 ./cmd/server
+$env:GOOS = 'windows'; $env:GOARCH = 'amd64'; go build -trimpath -ldflags $ld -o server-windows-amd64.exe ./cmd/server
+.\server-windows-amd64.exe -version   # 本机可直接运行 Windows 产物自检
+Remove-Item Env:GOOS, Env:GOARCH
+# 监控资产与真实指标一致性（无需 PostgreSQL/Redis）：
+go test ./internal/metrics -run TestMonitoringAssetsReferenceRealMetrics -count=1
 ```
 
 Go 工具链：构建与 CI 使用 Go 1.27 线的最新补丁（CI 的 `backend`/`e2e`/`windows` 任务通过 `go-version: '1.27.x'` 解析最新 1.27 补丁，`security` 任务用 `go-version: stable` 以扫描最新稳定版标准库），生产构建镜像为 `golang:1.27-alpine` 的固定 digest。`backend/go.mod` 的 `go 1.26.0` 只是依赖所需的最低 Go 版本，不随补丁升级，也不需要 `toolchain` 指令。
@@ -351,13 +596,9 @@ LDAP 目录认证（阶段 G）测试：配置校验单测覆盖未启用/启用
 
 私有仓库凭据（批次 H1）测试：`internal/secretbox` 覆盖加密往返、随机 nonce、AAD/密钥不匹配与未配置语义；`internal/repoauth` 用真实 PostgreSQL 覆盖 Set/GetMetadata/ForBuild/Clear、密文不回显（JSON 与 DB 均不含 token）、AAD 行绑定（密文搬到另一个项目不可解）、权限矩阵（admin 可写；public 项目普通 member 与 viewer 403；private 项目非成员 404、maintainer 可写、viewer 成员只读）、project repoUrl scheme/内联凭据/空 URL、SSH kind 与字段边界、未配置 `AEGIS_SECRET_KEY` 时写入 503 而元数据可读、幂等清除与事务内审计 detail 只含 project id/kind/username；**安全修复 FIX-A 追加**：repoauth 覆盖 https/回环 http/非回环 http 矩阵（localhost、127.0.0.0/8、::1 允许；lookalike 域名、内网地址 400）、Set 存入 `repo_url` 绑定（替换后刷新绑定、ForBuild 返回绑定值）、`InvalidateForURLChange`（幂等、审计 `reason=repo_url_changed`、无密钥可清除）；builds 覆盖 URL 绑定不一致/为空 fail-closed（含公开项目普通 member 改 repoUrl 后构建失败、两个 smart HTTP 服务器 0 请求、日志无 token）与不匹配错误不含 token；httpapi 覆盖审计动作字符串、项目 PATCH 改 repoUrl 清除凭据+reason、同值 PATCH 不清除、非回环 http 400/回环 http 与 https 允许、OpenAPI `AuditEntry` 枚举包含两个动作；`internal/dbmigrate` 从 v20 + 存量项目数据验证 v21 新表列类型/默认值/外键级联/CHECK 与纯加法升级，并从 v24 + 存量项目/凭据行验证 v25 `repo_url` 回填（含空 URL 历史行）与既有列不受影响；`internal/builds` 用 `net/http/cgi` 包装真实 `git http-backend` 起本地 smart HTTP 服务器（bare 仓库 + Basic Auth），验证正确凭据可完成 `--depth 1 --single-branch` 真实克隆、命令在 `repo/` 内执行、服务端收到预期 Basic 头而构建日志不含 token/Authorization/base64，错误 token 与无凭据构建失败且日志无 token，解密失败构建 fail-closed（通用 system 错误、不发起克隆、不泄漏内部错误）；另有 `gitCredentialEnv`/凭据派生值脱敏/非 http(s) 仓库不注入的单元测试；`internal/httpapi` 覆盖三个路由的严格 JSON、未知/null 字段、SSH kind/非 http(s) 仓库 400、权限 403/404、未接线 503、未配置密钥 503、幂等 DELETE 与审计，以及 OpenAPI 双向契约；前端 Vitest 覆盖 API 路径/请求体/错误传播且 token 不进入 console 或元数据响应、http repoUrl pattern、https/回环 http/非回环 http 凭据可用性与审计中文标签，E2E 覆盖保存后「已配置」、刷新与 DOM 不含 token、普通 member 只读、ConfirmDialog 清除后恢复「未配置」。
 
-SSH 仓库凭据（增强批次 4）测试：`internal/repoauth` 覆盖 SSH 校验矩阵（加密 OpenSSH 私钥→`encrypted_private_key`、垃圾/公钥/超长私钥→`invalid_private_key`、缺失/注释-only/全非法/超长 known_hosts→`invalid_known_hosts`、有效+无法解析混合行接受、字段混用、HTTPS 项目存 SSH kind 与 SSH 项目存 token 双向 `repo_kind_mismatch`、ssh:// 内嵌密码 400、合法 ssh:// 与 scp-like 接受）、SSH 加解密往返与 `key_version` 轮换、元数据 JSON/DB 密文/审计 detail 均不含私钥或 known_hosts、URL 变更清除、未配置密钥 503、AAD 行绑定对两种 kind 都生效；`internal/projects` 覆盖接受 `ssh://`（含端口）与 scp-like、拒绝 ssh:// 密码与无主机；`internal/builds` 覆盖 `.aegis-ssh/` 目录/文件内容与 0600/0700 权限（Windows 跳过 POSIX 模式断言）、GIT_SSH_COMMAND 选项与 `overrideEnv` 去重、私钥行与临时路径从 clone 失败摘要中脱敏/丢弃、kind 与传输不匹配 fail-closed 且不发起 clone；集成测试在测试期用 Go 模板编译一个 fake `ssh`（校验 `-i` key 文件内容与权限、known_hosts、`StrictHostKeyChecking=yes`/`IdentitiesOnly=yes`/`BatchMode=yes`，再 exec `git-upload-pack` 从本地裸仓库提供协议），经真实 `git clone --depth 1` 完成 ssh://（含端口）与 scp-like 两种 URL 的克隆并断言工作区内容、凭据使用证据与临时目录清理，失败场景断言日志不含私钥/路径；`internal/dbmigrate` 从 v26 + 存量 `https_token` 行验证 v27：旧约束拒绝 `ssh_key`、升级后命名 CHECK 接受两种 kind、`https_token` 行逐字段不变、非法 kind 仍拒绝；`internal/httpapi` 覆盖 SSH PUT/GET/DELETE、私有错误子码、双向 kind mismatch、响应/审计不含密钥材料、严格 JSON；OpenAPI 双向契约更新 kind 枚举与新字段；前端 Vitest 覆盖 SSH 请求体、ssh URL 判断、kind 匹配/不匹配、SSH 表单校验与错误码中文映射且密钥不进入日志/状态；E2E 新增 1 例（SSH repoUrl 项目 → 选择 SSH 私钥 → 保存预生成无口令测试私钥与 known_hosts → 刷新显示 `kind=ssh_key` 且 DOM/接口元数据不含密钥材料 → 清除恢复未配置），默认 E2E 套件从 36 例增至 37 例。
-
 多阶段构建（批次 H2）测试：`internal/projects` 覆盖阶段数量/名称长度与单行/命令长度与 trim 非空/名称大小写敏感唯一、create/get/list/update 的 position 排序与整体替换/`[]` 清空语义、空数组非 null、归档只读拒绝、审计 detail 不含命令；`internal/builds` 覆盖触发快照（构建行与阶段行同事务提交、先构建后改项目不改历史、第二阶段触发/重试读取新配置、单命令项目的隐式 `build` 阶段、`builds.command` 兼容首阶段命令、删除构建级联删除阶段行）、worker 三阶段顺序执行（每阶段 running→succeeded、started/finished/exit_code=0、日志边界与输出顺序）、失败即停（第三阶段 `exit 3` → 构建 failed、前两阶段 succeeded、第四阶段 skipped 且无启动日志/输出）、取消与超时（运行阶段 cancelled、剩余 skipped、无后续输出）、启动恢复（崩溃时 running 阶段 cancelled、queued 阶段 skipped）、阶段命令 600 字节与多行命令接受；`internal/httpapi` 覆盖项目 stages 的 create/get/list/PATCH、严格 JSON 未知字段、业务校验 400、触发/重试/详情响应 stages、构建列表省略 stages、阶段执行完成后的详情状态与退出码、无 buildCommand 但有 stages 可触发且两者皆空仍 400；`internal/dbmigrate` 从 v21 + 存量项目/构建验证 v22 两表列类型/可空性、组合主键、状态 CHECK、外键级联与纯加法升级；前端 Vitest 覆盖项目表单阶段校验（数量/名称/命令/大小写敏感唯一）、trim 序列化与顺序敏感比较、builds API 的阶段类型与状态文案映射；E2E 覆盖 UI 配置 3 个阶段后触发构建并在详情页看到 3 个 succeeded 阶段（名称/状态/耗时/退出码/持久化）、4 阶段第 3 阶段 `exit 1` 场景（构建 failed、前两阶段 succeeded、第三 failed、第四 skipped 且没有执行日志），以及原有单命令构建/取消/失败用例继续全绿。
 
 构建产物（批次 H3）测试：`internal/config` 覆盖 `AEGIS_ARTIFACT_DIR` 未设置（默认关闭）/合法目录（含自动创建）/目录被文件占用/控制字符与上限越界（自动创建失败即启动失败，错误只点名变量不回显路径），以及 `AEGIS_ARTIFACT_MAX_BYTES` 1MiB–10GiB 与 `AEGIS_ARTIFACT_MAX_FILES` 1–10000 的边界；`internal/dbmigrate` 从 v22 + 存量项目/构建验证 v23 的 `project_artifact_paths`/`build_artifacts` 列类型与可空性、组合主键、`UNIQUE(build_id,path)`、外键级联与 `(build_id, created_at, id)` 索引，且既有行不变（纯加法可滚动升级）；`internal/projects` 覆盖未配置存储时非空 artifactPaths 返回 `ErrArtifactPathsDisabled`、相对 glob 校验（绝对路径/盘符/`..`/`.`/空段/反斜杠/控制字符/非法 glob/数量与长度）、trim 与 position 顺序、create/get/list/update 的整表替换与 `[]` 清空、worker 读取方法、归档只读、审计 detail 不含 glob；`internal/builds` 覆盖多 pattern 合并去重、`**` 递归、空匹配不失败、0 字节文件、文件数与字节上限先失败后清理、符号链接跳过与工作区逃逸（Lstat/DirFS/Rel 三层；Windows 无符号链接权限时跳过该断言、Linux CI 覆盖）、sha256 流式计算与 0600/0700 权限、`no artifacts matched`/`collected N build artifact(s)` 系统行、worker 成功收集并在 succeeded 前写行、超限失败无部分行、DB 写失败删除已复制文件、存储关闭时构建仍成功并提示、跨项目可见性 404、文件被清理 404；`internal/httpapi` 覆盖列表与下载契约（envelope、排序、100 条上限、Content-Type/Content-Disposition/ETag/Cache-Control/Content-Length、401/400/404、私有项目不可见 404、缺失文件 404、空列表、非法 glob 400 与 `artifact_paths_disabled`、响应不出现 storageKey），以及 OpenAPI 双向契约；`cmd/server` 覆盖未配置（disabled 日志）/配置（创建目录并 enabled）/非法目录（启动失败且不回显路径）的接线；前端 Vitest 覆盖产物大小/sha 短显示/空态文案/路径标签/下载文件名、builds API 列表与 Blob 下载路径（Accept 覆盖、token 不进 URL）；E2E 在 webServer 注入临时 `AEGIS_ARTIFACT_DIR` 后覆盖真实构建产物显示与浏览器下载（文件名含 report.txt、内容 hello-artifact）以及配置了路径但未匹配的空态。
-
-S3 兼容对象存储后端（增强批次 5）测试：`internal/config` 覆盖 `AEGIS_ARTIFACT_STORAGE` 默认/显式 local/非法值、s3 完整配置与默认值（region=`us-east-1`、path-style=true、prefix 尾斜杠规范化）、必填缺参、endpoint 的绝对 URL/userinfo/query/fragment/控制字符、bucket 命名矩阵（长度/大小写/下划线/首尾连字符/相邻点/IPv4 形式/保留前缀与后缀）、region/path-style/insecure 布尔、prefix 的 `..`/绝对路径/空段/反斜杠/长度/控制字符、s3 变量在 local 模式被拒、`AEGIS_ARTIFACT_DIR` 在 s3 模式被拒、凭据不出现在错误中、`AEGIS_TLS_CA_FILE` 复用与非法 CA 启动失败，以及 `ArtifactStorage()` 维护命令视图的两套后端/互斥校验；`internal/builds` 用 httptest 假 S3 服务（path-style `/<bucket>/<key>` 的 `PUT/GET/DELETE/HEAD`、`NoSuchKey` 404 XML、记录并断言每个请求带 SigV4 `Authorization: AWS4-HMAC-SHA256 …`、PUT/GET/DELETE 可注入 5xx、可选用 `tlstest` 私有 CA 起 https）覆盖 store 往返/删后 404/幂等删除/prefix+path-style 组合/错误映射（404→`errArtifactNotFound`，5xx→内部错误且不含凭据）/不安全 key 在发请求前拒绝/自签端点仅在配置 CA 时可用，真实 PostgreSQL 覆盖 worker 收集→对象内容与 DB 的 sha256/大小一致→列表与 `OpenArtifact` 下载、PUT 失败构建 failed 且无行无残留、DB 插入失败清理已上传对象、对象被删后下载 404、GC dry-run 不删对象/`-apply` 删除对象+行/缺失对象语义、s3 模式 `-prune-orphans` 拒绝，以及 local 后端既有产物/GC 测试全部回归通过；`internal/httpapi` 覆盖 S3 后端下列表/下载/签名公开端点从 store 读取的字节、头（Content-Type/Content-Length/ETag/Cache-Control）与对象缺失 404；`cmd/artifact-gc` 进程内集成覆盖 s3 dry-run/apply（输出 `storage=s3`）、`-prune-orphans` 拒绝且不触碰数据、配置矩阵与凭据不泄露、坏 storage key 行失败退出；`cmd/server` 覆盖 s3 启动日志（enabled/backend/bucket）、不泄露凭据、缺参/非法模式/残留 local 目录启动失败。后端全量 `go test -race ./...`、前端 build/lint/test（288）与 E2E 36 例为合并门禁。
 
 部署产物关联（批次 H4）测试：`internal/dbmigrate` 从 v23 + 存量项目/目标/构建/产物/部署重放后验证 v24 的五个列类型与默认值（`artifact_id` 可空、快照列 NOT NULL 空默认）、`artifact_id` 外键拒绝不存在的产物、删除构建/产物后 `artifact_id` 变 NULL 而快照保留、部分索引存在、既有部署读作无产物；`internal/deployments` 覆盖 `artifactId` 校验矩阵（不存在/跨项目/跨租户/非成功构建/非法 id/与 `buildId` 不一致，统一 `ErrValidation`）、只给 `artifactId` 时派生 `buildId`、快照写入与 `GetDeployment`/`ListDeployments` 读取、无产物时 JSON `artifact:null`、审计 detail `artifact=<id>`、删除产物行后快照保留且 id 为空、回滚继承快照（含 id 保留/产物行清理后降级/源无产物时保持既有回滚语义）、租户隔离；`internal/httpapi` 用真实 PostgreSQL 覆盖 POST 创建/详情/列表/回滚的 `artifact` 契约（派生 `buildId`、`artifact:null`、400 `validation_failed` 映射、不泄露 storage key）与 OpenAPI 双向契约；前端 Vitest 覆盖部署/产物类型与 JSON 字段契约、`succeededBuildOptions`/标签、不可下载原因、`downloadDeploymentArtifact` 的路径/文件名/空值分支；Playwright 新增 1 例（`tests/e2e/zz-deploy-artifacts.spec.ts`，以文件名字典序最后执行避免影响项目列表分页用例）覆盖真实构建产物→部署关联→详情快照→浏览器下载内容。默认 E2E 套件从 35 例增至 36 例。
 

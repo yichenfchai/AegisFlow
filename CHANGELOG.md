@@ -1,0 +1,53 @@
+# Changelog
+
+本文件记录 AegisFlow 所有值得注意的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。发布流程见 [RELEASING.md](RELEASING.md)：
+发布 PR 先把 `## [Unreleased]` 的内容整理进新的版本节，再 bump 根目录 `VERSION`，合并后由仓库所有者打 `vX.Y.Z` tag。
+
+## [Unreleased]
+
+### Added
+
+- 待发布变更记录在此节；发布 PR 必须把本节内容移入新的 `## [X.Y.Z]` 版本节后再打 tag。
+
+## [1.0.0] - 2026-11-30
+
+首个正式发布版本，汇总当前 main 上已交付的能力。产物与校验方式见 [RELEASING.md](RELEASING.md)，
+部署与升级见 [deploy/README.md](deploy/README.md)。
+
+### Added
+
+- **发布与版本可追溯**：新增根 `VERSION`（发布 PR 手动 bump）、`CHANGELOG.md`、`RELEASING.md` 与
+  `.github/workflows/release.yml`；`cmd/server`、`cmd/tenant`、`cmd/artifact-gc` 通过
+  `-ldflags "-X main.version=... -X main.commit=... -X main.date=..."` 注入版本/提交/构建时间并支持
+  `-version`，未注入时如实报告 `0.0.0-dev`/`unknown`。新增公开端点 `GET /version`
+  （位于 `/api/v1` 之外、无需认证，只返回 `version`/`commit`/`date`）。release workflow 从 `v*` tag
+  交叉编译 linux/amd64、linux/arm64、windows/amd64 三个平台的 server/tenant/artifact-gc 与前端
+  zip，生成 `SHA256SUMS` 并创建 **draft** GitHub Release（正文取自 CHANGELOG 对应版本节）；
+  发布由仓库所有者人工完成。
+- **监控与告警资产**：`deploy/monitoring/` 提供 Prometheus 抓取配置、基于真实指标的告警规则
+  （服务不可用、5xx 比例、p95 延迟、构建队列停滞、构建状态 gauge 缺失）、可导入的 Grafana
+  dashboard（固定 UID、`DS_PROMETHEUS` 数据源变量）与部署说明；`compose.yaml` 新增默认不启动的
+  `monitoring` profile（Prometheus + Grafana）。`GET /metrics` 仍只存在于独立监听地址
+  （`AEGIS_METRICS_ADDR`，默认关闭、无用户鉴权）。
+- **HA 拓扑与故障演练文档**：`deploy/README.md` 新增高可用章节：N 个无状态 API 副本 + 外部
+  PostgreSQL/Redis（主备或托管）、共享产物/缓存存储（目录后端 / NFS 共享卷；对象存储 S3 后端
+  不在本版本范围）、入口健康检查（`/healthz` liveness、
+  `/readyz` readiness）、构建 worker 租约语义（部署级仅一个副本执行构建，副本内
+  `AEGIS_BUILD_WORKERS` 并行）、迁移窗口、Redis 依赖、RPO/RTO 建议与故障演练清单。
+- **核心平台能力**（初始版本包含）：真实鉴权（短期 Bearer access token + HttpOnly refresh Cookie
+  + PostgreSQL 会话、可选 OIDC 单点登录与 LDAP 目录认证）；用户、角色与审计（含 CSV 导出与
+  保留期）；项目与成员、可见性；构建流水线（触发/取消/重试、多阶段、SSE 日志、副本内并行
+  worker、构建产物收集与签名分发、构建缓存、私有仓库凭据）；部署目标、部署任务、审批与回滚；
+  审查中心；外部扫描结果与防御事件登记；知识库；独立密钥库；项目自动化策略；多租户隔离、
+  租户运维 CLI 与平台控制台。
+- **部署与运维**：官方镜像（非 root、内置 `git`/`docker-cli`）、Nginx 同源入口样例、备份/恢复/
+  租户导出与 schema 校验脚本、负载生成与性能基准脚本，以及可选的独立 metrics 监听。
+
+### Changed
+
+- `backend/Dockerfile` 支持 `--build-arg VERSION/COMMIT/DATE` 注入构建版本（默认开发值），
+  `GET /version` 与 `-version` 报告同一组值；发布二进制与容器镜像因此可追溯到 tag 与 commit。
+
+[Unreleased]: https://github.com/yichenfchai/AegisFlow/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/yichenfchai/AegisFlow/releases/tag/v1.0.0

@@ -40,7 +40,19 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/config"
 )
 
+// Build metadata injected by the release pipeline (-X main.version/commit/date).
+// The defaults describe an unversioned development build.
+var (
+	version = "0.0.0-dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
+
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Printf("aegisflow-artifact-gc %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "artifact-gc:", err)
 		os.Exit(1)

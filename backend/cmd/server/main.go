@@ -35,8 +35,26 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/securityevents"
 )
 
+// Build metadata is injected by the release pipeline (see RELEASING.md):
+//
+//	go build -trimpath -ldflags "-X main.version=1.2.3 -X main.commit=<sha> -X main.date=<RFC3339>"
+//
+// The defaults describe an unversioned development build, so a plain
+// `go build`/`go run` never claims a released version. GET /version and the
+// -version flag report exactly these three values (never secrets).
+var (
+	version = "0.0.0-dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
+
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Printf("aegisflow-server %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger.Info("aegisflow server starting", "version", version, "commit", commit, "date", date)
 	if err := run(logger); err != nil {
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
@@ -372,7 +390,7 @@ func run(logger *slog.Logger) error {
 	// alone would wait out its 10s drain whenever an SSE client is connected.
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx})
+	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx, Build: httpapi.BuildInfo{Version: version, Commit: commit, Date: date}})
 	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	if monitoring != nil {
 		mux := http.NewServeMux()
@@ -384,7 +402,7 @@ func run(logger *slog.Logger) error {
 			}
 			gauges := make([]metrics.Gauge, 0, len(counts))
 			for status, count := range counts {
-				gauges = append(gauges, metrics.Gauge{Name: "aegisflow_builds", Help: "Builds by status.", Labels: map[string]string{"status": status}, Value: float64(count)})
+				gauges = append(gauges, metrics.Gauge{Name: metrics.MetricBuilds, Help: "Builds by status.", Labels: map[string]string{"status": status}, Value: float64(count)})
 			}
 			return gauges
 		}))

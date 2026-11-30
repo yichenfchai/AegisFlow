@@ -9,7 +9,20 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
+# Release identity reported by GET /version and the -version flag. The defaults
+# describe an unversioned local build (version 0.0.0-dev, unknown commit/date).
+# Build an image from a released tree with:
+#   docker build --build-arg VERSION="$(cat VERSION)" \
+#     --build-arg COMMIT="$(git rev-parse HEAD)" \
+#     --build-arg DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -t aegisflow-api:1.0.0 ./backend
+# The release workflow publishes prebuilt binaries and the web bundle; the
+# container image is built by the operator from the same tagged tree.
+ARG VERSION=0.0.0-dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+    -o /out/server ./cmd/server
 
 # Runtime image for the API (SPA static files are served by the ingress proxy).
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
