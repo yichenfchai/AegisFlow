@@ -1486,7 +1486,7 @@ func TestDefaultTenantSlugConfig(t *testing.T) {
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			setup(t)
-			t.Setenv("AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", tc.value)
+			t.Setenv("AEGIS_DEFAULT_TENANT_SLUG", tc.value)
 			c, err := Load()
 			if tc.invalid {
 				if err == nil {
