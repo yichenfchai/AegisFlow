@@ -109,7 +109,7 @@ tags:
   - name: Audit
     description: Persistent authentication and account-management audit trail
   - name: Health
-    description: Process liveness and database readiness
+    description: Process liveness, readiness and build identity
 paths:
   /healthz:
     get:
@@ -167,6 +167,52 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /version:
+    get:
+      tags: [Health]
+      operationId: buildVersion
+      summary: Build identity of the running binary (public, no authentication)
+      description: |
+        Release metadata injected at build time via
+        `-ldflags "-X main.version=... -X main.commit=... -X main.date=..."`.
+        The route is deliberately outside /api/v1 and requires no Bearer token,
+        session or Origin header, so a deployment smoke check can identify the
+        running binary before any user exists. It exposes only the three build
+        fields: no environment values, host paths or credentials. An unreleased
+        `go build`/`go run` reports version `0.0.0-dev` with commit/date
+        `unknown` instead of claiming a release.
+      responses:
+        '200':
+          description: Build identity of the running process
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/RequestID' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [version, commit, date]
+                    properties:
+                      version:
+                        type: string
+                        description: SemVer release version; 0.0.0-dev for an unreleased local build
+                        example: '1.0.0'
+                      commit:
+                        type: string
+                        description: Git commit SHA the binary was built from; unknown for an unreleased local build
+                        example: '0123456789abcdef0123456789abcdef01234567'
+                      date:
+                        type: string
+                        description: UTC RFC3339 build timestamp; unknown for an unreleased local build
+                        example: '2026-11-30T08:00:00Z'
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
   /metrics:
     get:

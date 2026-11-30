@@ -27,7 +27,7 @@ $env:AEGIS_COOKIE_SECURE = 'false' # 本地 HTTP；生产 HTTPS 必须 true
 go run ./cmd/server
 ```
 
-默认监听 http://127.0.0.1:8080。PostgreSQL 数据库须预先创建，服务自动执行版本化表迁移；advisory 事务锁保证多实例并发启动安全。首次空库原子创建一位管理员；已有用户时不覆盖。迁移 v18 创建 `tenants` 并 seed 一个固定 id 的默认租户；启动时按 `AEGIS_DEFAULT_TENANT_SLUG` 保证该租户存在（首次可原子重命名 seed slug），仍不存在则拒绝启动。迁移 v19（阶段 F2）为全部业务表回填默认租户并加 `tenant_id` NOT NULL 外键、把唯一约束租户化、重建租户优先的列表索引；租户开通走 `cmd/tenant`，不再有第二租户入口与业务隔离之间的时间窗。迁移 v20（批次 G2）为 `auth_users` 增加 `is_platform_admin BOOLEAN NOT NULL DEFAULT false`（纯加法，既有账号保持 false、不隐式提权）与 `(tenant_id) WHERE is_platform_admin` 部分索引。第 1 次启动时可用 `AEGIS_BOOTSTRAP_PLATFORM_ADMIN=true` 把 bootstrap 管理员设为平台管理员（只在真正插入首位账号时生效）；已有部署改用 `cmd/tenant promote-platform`。初始化后移除 bootstrap 环境变量。迁移 v21–v25（批次 H1–H4 + 安全修复 FIX-A）都是**纯加法迁移**：新增项目私有仓库凭据表（v21）、多阶段构建配置/快照表（v22）、构建产物与项目产物 glob 表（v23）、`deployments` 的产物关联列（v24：可空 `artifact_id` 外键 `ON DELETE SET NULL` + `artifact_name/path/size/sha256` 快照列 + 部分索引），以及 `project_repo_credentials.repo_url`（v25：`TEXT NOT NULL DEFAULT ''` 并从 `projects.repo_url` 回填，把凭据绑定到保存时的仓库地址）；迁移 v26（批次 2）新增项目构建缓存 glob 表 `project_cache_paths`（同样纯加法）。增强批次 3（产物保留期 GC + 签名分发）**不新增迁移**，schema 仍为 v26。既有部署行的产物快照为空、响应为 `artifact:null`，已存凭据升级后获得 URL 绑定（项目 URL 为空/非 http(s) 的历史行回填空串，worker 对空绑定 fail-closed），可按「滚动升级」逐副本替换。JWT 密钥至少 32 字节，所有实例必须使用同一密钥、issuer/audience、Cookie 与来源配置；通过部署密钥管理保存并保持一致，重启无需粘性会话。
+默认监听 http://127.0.0.1:8080。PostgreSQL 数据库须预先创建，服务自动执行版本化表迁移；advisory 事务锁保证多实例并发启动安全。首次空库原子创建一位管理员；已有用户时不覆盖。迁移 v18 创建 `tenants` 并 seed 一个固定 id 的默认租户；启动时按 `AEGIS_DEFAULT_TENANT_SLUG` 保证该租户存在（首次可原子重命名 seed slug），仍不存在则拒绝启动。迁移 v19（阶段 F2）为全部业务表回填默认租户并加 `tenant_id` NOT NULL 外键、把唯一约束租户化、重建租户优先的列表索引；租户开通走 `cmd/tenant`，不再有第二租户入口与业务隔离之间的时间窗。迁移 v20（批次 G2）为 `auth_users` 增加 `is_platform_admin BOOLEAN NOT NULL DEFAULT false`（纯加法，既有账号保持 false、不隐式提权）与 `(tenant_id) WHERE is_platform_admin` 部分索引。第 1 次启动时可用 `AEGIS_BOOTSTRAP_PLATFORM_ADMIN=true` 把 bootstrap 管理员设为平台管理员（只在真正插入首位账号时生效）；已有部署改用 `cmd/tenant promote-platform`。初始化后移除 bootstrap 环境变量。迁移 v21–v26（批次 H1–H4 + 安全修复 FIX-A + 批次 2）都是**纯加法迁移**：新增项目私有仓库凭据表（v21）、多阶段构建配置/快照表（v22）、构建产物与项目产物 glob 表（v23）、`deployments` 的产物关联列（v24：可空 `artifact_id` 外键 `ON DELETE SET NULL` + `artifact_name/path/size/sha256` 快照列 + 部分索引）、`project_repo_credentials.repo_url`（v25：`TEXT NOT NULL DEFAULT ''` 并从 `projects.repo_url` 回填，把凭据绑定到保存时的仓库地址）与项目构建缓存 glob 表 `project_cache_paths`（v26）。增强批次 3 与增强批次 6（发布流程/HA 监控）**不新增迁移**，schema 仍为 v26。既有部署行的产物快照为空、响应为 `artifact:null`，已存凭据升级后获得 URL 绑定（项目 URL 为空/非 http(s) 的历史行回填空串，worker 对空绑定 fail-closed），可按「滚动升级」逐副本替换。JWT 密钥至少 32 字节，所有实例必须使用同一密钥、issuer/audience、Cookie 与来源配置；通过部署密钥管理保存并保持一致，重启无需粘性会话。
 
 环境配置见 [.env.example](.env.example)。AEGIS_DATABASE_URL 和 AEGIS_REDIS_URL 均必填，无 SQLite/进程内限流自动回退；旧 AEGIS_DATABASE_PATH 会使启动失败。每个实例默认最多 20 个数据库连接、空闲 5 个，可通过 AEGIS_DB_MAX_OPEN/IDLE 调整，连接总数需按副本数控制。**AEGIS_ACCESS_TTL** 是 access token 有效期（默认 15m，必须不超过 1h 且短于 AEGIS_REFRESH_TTL）；**AEGIS_REFRESH_TTL** 是会话绝对期限（默认 720h，refresh 轮换保留原绝对期限、不延长）；AEGIS_BUILD_TIMEOUT 是单次构建（含全部阶段）的执行上限（默认 10m，最大 24h）；**AEGIS_BUILD_WORKERS** 是持 worker 租约的副本内并发执行的构建数（默认 1，范围 1–16；1 保持原有串行行为，0/负数/超过 16/非数字启动失败；租约与部署级单副本语义不变，资源预算与调优见下文「并行构建」与 [部署说明](../deploy/README.md)「构建容量与并发调优」）；AEGIS_LOGIN_RATE_LIMIT 是每 IP 每分钟的登录配额（默认 10，取值 1-1000，仅供测试环境在单地址多账号时放宽）；**AEGIS_DEFAULT_TENANT_SLUG** 是部署默认租户的 slug（默认 `default`，1–32 个小写字母、数字和中间短横线，不可首尾为短横线；首次启动且只有 seed 租户时原子改名，之后配置值必须已存在，否则启动失败）；**AEGIS_BOOTSTRAP_PLATFORM_ADMIN** 默认 `false`，只接受 `true/false`，为 `true` 时把首次 bootstrap 插入的管理员设为平台管理员（`is_platform_admin`，可访问 `/api/v1/platform/*`；只在真正插入首位账号时生效，已有管理员不会被隐式提权），该开关要求同时配置 bootstrap 用户名/密码，否则启动失败，已有部署改用 `cmd/tenant promote-platform/demote-platform`；AEGIS_AUDIT_RETENTION 是审计保留窗口（默认 `0` 永久保留；取值 24h–8760h 时每小时清理更早的审计行）。**AEGIS_OIDC_ISSUER** 是 OIDC issuer（https，测试允许 loopback http；无 userinfo/query/fragment；未设置则单点登录完全关闭，且只设置其他 `AEGIS_OIDC_*` 会启动失败）；启用时 **AEGIS_OIDC_CLIENT_ID** 与 **AEGIS_OIDC_REDIRECT_URL**（本服务 callback 的绝对 URL，同样遵守 https/loopback 规则）必填，**AEGIS_OIDC_CLIENT_SECRET** 可选（配置即 `client_secret_post` 保密客户端，不配置为 public client PKCE），**AEGIS_OIDC_SCOPES** 默认 `openid profile email`（必须含 `openid`），**AEGIS_OIDC_AUTO_PROVISION** 默认 false（true 时首次登录只自动创建 member，永不 admin），**AEGIS_OIDC_LABEL** 默认 `企业单点登录`，**AEGIS_OIDC_DISCOVERY_TIMEOUT** 默认 5s、上限 30s。启用时启动会先拉取 `{issuer}/.well-known/openid-configuration` 并校验 issuer 与端点（discovery/JWKS/token 响应上限 256 KiB，不跟随 3xx），失败拒绝启动。**AEGIS_SECRET_KEY** 是部署目标凭据、独立密钥库与项目私有仓库凭据共用的 AES-256-GCM 密钥（base64 恰好 32 字节；留空表示禁用凭据存储，无凭据目标仍可用，写入凭据返回 400/503）；**AEGIS_SECRET_KEY_PREVIOUS** 是轮换期间只用于解密旧密文的退役密钥（同样 base64 32 字节，必须与当前钥不同，且不能单独配置；写入永远用当前钥）；**AEGIS_DEPLOY_CHECK_TIMEOUT** 是单次部署目标连通性探测的上限（默认 5s，最大 1m）；**AEGIS_DEPLOY_TIMEOUT** 是单次部署执行的上限（默认 10m，最大 1h）；**AEGIS_DEPLOY_HEALTH_ATTEMPTS** 是部署端点返回 2xx 后对目标健康路径的复查次数（默认 3，0 关闭，最大 20），**AEGIS_DEPLOY_HEALTH_INTERVAL** 是两次复查的间隔（默认 2s，1s–1m）。**AEGIS_BUILD_SANDBOX** 选择构建执行方式：`none`（默认，开发用）以服务账号执行并在启动时打印警告；`container` 为每个构建启动一次性容器，配合 `AEGIS_BUILD_IMAGE`（默认 `alpine:3.20`）、`AEGIS_BUILD_CPU`（默认 2）、`AEGIS_BUILD_MEMORY`（默认 2g）、`AEGIS_BUILD_PIDS`（默认 512）使用，启动时探测容器运行时，不可用即拒绝启动；`user` 在 Linux 上通过 `setpriv` 降权到 `AEGIS_BUILD_USER` 指定的专用账号，服务必须以 root 启动，否则启动失败（Windows 不支持该模式）。**AEGIS_BUILD_DISK**（默认 2g，范围 16MiB–1TiB）限制单次构建的工作区大小；**AEGIS_BUILD_CLONE**（默认 false）开启仓库 clone，**AEGIS_BUILD_ALLOW_LOCAL_REPO**（默认 false）额外允许 `file:///` 与绝对本地路径。数据库和 Redis 应使用隔离网络、访问控制、TLS 与备份保护。
 
@@ -52,6 +52,32 @@ go run ./cmd/tenant demote-platform --email ops@acme.example [--tenant acme]
 ```
 
 生成的初始口令只打印一次，不写日志、不写审计明文；`--password`/`--admin-password` 会出现在进程列表与 shell 历史中，应优先使用生成口令或由密钥注入工具传入。CLI 与 HTTP 用户接口共用同一套校验、bcrypt 哈希、租户内唯一约束与审计写入（审计 actor 记为 `tenant-cli` 系统标签，只写用户名）。G2 起 `create`/`create-admin` 会保存管理员 email（租户内唯一；同一 email 第二次创建时账号仍创建但不关联该 email），因为 `promote-platform`/`demote-platform` 按租户内 email 定位账号；**G2 之前的存量账号（含 bootstrap 管理员）没有 email，需先创建带 email 的运维管理员再 promote**。E2E（阶段 F3）用 Node `child_process` 以 `cwd=backend` 执行真实 `go run ./cmd/tenant` 开通第二租户：`tests/e2e/tenantCli.ts` 把 `AEGIS_E2E_DATABASE_URL` 映射为 CLI 需要的 `AEGIS_DATABASE_URL`、只从 stdout 捕获一次性口令，并继承 Go 缓存/代理环境；因此本地与 CI 跑 E2E 需要 Go 工具链，且数据库已由后端 webServer 完成迁移。
+
+## 构建版本与发布产物
+
+发布版本以仓库根目录 `VERSION` 为唯一来源（发布 PR 手动 bump），完整发布流程、产物清单与回滚
+见 [RELEASING.md](../RELEASING.md) 与根 [CHANGELOG.md](../CHANGELOG.md)。正式构建通过 `-ldflags`
+注入版本，`GET /version` 与三个命令的 `-version` 报告同一组值；不注入时如实报告开发默认值
+（`0.0.0-dev`/`unknown`/`unknown`），服务启动日志也会打印该组值。
+
+```powershell
+# 版本注入（PowerShell 5.1+；不连接数据库，-version 只打印并退出）
+$commit = (git rev-parse HEAD).Trim()
+$date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$ldflags = "-X main.version=1.0.0 -X main.commit=$commit -X main.date=$date"
+go build -trimpath -ldflags $ldflags -o server.exe ./cmd/server
+.\server.exe -version        # aegisflow-server 1.0.0 (commit <sha>, built <UTC>)
+go build -trimpath -ldflags $ldflags -o tenant.exe ./cmd/tenant
+go build -trimpath -ldflags $ldflags -o artifact-gc.exe ./cmd/artifact-gc
+.\tenant.exe -version
+.\artifact-gc.exe -version
+```
+
+release workflow 用同一组 ldflags 交叉编译 `linux/amd64`、`linux/arm64`、`windows/amd64` 的
+server/tenant/artifact-gc（`CGO_ENABLED=0`，与生产镜像一致），打包前端 zip 并生成
+`SHA256SUMS`；容器镜像用 `--build-arg VERSION/COMMIT/DATE` 注入（见 [Dockerfile](Dockerfile)
+注释与 [部署说明](../deploy/README.md)「发布产物与版本化部署」）。`/version` 是只读构建身份，
+不改变任何 `/api/v1` 契约；OpenAPI 中登记为 `Health` 分组的公开操作。
 
 ## 推荐部署：同源代理
 
@@ -81,6 +107,7 @@ server: {
 | --- | --- | --- | --- |
 | GET | /healthz | 无鉴权 | `{status:"ok"}` |
 | GET | /readyz | 无鉴权，PostgreSQL + Redis 检查（结果缓存 1s） | `{status:"ready"}` |
+| GET | /version | 无鉴权，公开端点（位于 `/api/v1` 之外，不要求 Bearer/会话） | `{version,commit,date}`：发布构建由 `-ldflags` 注入；本地未注入的构建为 `0.0.0-dev`/`unknown`/`unknown`。只含这三个构建字段，不含环境变量、路径或凭据 |
 | POST | /api/v1/auth/login | `{username,password,remember?:boolean,tenantSlug?:string}`；Origin 必需；未提供 `tenantSlug` 时用户名须跨租户唯一，同名返回 400 `tenant_required` | `{user（含 tenant{id,slug,name}）,accessToken,expiresIn}` |
 | POST | /api/v1/auth/refresh | **`{}`** + Cookie；Origin 必需 | `{user（含 tenant{id,slug,name}）,accessToken,expiresIn}` |
 | POST | /api/v1/auth/logout | **`{}`** + Cookie（可缺省）；Origin 必需 | `{loggedOut:true}` |
@@ -419,7 +446,15 @@ server: {
 - 可选启用：`AEGIS_METRICS_ADDR=127.0.0.1:9090` 时服务在**独立监听地址**提供 `GET /metrics`（Prometheus 文本格式，`text/plain; version=0.0.4`）。默认关闭；该端点**没有用户鉴权**（scraper 无法持会话），因此只应绑定回环地址，或仅经受保护的代理暴露，且不要与 API 端口共用。
 - 指标：`aegisflow_http_requests_total{method,route,status}`、`aegisflow_http_request_duration_seconds`（histogram，桶 5ms–10s），标签使用 **Gin 匹配到的路由模板**（如 `/api/v1/builds/:id`），未匹配请求归入 `unmatched`，因此原始路径、资源 id 不会进入标签；另有 `aegisflow_builds{status}` 在抓取时按状态统计构建数（含 0，保证序列稳定）。
 - 抓取失败时 `aegisflow_builds` 整组缺失并记录错误日志，HTTP 计数器不受影响；指标端点自身不计入 HTTP 指标（它不在 API 监听器上）。
-- 不提供告警规则与链路追踪：告警按部署环境在 Prometheus/Alertmanager 侧配置，追踪按需另行引入。
+- **告警规则与 dashboard 随仓库提供**：[`deploy/monitoring/`](../deploy/monitoring/README.md) 含
+  Prometheus 抓取配置、基于上述真实指标的告警规则（服务不可用 `up==0`、`/api/v1` 5xx 比例、
+  p95 延迟、构建队列停滞、构建状态 gauge 缺失）与可导入的 Grafana dashboard（固定 UID、
+  `DS_PROMETHEUS` 数据源变量）；`compose.yaml` 提供默认不启动的 `monitoring` profile。
+  `internal/metrics` 的测试会校验告警/面板只引用本包/`cmd/server` 真实暴露的指标族，防止指标
+  改名后规则静默失效。PostgreSQL 连接池、Redis、磁盘/产物目录容量需要可选 exporter，规则以
+  注释占位（服务本身不暴露这些指标）。链路追踪仍未引入，按需另行评估。
+- **版本可观测**：`GET /version`（公开，`/api/v1` 之外）与三个命令的 `-version` 返回发布构建注入的
+  `version`/`commit`/`date`，用于部署后核对线上版本；不含环境变量、路径或凭据。
 
 ### Cookie 与前端对齐
 
@@ -516,6 +551,19 @@ gofmt -l ./cmd ./internal   # 输出为空
 go vet ./...
 go build ./...
 go test ./internal/config ./internal/metrics -count=1
+# 版本注入自检（不连接数据库）：输出应包含注入的版本/提交/时间
+go build -trimpath -ldflags "-X main.version=0.0.0-test -X main.commit=deadbeef -X main.date=2026-01-01T00:00:00Z" -o server-test.exe ./cmd/server
+.\server-test.exe -version
+# 交叉编译发布目标（与 release workflow 相同；Windows 本机可验证 GOOS/GOARCH）
+$env:CGO_ENABLED = '0'
+$ld = "-s -w -X main.version=0.0.0-test -X main.commit=deadbeef -X main.date=2026-01-01T00:00:00Z"
+$env:GOOS = 'linux';   $env:GOARCH = 'amd64'; go build -trimpath -ldflags $ld -o server-linux-amd64 ./cmd/server
+$env:GOOS = 'linux';   $env:GOARCH = 'arm64'; go build -trimpath -ldflags $ld -o server-linux-arm64 ./cmd/server
+$env:GOOS = 'windows'; $env:GOARCH = 'amd64'; go build -trimpath -ldflags $ld -o server-windows-amd64.exe ./cmd/server
+.\server-windows-amd64.exe -version   # 本机可直接运行 Windows 产物自检
+Remove-Item Env:GOOS, Env:GOARCH
+# 监控资产与真实指标一致性（无需 PostgreSQL/Redis）：
+go test ./internal/metrics -run TestMonitoringAssetsReferenceRealMetrics -count=1
 ```
 
 Go 工具链：构建与 CI 使用 Go 1.27 线的最新补丁（CI 的 `backend`/`e2e`/`windows` 任务通过 `go-version: '1.27.x'` 解析最新 1.27 补丁，`security` 任务用 `go-version: stable` 以扫描最新稳定版标准库），生产构建镜像为 `golang:1.27-alpine` 的固定 digest。`backend/go.mod` 的 `go 1.26.0` 只是依赖所需的最低 Go 版本，不随补丁升级，也不需要 `toolchain` 指令。

@@ -232,6 +232,53 @@ nginx -t && nginx -s reload
 - **监控建议**：缓存目录容量与 inode、构建日志中的 `build cache save skipped`/`build cache restore skipped`/`build cache lock wait timed out`/`saved N build cache file(s)`/`restored N build cache file(s)`，以及 `AEGIS_BUILD_CACHE_MAX_BYTES` 触发频率（频繁触发说明 `cachePaths` 过宽或需要调大上限/项目拆分）。
 - **边界（未实现）**：对象存储后端、跨主机非共享目录的缓存复制、缓存内容加密/病毒扫描、保留期/容量 GC、命中率指标、按依赖锁文件哈希细分缓存键、阶段级缓存。
 
+## 发布产物与版本化部署
+
+发布流程、产物清单、校验与回滚策略见 [RELEASING.md](../RELEASING.md)，版本历史见
+[CHANGELOG.md](../CHANGELOG.md)；根目录 `VERSION` 是发布版本的唯一来源。release workflow 在
+推送 `vX.Y.Z` tag 后交叉编译 linux/amd64、linux/arm64、windows/amd64 的
+`aegisflow-server-*`、`aegisflow-tenant-*`、`aegisflow-artifact-gc-*`，打包前端
+`aegisflow-web-<版本>.zip`，附 `SHA256SUMS`，并创建**草稿** GitHub Release；草稿由仓库所有者
+核对后人工发布。所有二进制通过 `-ldflags` 注入版本/提交/构建时间，`-version`（三个命令都支持）
+与 API 的 `GET /version` 返回同一组值。
+
+### 使用发布二进制部署
+
+1. **校验产物**：下载后 `sha256sum -c SHA256SUMS`；运行 `./aegisflow-server-linux-amd64 -version`
+   应输出 tag 版本、tag 提交与 UTC 构建时间。
+2. **目录布局（示例）**：`/opt/aegisflow/{server,tenant,artifact-gc}`（可执行）；前端 zip 解压到
+   同源入口的静态目录（例如 `/srv/aegisflow/www`，含 `index.html` 与 `assets/`）；配置文件与环境
+   变量由密钥注入工具提供，仓库只提供示例（见 [backend/.env.example](../backend/.env.example)）。
+3. **启动与健康检查**：用 systemd/supervisor/编排系统托管 server，liveness 用 `/healthz`、
+   readiness 用 `/readyz`；`tenant`/`artifact-gc` 是运维命令，不需要常驻。部署后
+   `curl -fsS https://<入口>/version` 核对 `version`/`commit`/`date`，确认线上是目标发布版本。
+4. **升级**：没有新迁移时滚动替换二进制并重启，一次一个副本、等 `/readyz` 200 后再下一个；
+   有迁移时按「滚动升级」先起新副本完成迁移、旧副本不得重启、入口摘流后替换。构建/部署 worker
+   所在的副本停止时，运行中的构建会标记 `interrupted`（可重试），尽量避开构建高峰或先排空队列。
+5. **回滚**：未应用新迁移 → 换回上一版二进制并重启即可；已应用迁移 → 只能恢复升级前备份 + 旧
+   二进制（见「生产化运维」→「回滚策略」），没有“只回退代码”。`tenant`/`artifact-gc` 无持久
+   状态，随 server 换回同一版本即可（`artifact-gc` 操作数据库与产物目录，回滚前后先 dry-run
+   核对）。
+
+### 使用容器镜像部署
+
+`backend/Dockerfile` 支持在构建时注入版本（默认 `0.0.0-dev`/`unknown`，不冒充发布版本）：
+
+```bash
+VERSION="$(cat VERSION)"
+docker build \
+  --build-arg VERSION="$VERSION" \
+  --build-arg COMMIT="$(git rev-parse HEAD)" \
+  --build-arg DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -t "aegisflow-api:$VERSION" ./backend
+# 构建自检：应输出 aegisflow-server <VERSION> (commit <SHA>, built <DATE>)
+docker run --rm --entrypoint /app/server "aegisflow-api:$VERSION" -version
+```
+
+镜像 tag 建议与 `VERSION` 一致，生产按 digest 固定并记录在发布单中；容器的路径/端口/健康检查
+（非 root、8080、`/healthz`）见上文「本地双副本样例」。容器升级/回滚与应用二进制相同：滚动替换
+时注意迁移账本与 `/readyz`，不要用“只换镜像 tag”的方式跳过迁移窗口约束。
+
 ## 生产约束
 
 - 前端和 /api 使用同一 HTTPS 入口；生产显式 AEGIS_COOKIE_SECURE=true，保留 Cookie/Origin/Set-Cookie，禁止缓存鉴权响应。
@@ -378,7 +425,7 @@ go run ./cmd/rekey
 
 ## 生产化运维（升级/回滚/备份/租户级迁移）
 
-本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。当前 schema 版本是 **v25**（v20 平台管理员标记；v21 私有仓库凭据；v22 多阶段构建；v23 构建产物；v24 部署产物关联；v25 凭据 URL 绑定/安全修复 F1；v20–v25 均为纯加法，但迁移在启动时同一事务内持锁，见「滚动升级」→「迁移锁窗口」）；迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"，不存在"只回退代码"。
+本节把升级、回滚、备份恢复与租户迁移串成可执行的运维流程；脚本用法、参数与故障排查见 [scripts/ops/README.md](../scripts/ops/README.md)，脚本本身（`scripts/ops/backup-postgres.ps1`、`restore-postgres.ps1`、`export-tenant.ps1`、`import-tenant.ps1`、`verify-schema.ps1`）面向 Windows PowerShell 5.1 与 `pwsh`，且**不在 CI 中运行**（需要真实数据库与凭据）。当前 schema 版本是 **v26**（v20 平台管理员标记；v21 私有仓库凭据；v22 多阶段构建；v23 构建产物；v24 部署产物关联；v25 凭据 URL 绑定/安全修复 F1；v26 项目构建缓存 glob），v20–v26 均为纯加法，但迁移在启动时同一事务内持锁，见「滚动升级」→「迁移锁窗口」；迁移只向前、没有 down migration，回滚必须走"恢复升级前备份 + 旧二进制"，不存在"只回退代码"。
 
 **本版本的硬限制：v18→v19 必须全停窗口，不能滚动升级。** v19 迁移给 14 张业务表新增 `tenant_id NOT NULL` 并回填收紧：旧 v18 代码的 INSERT 不写该列（迁移后仍写入会失败），旧二进制看到 schema 19 会拒绝启动（实测 exit 1，`unsupported schema migration version 19`）。因此不能按“滚动升级/先起新副本”执行；回滚同样需要停全部副本。以下升级步骤即按全停窗口编写。
 
@@ -595,13 +642,133 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 - API 基准为单客户端顺序请求，不是并发压测；`benchmark.ps1` 的 API 阶段在完整流程末端运行（紧跟 1.5 GB 恢复与导出），p95 受本机 I/O 回写影响，静置后复测 audit p50 25 ms/p95 132 ms 仍是同一数量级，结论不变。
 - 完整逐项数字、EXPLAIN 全文与运行目录见本机报告 `reports/gb-load-test-2026-11-29.md` 与 `D:\AegisFlow-tools\logs\g4-aegis_load-<时间戳>\`（`reports/` 不入库）。
 
+## 高可用拓扑（HA）
+
+> **文档边界：本节是 HA 设计目标与演练清单，本机未执行真实 HA 故障演练。** 本地只有单机
+> 双副本 compose 样例与单进程集成测试，没有 PostgreSQL 主备、Redis 集群、多主机 NFS 或真实
+> 负载均衡环境；下表每项都必须在预发/演练环境按清单执行并记录实测 RTO/RPO，不能把本文当作
+> “已验证高可用”。
+
+### 拓扑
+
+```text
+                ┌──────────────────────────────┐
+  浏览器/客户端 →│ 同源 HTTPS 入口（LB / Nginx）  │
+                └──────────────┬───────────────┘
+                               │ /healthz（liveness）、/readyz（readiness）
+          ┌────────────────────┼────────────────────┐
+          ▼                    ▼                    ▼
+   ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+   │ API 副本 1   │     │ API 副本 2   │ ... │ API 副本 N   │   无本地会话状态
+   │ (无状态)     │     │ (无状态)     │     │ (无状态)     │
+   └──┬───┬───┬──┘     └──┬───┬───┬──┘     └──┬───┬───┬──┘
+      │   │   │            │   │   │            │   │   │
+      │   │   └────────────┼───┼───┘            │   │   └── 构建/部署 worker 租约
+      │   │                │   │                │   │      （PostgreSQL 会话锁，仅一个副本执行）
+      │   │                ▼   ▼                │   │
+      │   │      ┌──────────────────┐           │   │
+      │   └─────→│ PostgreSQL 主备/  │←──────────┘   │
+      │          │ 托管（权威数据）   │               │
+      │          └──────────────────┘               │
+      │          ┌──────────────────┐               │
+      └─────────→│ Redis 主备/托管   │←──────────────┘
+                 │（共享登录限流）   │
+                 └──────────────────┘
+      所有副本挂载同一共享文件系统（NFS/共享卷）：构建产物 + 构建缓存
+```
+
+- **API 副本无本地状态**：用户、会话、刷新令牌、审计、项目/构建/部署/审批/审查/扫描/知识库/
+  密钥等全部在 PostgreSQL；Redis 只承担共享登录限流（无进程内 fallback）。任何副本都能处理
+  登录后的请求，不需要 sticky session；入口只需按健康检查摘流/恢复。
+- **PostgreSQL 是单点依赖的权威源**：生产使用主备/流复制或托管实例（需要自动 failover）。
+  所有副本连同一连接串（或指向主库的稳定 DNS/LB）；`AEGIS_DB_MAX_OPEN` 是**每副本**上限，
+  连接总预算 = 副本数 × `AEGIS_DB_MAX_OPEN` + 迁移/备份/监控/人工余量（PostgreSQL
+  `max_connections` 保留 20–30% 冗余）。数据库故障时 `/readyz` 503，写请求返回 5xx；
+  failover 完成后副本自动重连（连接池按需重拨），无需重启进程。
+- **Redis 同为主备/托管**：故障时新登录返回 503（fail-closed，不回退本地计数）、`/readyz`
+  503，但已签发的 Bearer 会话仍由 PostgreSQL 校验、可继续服务；恢复后登录自动恢复。Redis
+  数据可丢弃（限流计数）不需要与数据库同等级备份。
+- **共享产物/缓存存储**：构建 worker 只在持租约副本上收集产物/保存缓存，但**产物下载可由任意
+  副本提供**、缓存可由任意副本恢复，因此跨主机部署必须让所有副本挂载同一可写共享文件系统
+  （NFS 或等价共享卷），并保证 `AEGIS_ARTIFACT_DIR`/`AEGIS_BUILD_CACHE_DIR` 在各副本上路径
+  一致、权限可写。本版本原生只支持目录后端（`AEGIS_ARTIFACT_DIR`）；对象存储后端不在当前版本
+  范围内，若用 NFS 需评估 rename/权限/latency 语义并做一次真实构建+下载验证。单机多副本（示例
+  compose）挂同一个 named volume 即可。
+- **负载均衡与健康检查**：`/healthz` 是进程存活（不查依赖），用于 liveness/快速判断进程；
+  `/readyz` 检查 PostgreSQL 与 Redis（2s 超时、结果缓存 1s），依赖不可用返回 503，是入口
+  **摘流/恢复**的唯一依据。建议 liveness 与 readiness 使用不同阈值（例如 readiness
+  interval 5s、failureThreshold 3），并让入口先把副本摘流再重启。**鉴权写请求不要自动重试到
+  另一个副本**（样例 `proxy_next_upstream off`）：refresh/logout 重放会触发会话撤销；SSE
+  （`/api/v1/builds/{id}/events`）需要关闭代理缓冲并设置长读超时（样例 11m）。
+- **构建 worker 租约语义**：构建 worker 用 PostgreSQL **会话级 advisory lock**（键含
+  database/schema）保证部署级**只有一个副本执行/恢复构建**；其余副本每 5s 重试租约作为待命。
+  持锁副本断开或退出后锁随连接释放，待命副本接管并把遗留的 `running` 构建恢复为
+  `interrupted`（阶段 running→cancelled、queued→skipped），不会重复执行。`AEGIS_BUILD_WORKERS`
+  （1–16）只增加**持锁副本内部**的并行执行数，不是多副本并行方案。部署 worker 使用**另一个
+  独立租约键**（可与构建租约分布在不同副本），审批过期扫描与通知 outbox 由所有副本以
+  claim/SKIP LOCKED 方式消费，不依赖单一副本。
+- **迁移窗口（关键）**：每个副本启动时在 advisory 事务锁下执行迁移，`dbmigrate.Apply`
+  **在同一个事务内**应用全部待执行版本并持锁到提交（`deployments` ACCESS EXCLUSIVE、
+  `projects`/`builds` SHARE ROW EXCLUSIVE 等，见「滚动升级」→「迁移锁窗口」）。滚动升级只做
+  “新替换旧”：先让一个旧副本下线、起新副本完成迁移并等 `/readyz` 200；**迁移期间与迁移完成后
+  运行中的旧副本不得重启**（旧二进制看到更高账本会 exit 1）。带 NOT NULL 回填的迁移
+  （如 v18→v19）必须全停窗口；当前 v19–v26 链为纯加法，可滚动替换但仍受同一事务锁窗口约束，
+  大表安排低峰。回滚没有“只回退代码”：要么未应用迁移时换回旧二进制，要么恢复升级前备份 +
+  旧二进制。
+- **RPO/RTO 建议**：以业务目标定，而不是以本机秒级数字定。
+  - RPO：PostgreSQL 异步流复制通常秒级~分钟级；同步复制或托管 PITR 可把 RPO 压到秒级；
+    仅靠每日逻辑备份则 RPO ≤24h（正式建议至少每日全备 + 重要变更前额外备份 + 连续 WAL/PITR）。
+    Redis 数据可丢弃；构建缓存可丢弃；构建产物文件需与数据库备份同一时点（快照/对象存储同步），
+    否则恢复后下载 404。
+  - RTO：托管实例自动 failover 通常分钟级；手动切主/恢复按「容量与性能基线」实测（1.5 GB 库
+    备份 40s、恢复 23s）加停写、传输、冒烟，建议按 **30–60 分钟**规划 GB 级维护窗口并演练。
+  - 建议把目标写成「PG failover RTO ≤ 5 分钟（托管）/ 手工恢复 ≤ 60 分钟；RPO ≤ 5 分钟
+    （PITR）/ 24 小时（仅逻辑备份）」并按演练结果修正，而不是承诺未验证的数字。
+- **会话与限流**：会话/刷新不依赖 Redis（PostgreSQL 权威），Redis 故障不会让在线会话失效；
+  但**所有副本必须使用同一 `AEGIS_JWT_SECRET`、来源白名单、Cookie/TTL 配置与
+  `AEGIS_REDIS_NAMESPACE`**，否则会出现“某些副本登录/刷新失败”的隐性分区。
+
+### 故障演练清单
+
+每项在预发执行，记录开始/恢复时间、入口错误率、`/readyz` 状态、worker 日志与最终 RTO；失败项
+必须有回滚/修复动作。**本机未执行真实 HA 故障演练**（见本节开头的文档边界）。
+
+| 演练项 | 操作 | 预期行为 | 验证命令/观察 |
+| --- | --- | --- | --- |
+| 正常停止一个 API 副本 | `docker stop api1`（SIGTERM，或编排系统缩容） | 连接停止接收新请求；进行中的请求完成或客户端收到可重试错误；若该副本持构建租约，运行中构建被恢复为 `interrupted`（可重试） | 入口 `/readyz` 仍 200；`curl -fsS <入口>/readyz`；构建详情状态 `interrupted`；日志 `build worker lease acquired` 出现在另一副本 |
+| 强杀 API 副本 | `docker kill api1`（SIGKILL / 节点掉电） | 同上，但无优雅收尾：未完成请求失败；运行中构建 `interrupted`，阶段 running→cancelled、queued→skipped；租约随连接释放，待命副本 5s 内接管 | 入口错误率短时上升后恢复；`docker compose ps`；新副本日志接管记录；构建/阶段状态 |
+| PostgreSQL 主备切换 | 托管控制台 failover，或用 pg_ctl/promote 演练主备 | 切换窗口内 `/readyz` 503、写请求 5xx、worker 暂停领取；切换完成后副本自动重连、`/readyz` 200、构建/部署 worker 重新获取租约并恢复 interrupted 行；不要有重复执行/半提交 | 应用日志连接错误与恢复；`SELECT max(version) FROM schema_migrations` 不变；`/readyz` 200；队列恢复消费；错误率回到基线 |
+| Redis 故障 | 停止 Redis 或断网 | 登录/刷新类请求返回 503 `dependencies_unavailable`（fail-closed，不本地限流兜底）；`/readyz` 503、入口摘流；**已签发 Bearer 会话仍可用**（PostgreSQL 校验）；恢复后登录自动恢复 | `curl -X POST <入口>/api/v1/auth/login ...` 期望 503；`/api/v1/auth/me` 带旧 token 期望 200；`/readyz` 503→200；无“每副本各自限流”的绕过 |
+| 构建 worker 副本失联 | 在有运行中构建时 kill 持租约副本 | 运行中构建 `interrupted`、阶段状态正确、未产生可下载的半成品产物（终态原子性）；新租约持有者恢复并继续消费队列；重试构建成功 | 构建详情/阶段状态；`GET /api/v1/builds/{id}/artifacts` 无半成品；重试后 `succeeded`；`aegisflow_builds{status}` 指标回到预期 |
+| 产物/缓存卷不可用 | 在副本上卸载或只读挂载 `AEGIS_ARTIFACT_DIR` | 启动时探测失败拒绝启动（fail-closed）；运行中写产物失败 → 构建 failed 且无残留行/文件；下载该副本返回 404/5xx，其余副本仍可下载（共享卷一致时） | 服务启动日志/退出码；构建详情失败原因；`curl` 下载路径对比不同副本；恢复挂载后重试成功 |
+| 入口/网络分区 | 断开一个副本网络或改坏 `AEGIS_TRUSTED_PROXIES`/证书 | 入口摘除该副本；副本恢复后 `/readyz` 200 才重新接收流量；证书/来源配置错误应快速失败而不是静默降级 | 入口健康检查状态；`/readyz`；登录 Origin/Cookie 行为；审计与日志无泄漏 |
+| 迁移窗口演练（隔离库） | 对预发库执行一次滚动升级 + 回滚 | 迁移单事务完成、旧副本在窗口内不重启；新副本 `/readyz` 200 后接流；已应用迁移后“只回退代码”必须失败（旧二进制 exit 1），回滚走备份恢复 | `schema_migrations` 版本；旧二进制启动退出码；`verify-schema.ps1 -ExpectedVersion 26`（112 项）或当前版本；RTO 计时 |
+
+演练收尾：恢复被停服务与流量、删除临时库/备份、核对没有残留进程占用端口，并把结论写入内部
+演练报告（`reports/` 不入库）。
+
 ## 监控与健康检查
 
-- `/healthz` 是进程存活（不查依赖），供编排系统做 liveness；`/readyz` 检查 PostgreSQL 与 Redis（2s 超时），依赖不可用时返回 503，供 readiness 与入口摘流。
-- 官方镜像内置 Docker `HEALTHCHECK`：每 30s 用 wget 请求 `/healthz`，3s 超时，启动宽限 10s；compose 样例给两个 api 副本配置了 10s 间隔的 healthcheck，并让 gateway 等 `service_healthy` 后才启动。容器 healthy 不代表依赖可用，按依赖摘流仍应使用 `/readyz`。
-- `AEGIS_METRICS_ADDR` 在 compose 中已透传，默认空表示关闭；启用后监听在独立地址，提供无鉴权的 Prometheus 文本端点，因此只能绑定回环，或仅经内网/受保护代理抓取，不要与 API 端口共用。在容器内抓取需要显式监听 `0.0.0.0:<port>`，并只把该端口发布到受控主机地址（compose 末尾有注释示例）。
-- 日志为结构化 JSON，带 `requestId`、method、path、status、duration；排查时用 `X-Request-ID` 贯穿代理与应用日志。日志与审计都不含密码、令牌或 Cookie 明文。
-- 告警至少覆盖：`/readyz` 连续非 200、PostgreSQL 连接数接近上限（副本数 × `AEGIS_DB_MAX_OPEN`）、Redis 不可用、构建队列持续堆积。
+- **完整监控资产与告警说明见 [deploy/monitoring/README.md](monitoring/README.md)**：Prometheus
+  抓取配置、基于真实指标的告警规则（`up`、5xx 比例、p95 延迟、构建队列停滞、构建状态 gauge
+  缺失）、可导入的 Grafana dashboard，以及可选 exporter（PostgreSQL 连接/Redis/磁盘）占位。
+  `compose.yaml` 提供默认不启动的 `monitoring` profile。
+- `/healthz` 是进程存活（不查依赖），供编排系统做 liveness；`/readyz` 检查 PostgreSQL 与 Redis
+  （2s 超时），依赖不可用时返回 503，供 readiness 与入口摘流。
+- 官方镜像内置 Docker `HEALTHCHECK`：每 30s 用 wget 请求 `/healthz`，3s 超时，启动宽限 10s；
+  compose 样例给两个 api 副本配置了 10s 间隔的 healthcheck，并让 gateway 等 `service_healthy`
+  后才启动。容器 healthy 不代表依赖可用，按依赖摘流仍应使用 `/readyz`。
+- `AEGIS_METRICS_ADDR` 在 compose 中已透传，默认空表示关闭；启用后监听在独立地址，提供无鉴权的
+  Prometheus 文本端点，因此只能绑定回环，或仅经内网/受保护代理抓取，不要与 API 端口共用。在
+  容器内抓取需要显式监听 `0.0.0.0:<port>`；`monitoring` profile 会通过 compose 网络抓取，不需要
+  发布该端口。指标清单见 [deploy/monitoring/README.md](monitoring/README.md)。
+- 日志为结构化 JSON，带 `requestId`、method、path、status、duration；排查时用 `X-Request-ID`
+  贯穿代理与应用日志。日志与审计都不含密码、令牌或 Cookie 明文。
+- 告警至少覆盖：`up==0`（服务不可用）、`/readyz` 连续 5xx、`/api/v1` 5xx 比例与 p95 延迟、
+  构建队列持续堆积/停滞、构建状态 gauge 缺失；PostgreSQL 连接数接近上限、Redis 不可用与
+  磁盘/产物目录容量需要可选 exporter（规则以注释形式提供，见 monitoring README）。
+- 发布后核对版本：`GET /version`（公开、只返回 `version`/`commit`/`date`）与
+  `aegisflow-server -version` 应一致，便于确认线上确实跑的是目标发布版本。
 
 ## 测试
 

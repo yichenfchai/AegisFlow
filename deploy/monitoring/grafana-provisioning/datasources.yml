@@ -1,0 +1,15 @@
+# Grafana datasource provisioning for the local monitoring profile.
+# The dashboard's DS_PROMETHEUS variable selects this datasource by type, so the
+# name stays user-facing while the uid is stable for provisioning.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s

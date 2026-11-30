@@ -8,7 +8,7 @@
 
 推荐通过一个 HTTPS 域名提供前端，并把 /api 代理到 Go 服务。开发使用 http://localhost:5173，Vite 已把 /api 代理到 127.0.0.1:8080。AEGIS_ALLOWED_ORIGINS 必须包含浏览器实际 Origin（协议、主机、端口完全匹配）。生产设置 AEGIS_COOKIE_SECURE=true。不要混用 localhost 和 127.0.0.1。
 
-运行指标：设置 `AEGIS_METRICS_ADDR`（默认关闭）时，服务在**独立监听地址**提供 `GET /metrics`，输出 Prometheus 文本格式（`text/plain; version=0.0.4`），含 HTTP 请求计数/延迟直方图与构建状态 gauge，标签使用路由模板而不是原始路径。该端点没有用户鉴权（scraper 无法持会话），只应绑定回环地址或仅经受保护的代理暴露，且不要与 API 端口共用。
+运行指标：设置 `AEGIS_METRICS_ADDR`（默认关闭）时，服务在**独立监听地址**提供 `GET /metrics`，输出 Prometheus 文本格式（`text/plain; version=0.0.4`），含 HTTP 请求计数/延迟直方图与构建状态 gauge，标签使用路由模板而不是原始路径。该端点没有用户鉴权（scraper 无法持会话），只应绑定回环地址或仅经受保护的代理暴露，且不要与 API 端口共用。发布构建身份通过公开 `GET /version` 暴露：该端点位于 `/api/v1` 之外、无鉴权，只返回发布流程用 `-ldflags` 注入的 `version`/`commit`/`date`（本地未注入的构建为 `0.0.0-dev`/`unknown`/`unknown`），不读取也不返回任何环境配置、路径或凭据；它不进入会话/受保护接口契约，部署后可用于核对线上版本（见 [RELEASING.md](../RELEASING.md)）。
 
 ## 真实接口契约
 

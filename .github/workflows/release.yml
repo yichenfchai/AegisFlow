@@ -1,0 +1,180 @@
+name: Release
+
+# Versioned release pipeline: push a vX.Y.Z tag (or dispatch the workflow with
+# the version input) and this workflow cross-compiles the three supported
+# platforms, builds the web bundle, writes SHA256SUMS and creates a DRAFT GitHub
+# Release. Publishing the draft is a deliberate human step by the repository
+# owner after checking the artifacts and release notes; this workflow never
+# publishes a release, moves a tag or pushes one. See RELEASING.md.
+#
+# Third-party actions are pinned to the same full commit SHAs as ci.yml/
+# codeql.yml (human-readable version in the trailing comment) so a moved tag
+# cannot silently change what a release build executes. The Dependabot
+# github-actions group keeps them current.
+on:
+  push:
+    tags:
+      - 'v*'
+  # Manual re-run for a tag whose build failed before the draft Release was
+  # created; the version input must match VERSION and CHANGELOG.md on the
+  # selected ref. Normal releases are driven by the pushed tag.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to build, for example v1.0.0 (must match VERSION and CHANGELOG.md on the selected ref)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# Never cancel or supersede a release run: a half-produced draft is better
+# handled explicitly (delete it and dispatch again) than silently interrupted.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history/tags: the draft release is created for the pushed tag
+          # and RELEASING.md relies on tag context, so a shallow clone is not
+          # enough to reason about the release safely.
+          fetch-depth: 0
+
+      # Validates the tag format, VERSION and the CHANGELOG section, and writes
+      # the release body. Any mismatch fails here before anything is built.
+      - name: Resolve and validate the release identity
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DISPATCH_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$DISPATCH_VERSION"
+          fi
+          bash scripts/release/notes.sh "$tag" > "$RUNNER_TEMP/release-notes.md"
+          printf 'Release %s notes:\n' "$tag"
+          cat "$RUNNER_TEMP/release-notes.md"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: backend/go.sum
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      # CGO_ENABLED=0 is required to cross-compile all three targets from the
+      # Linux runner, and it matches backend/Dockerfile's production build: the
+      # release artifacts are pure-Go static binaries (no cgo-only code paths
+      # are used by cmd/server, cmd/tenant or cmd/artifact-gc).
+      - name: Cross-compile release binaries
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p ../release
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            ext=""
+            if [ "$os" = "windows" ]; then ext=".exe"; fi
+            for cmd in server tenant artifact-gc; do
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+                go build -trimpath \
+                  -ldflags "-s -w -X main.version=${version} -X main.commit=${COMMIT} -X main.date=${build_date}" \
+                  -o "../release/aegisflow-${cmd}-${os}-${arch}${ext}" "./cmd/${cmd}"
+            done
+          done
+          # Fail early if the expected matrix is incomplete instead of shipping
+          # a partially populated draft release.
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            ext=""
+            if [ "$os" = "windows" ]; then ext=".exe"; fi
+            for cmd in server tenant artifact-gc; do
+              test -s "../release/aegisflow-${cmd}-${os}-${arch}${ext}"
+            done
+          done
+          ls -l ../release
+
+      # Linux amd64 binaries run on the runner, so the injected identity is
+      # checked on a real executable rather than only on the source tree.
+      - name: Smoke-test the injected build identity
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          for cmd in server tenant artifact-gc; do
+            output="$(./release/aegisflow-${cmd}-linux-amd64 -version)"
+            printf '%s\n' "$output"
+            case "$output" in
+              *"aegisflow-${cmd} ${version} (commit ${COMMIT} "*) ;;
+              *)
+                printf 'error: %s did not report the injected version/commit\n' "$cmd" >&2
+                exit 1
+                ;;
+            esac
+            if printf '%s' "$output" | grep -Eiq 'password|secret|token|postgres|redis'; then
+              printf 'error: -version output leaked configuration\n' >&2
+              exit 1
+            fi
+          done
+
+      - run: npm ci
+      - name: Build the web bundle
+        run: npm run build
+      - name: Package the web bundle
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          test -f dist/index.html
+          (cd dist && zip -qr "../release/aegisflow-web-${version}.zip" .)
+          test -s "release/aegisflow-web-${version}.zip"
+
+      - name: Generate SHA256SUMS
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # Draft only: the release is invisible to users until the repository owner
+      # publishes it in the GitHub UI after verifying the artifacts and notes
+      # (AGENTS.md requires owner review for every change).
+      - name: Create the draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            gh release create "$TAG" release/* \
+              --draft --title "AegisFlow ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            printf 'tag %s is not present in this checkout; creating the draft release from %s\n' "$TAG" "$COMMIT"
+            gh release create "$TAG" release/* \
+              --draft --target "$COMMIT" --title "AegisFlow ${TAG}" --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi

@@ -51,7 +51,19 @@ const (
 	exitUsage = 2
 )
 
+// Build metadata injected by the release pipeline (-X main.version/commit/date).
+// The defaults describe an unversioned development build.
+var (
+	version = "0.0.0-dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
+
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Printf("aegisflow-tenant %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 

@@ -26,8 +26,12 @@ x-api: &api
     AEGIS_SECRET_KEY_PREVIOUS: ${AEGIS_SECRET_KEY_PREVIOUS:-}
     # Prometheus endpoint on a SEPARATE listener (empty = disabled). It has no
     # user authentication: keep it on loopback, or expose it only through a
-    # protected scrape path. To scrape from the host, publish a host port for
-    # this listener (see the commented metrics snippet at the end).
+    # protected scrape path. The optional `monitoring` profile scrapes it over
+    # this compose network, so set AEGIS_METRICS_ADDR=0.0.0.0:9090 on the api
+    # services (no host port needed) and run:
+    #   AEGIS_METRICS_ADDR=0.0.0.0:9090 docker compose --profile monitoring up -d --build
+    # To scrape from the host instead, publish a host port for this listener
+    # (see the commented metrics snippet at the end).
     AEGIS_METRICS_ADDR: ${AEGIS_METRICS_ADDR:-}
     AEGIS_BOOTSTRAP_USERNAME: ${AEGIS_BOOTSTRAP_USERNAME:-}
     AEGIS_BOOTSTRAP_PASSWORD: ${AEGIS_BOOTSTRAP_PASSWORD:-}
@@ -239,6 +243,47 @@ services:
     networks:
       aegis:
         ipv4_address: 172.30.88.10
+  # ---------------------------------------------------------------------------
+  # Optional monitoring stack (NOT started by default)
+  # ---------------------------------------------------------------------------
+  # Start with the business stack:
+  #   AEGIS_METRICS_ADDR=0.0.0.0:9090 docker compose --profile monitoring up -d --build
+  # Both api replicas expose their separate metrics listener inside this network
+  # and Prometheus scrapes api1:9090/api2:9090. Host ports are bound to 127.0.0.1
+  # for local inspection only. Assets and runbooks: deploy/monitoring/README.md.
+  # The base config and rule files are bind-mounted read-only; edit them in the
+  # repository (the containers never write them back).
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    ports: ['127.0.0.1:9090:9090']
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    networks: [aegis]
+    restart: unless-stopped
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    environment:
+      # Local sample only: the port is bound to 127.0.0.1 and the password must
+      # be overridden with AEGIS_GRAFANA_ADMIN_PASSWORD for anything shared.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${AEGIS_GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+    ports: ['127.0.0.1:3000:3000']
+    volumes:
+      - ./deploy/monitoring/grafana-provisioning/datasources.yml:/etc/grafana/provisioning/datasources/aegisflow.yml:ro
+      - ./deploy/monitoring/grafana-provisioning/dashboards.yml:/etc/grafana/provisioning/dashboards/aegisflow.yml:ro
+      - ./deploy/monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/aegisflow.json:ro
+      - grafana-data:/var/lib/grafana
+    networks: [aegis]
+    restart: unless-stopped
 networks:
   aegis:
     ipam:
@@ -256,6 +301,10 @@ volumes:
   # Build cache (batch 2) for the single-node sample. Disposable: no
   # retention/GC and no backup required; it only accelerates repeated builds.
   build-cache-data:
+  # Monitoring profile data (Prometheus TSDB / Grafana state). Disposable local
+  # sample data; not part of the application backup set.
+  prometheus-data:
+  grafana-data:
 
 # ---------------------------------------------------------------------------
 # Optional container sandbox (NOT enabled by default)
@@ -293,9 +342,12 @@ volumes:
 # this sample.
 #
 # Optional metrics scraping: AEGIS_METRICS_ADDR is passed through empty above.
-# To scrape the replicas from the host, set a listener inside the container
-# (for example AEGIS_METRICS_ADDR=0.0.0.0:9090) and publish a distinct host port
-# per replica, for example on api1:
+# The bundled Prometheus/Grafana `monitoring` profile (see the services above)
+# scrapes the replicas over this compose network without publishing the metrics
+# port; this snippet is only for scraping from the host. To scrape the replicas
+# from the host, set a listener inside the container (for example
+# AEGIS_METRICS_ADDR=0.0.0.0:9090) and publish a distinct host port per replica,
+# for example on api1:
 #   ports: ['127.0.0.1:9091:9090']
 # and on api2:
 #   ports: ['127.0.0.1:9092:9090']
