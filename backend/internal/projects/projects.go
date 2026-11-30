@@ -40,6 +40,11 @@ var (
 	// (AEGIS_ARTIFACT_DIR unset). It is separate from ErrValidation so the API
 	// can explain the actual remedy instead of a generic field error.
 	ErrArtifactPathsDisabled = errors.New("artifact storage is not configured")
+	// ErrCachePathsDisabled means the project tried to configure build-cache
+	// globs while the deployment has no build-cache storage
+	// (AEGIS_BUILD_CACHE_DIR unset). It is separate from ErrValidation so the
+	// API can explain the actual remedy instead of a generic field error.
+	ErrCachePathsDisabled = errors.New("build cache storage is not configured")
 )
 
 // archivedProjectError is the shared rejection for every mutation of an
@@ -118,12 +123,15 @@ const (
 	maxStageCommandBytes = 4096
 )
 
-// Build-artifact path limits (batch H3). Patterns are relative globs matched
-// against the build workspace; the worker refuses to leave the workspace, so
-// the project layer rejects absolute or escaping patterns up front.
+// Build-artifact and build-cache path limits. Patterns are relative globs
+// matched against the build workspace; the worker refuses to leave the
+// workspace, so the project layer rejects absolute or escaping patterns up
+// front. Both lists share the same syntax rules and per-entry byte bound.
 const (
 	maxProjectArtifactPaths = 10
 	maxArtifactPathBytes    = 256
+	maxProjectCachePaths    = 10
+	maxCachePathBytes       = 256
 )
 
 // Project is the registry record plus its ordered build stages and artifact
@@ -144,11 +152,17 @@ type Project struct {
 	// nothing) and only accepted when the deployment configured artifact
 	// storage.
 	ArtifactPaths []string `json:"artifactPaths"`
-	Status        string   `json:"status"`
-	Visibility    string   `json:"visibility"`
-	CreatedBy     string   `json:"createdBy"`
-	CreatedAt     int64    `json:"createdAt"`
-	UpdatedAt     int64    `json:"updatedAt"`
+	// CachePaths is the configured build-cache glob list in position order. It
+	// is always serialized (an empty array means the project uses no build
+	// cache) and only accepted when the deployment configured build-cache
+	// storage. Matching files are restored before the first stage and saved
+	// after a successful build.
+	CachePaths []string `json:"cachePaths"`
+	Status     string   `json:"status"`
+	Visibility string   `json:"visibility"`
+	CreatedBy  string   `json:"createdBy"`
+	CreatedAt  int64    `json:"createdAt"`
+	UpdatedAt  int64    `json:"updatedAt"`
 }
 
 // Member is one project membership row. Username is resolved from auth_users
@@ -175,6 +189,9 @@ type Input struct {
 	// ArtifactPaths is optional on create: nil and an empty slice mean "collect
 	// no build artifacts".
 	ArtifactPaths []string
+	// CachePaths is optional on create: nil and an empty slice mean "use no
+	// build cache".
+	CachePaths []string
 }
 
 type Patch struct {
@@ -192,6 +209,10 @@ type Patch struct {
 	// pointer to an empty slice clears the configuration; nil leaves it
 	// untouched.
 	ArtifactPaths *[]string
+	// CachePaths replaces the whole ordered build-cache glob list when
+	// non-nil. A pointer to an empty slice clears the configuration; nil
+	// leaves it untouched.
+	CachePaths *[]string
 }
 
 type Service struct {
@@ -201,6 +222,10 @@ type Service struct {
 	// project cannot promise artifacts the server never stores; reads still
 	// return whatever the project already has.
 	artifactPathsEnabled bool
+	// cachePathsEnabled gates non-empty project build-cache globs for the same
+	// reason: the feature is closed unless AEGIS_BUILD_CACHE_DIR is configured,
+	// while reads still return whatever the project already has.
+	cachePathsEnabled bool
 }
 
 func New(db *sql.DB) *Service { return &Service{db: db} }
@@ -210,6 +235,14 @@ func New(db *sql.DB) *Service { return &Service{db: db} }
 // default.
 func (s *Service) WithArtifactPathsEnabled(enabled bool) *Service {
 	s.artifactPathsEnabled = enabled
+	return s
+}
+
+// WithCachePathsEnabled opens project build-cache configuration. cmd/server
+// wires it from AEGIS_BUILD_CACHE_DIR; tests that do not care keep the closed
+// default.
+func (s *Service) WithCachePathsEnabled(enabled bool) *Service {
+	s.cachePathsEnabled = enabled
 	return s
 }
 
@@ -520,35 +553,51 @@ func normalizeStages(stages []ProjectStage) []ProjectStage {
 // malformed glob syntax are rejected before any write. Entries are trimmed so
 // a pasted line with surrounding whitespace is accepted as its value.
 func normalizeArtifactPaths(paths []string) ([]string, error) {
-	if len(paths) > maxProjectArtifactPaths {
-		return nil, fmt.Errorf("%w: at most %d artifact paths are allowed", ErrValidation, maxProjectArtifactPaths)
+	return normalizeWorkspaceGlobPaths("artifact", paths, maxProjectArtifactPaths, maxArtifactPathBytes)
+}
+
+// normalizeCachePaths trims and validates the project's build-cache glob list.
+// The syntax and safety rules are identical to the artifact globs: they match
+// files inside the build workspace that the worker copies into (and later out
+// of) the per-project/branch cache directory, so an escaping pattern would let
+// a project read or write outside both roots.
+func normalizeCachePaths(paths []string) ([]string, error) {
+	return normalizeWorkspaceGlobPaths("cache", paths, maxProjectCachePaths, maxCachePathBytes)
+}
+
+// normalizeWorkspaceGlobPaths is the shared validator of the workspace-relative
+// glob lists (artifactPaths and cachePaths). label names the list in error
+// messages ("artifact"/"cache") so a client can tell which field failed.
+func normalizeWorkspaceGlobPaths(label string, paths []string, maxPaths, maxPathBytes int) ([]string, error) {
+	if len(paths) > maxPaths {
+		return nil, fmt.Errorf("%w: at most %d %s paths are allowed", ErrValidation, maxPaths, label)
 	}
 	normalized := make([]string, 0, len(paths))
 	for index, raw := range paths {
 		position := index + 1
 		value := strings.TrimSpace(raw)
-		if !utf8.ValidString(value) || len(value) < 1 || len(value) > maxArtifactPathBytes {
-			return nil, fmt.Errorf("%w: artifact path %d must be 1-%d UTF-8 bytes", ErrValidation, position, maxArtifactPathBytes)
+		if !utf8.ValidString(value) || len(value) < 1 || len(value) > maxPathBytes {
+			return nil, fmt.Errorf("%w: %s path %d must be 1-%d UTF-8 bytes", ErrValidation, label, position, maxPathBytes)
 		}
 		if strings.IndexFunc(value, unicode.IsControl) >= 0 {
-			return nil, fmt.Errorf("%w: artifact path %d must not contain control characters", ErrValidation, position)
+			return nil, fmt.Errorf("%w: %s path %d must not contain control characters", ErrValidation, label, position)
 		}
 		if strings.Contains(value, "\\") {
-			return nil, fmt.Errorf("%w: artifact path %d must use '/' separators, not backslashes", ErrValidation, position)
+			return nil, fmt.Errorf("%w: %s path %d must use '/' separators, not backslashes", ErrValidation, label, position)
 		}
 		if strings.HasPrefix(value, "/") || (len(value) >= 2 && value[1] == ':') {
-			return nil, fmt.Errorf("%w: artifact path %d must be a path relative to the build workspace", ErrValidation, position)
+			return nil, fmt.Errorf("%w: %s path %d must be a path relative to the build workspace", ErrValidation, label, position)
 		}
 		for _, segment := range strings.Split(value, "/") {
 			if segment == "" {
-				return nil, fmt.Errorf("%w: artifact path %d must not contain empty segments", ErrValidation, position)
+				return nil, fmt.Errorf("%w: %s path %d must not contain empty segments", ErrValidation, label, position)
 			}
 			if segment == ".." || segment == "." {
-				return nil, fmt.Errorf("%w: artifact path %d must not contain '.' or '..' segments", ErrValidation, position)
+				return nil, fmt.Errorf("%w: %s path %d must not contain '.' or '..' segments", ErrValidation, label, position)
 			}
 		}
 		if !doublestar.ValidatePattern(value) {
-			return nil, fmt.Errorf("%w: artifact path %d is not a valid glob pattern", ErrValidation, position)
+			return nil, fmt.Errorf("%w: %s path %d is not a valid glob pattern", ErrValidation, label, position)
 		}
 		normalized = append(normalized, value)
 	}
@@ -559,6 +608,12 @@ func normalizeArtifactPaths(paths []string) ([]string, error) {
 // the deployment has no artifact storage.
 func artifactPathsDisabledError() error {
 	return fmt.Errorf("%w: build artifact storage is disabled on this server (AEGIS_ARTIFACT_DIR is unset); clear artifactPaths or ask an operator to configure it", ErrArtifactPathsDisabled)
+}
+
+// cachePathsDisabledError is the explicit rejection of build-cache globs while
+// the deployment has no build-cache storage.
+func cachePathsDisabledError() error {
+	return fmt.Errorf("%w: build cache storage is disabled on this server (AEGIS_BUILD_CACHE_DIR is unset); clear cachePaths or ask an operator to configure it", ErrCachePathsDisabled)
 }
 
 func validateBranch(branch string) error {
@@ -616,6 +671,9 @@ func validateInput(input Input) error {
 	if _, err := normalizeArtifactPaths(input.ArtifactPaths); err != nil {
 		return err
 	}
+	if _, err := normalizeCachePaths(input.CachePaths); err != nil {
+		return err
+	}
 	return validateBranch(input.DefaultBranch)
 }
 
@@ -652,6 +710,7 @@ func scanProject(row rowScanner) (*Project, error) {
 	}
 	p.Stages = make([]ProjectStage, 0)
 	p.ArtifactPaths = make([]string, 0)
+	p.CachePaths = make([]string, 0)
 	return &p, nil
 }
 
@@ -792,6 +851,85 @@ func (s *Service) ArtifactPaths(ctx context.Context, projectID string) ([]string
 	return paths, rows.Err()
 }
 
+// CachePaths returns the configured build-cache globs of one project for the
+// build worker. It is visibility-free by design, exactly like ArtifactPaths: the
+// caller has already claimed a build whose project is identified by the claimed
+// row, never by client input.
+func (s *Service) CachePaths(ctx context.Context, projectID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM project_cache_paths WHERE project_id=$1 ORDER BY position`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	paths := make([]string, 0)
+	for rows.Next() {
+		var cachePath string
+		if err := rows.Scan(&cachePath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, cachePath)
+	}
+	return paths, rows.Err()
+}
+
+// loadCachePaths reads the configured build-cache globs of the given projects
+// in one query, keyed by project id and ordered by position, for the project
+// list/get responses.
+func loadCachePaths(ctx context.Context, q stageQuerier, projectIDs []string) (map[string][]string, error) {
+	pathsByProject := make(map[string][]string, len(projectIDs))
+	if len(projectIDs) == 0 {
+		return pathsByProject, nil
+	}
+	placeholders := make([]string, len(projectIDs))
+	args := make([]any, len(projectIDs))
+	for i, id := range projectIDs {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	rows, err := q.QueryContext(ctx, `SELECT project_id,path FROM project_cache_paths
+	 WHERE project_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY project_id,position`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var projectID, cachePath string
+		if err := rows.Scan(&projectID, &cachePath); err != nil {
+			return nil, err
+		}
+		pathsByProject[projectID] = append(pathsByProject[projectID], cachePath)
+	}
+	return pathsByProject, rows.Err()
+}
+
+// attachCachePaths copies the loaded cache glob lists onto the projects, always
+// leaving a non-nil slice so the JSON contract shows an array.
+func attachCachePaths(projects []Project, pathsByProject map[string][]string) {
+	for i := range projects {
+		paths := pathsByProject[projects[i].ID]
+		if paths == nil {
+			paths = make([]string, 0)
+		}
+		projects[i].CachePaths = paths
+	}
+}
+
+// replaceCachePaths rewrites the ordered build-cache glob list of one project
+// inside the caller's transaction. An empty list deletes every row, so the
+// project uses no build cache.
+func replaceCachePaths(ctx context.Context, tx *sql.Tx, projectID string, paths []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM project_cache_paths WHERE project_id=$1`, projectID); err != nil {
+		return err
+	}
+	for position, cachePath := range paths {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO project_cache_paths(project_id,position,path) VALUES($1,$2,$3)`,
+			projectID, position, cachePath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Create registers a new active project; names are unique case-insensitively.
 // The creator becomes the first maintainer in the same transaction, so owner
 // access survives a later switch to private visibility.
@@ -806,6 +944,13 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 	if len(artifactPaths) > 0 && !s.artifactPathsEnabled {
 		return nil, artifactPathsDisabledError()
 	}
+	cachePaths, err := normalizeCachePaths(input.CachePaths)
+	if err != nil {
+		return nil, err
+	}
+	if len(cachePaths) > 0 && !s.cachePathsEnabled {
+		return nil, cachePathsDisabledError()
+	}
 	visibility, err := normalizeVisibility(input.Visibility)
 	if err != nil {
 		return nil, err
@@ -815,7 +960,7 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, err
 	}
 	now := time.Now().Unix()
-	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Stages: normalizeStages(input.Stages), ArtifactPaths: artifactPaths, Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
+	project := &Project{ID: id, Name: input.Name, Description: input.Description, RepoURL: input.RepoURL, DefaultBranch: input.DefaultBranch, BuildCommand: input.BuildCommand, Stages: normalizeStages(input.Stages), ArtifactPaths: artifactPaths, CachePaths: cachePaths, Status: StatusActive, Visibility: visibility, CreatedBy: actor.ID, CreatedAt: now, UpdatedAt: now}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return nil, err
@@ -835,6 +980,9 @@ func (s *Service) Create(ctx context.Context, actor auth.Actor, input Input) (*P
 		return nil, err
 	}
 	if err = replaceArtifactPaths(ctx, tx, id, artifactPaths); err != nil {
+		return nil, err
+	}
+	if err = replaceCachePaths(ctx, tx, id, cachePaths); err != nil {
 		return nil, err
 	}
 	if actor.ID != "" {
@@ -879,6 +1027,14 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id string) (*Projec
 	project.ArtifactPaths = pathsByProject[project.ID]
 	if project.ArtifactPaths == nil {
 		project.ArtifactPaths = make([]string, 0)
+	}
+	cachePathsByProject, err := loadCachePaths(ctx, s.db, []string{project.ID})
+	if err != nil {
+		return nil, err
+	}
+	project.CachePaths = cachePathsByProject[project.ID]
+	if project.CachePaths == nil {
+		project.CachePaths = make([]string, 0)
 	}
 	return project, nil
 }
@@ -929,6 +1085,11 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, status string, lim
 		return nil, 0, err
 	}
 	attachArtifactPaths(projects, pathsByProject)
+	cachePathsByProject, err := loadCachePaths(ctx, s.db, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	attachCachePaths(projects, cachePathsByProject)
 	return projects, total, nil
 }
 
@@ -939,7 +1100,7 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	if !auth.ValidID(id) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
 	}
-	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil && patch.Stages == nil && patch.ArtifactPaths == nil {
+	if patch.Name == nil && patch.Description == nil && patch.RepoURL == nil && patch.DefaultBranch == nil && patch.BuildCommand == nil && patch.Visibility == nil && patch.Archived == nil && patch.Stages == nil && patch.ArtifactPaths == nil && patch.CachePaths == nil {
 		return nil, fmt.Errorf("%w: at least one field is required", ErrValidation)
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -978,6 +1139,14 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	current.ArtifactPaths = currentPathsByProject[current.ID]
 	if current.ArtifactPaths == nil {
 		current.ArtifactPaths = make([]string, 0)
+	}
+	currentCachePathsByProject, err := loadCachePaths(ctx, tx, []string{id})
+	if err != nil {
+		return nil, err
+	}
+	current.CachePaths = currentCachePathsByProject[current.ID]
+	if current.CachePaths == nil {
+		current.CachePaths = make([]string, 0)
 	}
 	updated := *current
 	fieldChange := false
@@ -1024,13 +1193,24 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 		updated.ArtifactPaths = artifactPaths
 		fieldChange = true
 	}
+	if patch.CachePaths != nil {
+		cachePaths, err := normalizeCachePaths(*patch.CachePaths)
+		if err != nil {
+			return nil, err
+		}
+		if len(cachePaths) > 0 && !s.cachePathsEnabled {
+			return nil, cachePathsDisabledError()
+		}
+		updated.CachePaths = cachePaths
+		fieldChange = true
+	}
 	// An archived project is read-only; only restoring it (or repeating the
 	// archive no-op) is accepted.
 	if current.Status == StatusArchived && fieldChange {
 		return nil, archivedProjectError()
 	}
 	if fieldChange {
-		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand, Stages: updated.Stages, ArtifactPaths: updated.ArtifactPaths}); err != nil {
+		if err = validateInput(Input{Name: updated.Name, Description: updated.Description, RepoURL: updated.RepoURL, DefaultBranch: updated.DefaultBranch, BuildCommand: updated.BuildCommand, Stages: updated.Stages, ArtifactPaths: updated.ArtifactPaths, CachePaths: updated.CachePaths}); err != nil {
 			return nil, err
 		}
 	}
@@ -1079,6 +1259,11 @@ func (s *Service) Update(ctx context.Context, actor auth.Actor, id string, patch
 	}
 	if patch.ArtifactPaths != nil {
 		if err = replaceArtifactPaths(ctx, tx, id, updated.ArtifactPaths); err != nil {
+			return nil, err
+		}
+	}
+	if patch.CachePaths != nil {
+		if err = replaceCachePaths(ctx, tx, id, updated.CachePaths); err != nil {
 			return nil, err
 		}
 	}

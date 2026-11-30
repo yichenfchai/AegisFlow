@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -35,7 +36,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -381,6 +382,122 @@ func TestArtifactConfig(t *testing.T) {
 			c, err := Load()
 			if (err != nil) != tc.invalid || (!tc.invalid && c.ArtifactMaxFiles != tc.want) {
 				t.Fatalf("maxFiles=%d err=%v", c.ArtifactMaxFiles, err)
+			}
+		})
+	}
+}
+
+// TestBuildCacheConfig covers the batch-2 build-cache settings: the directory is
+// the master switch (unset disables restore/save and keeps the previous
+// behavior), a configured missing directory is created 0700 and probed, a path
+// that is a regular file or contains control characters fails startup without
+// echoing the value, and the per-entry limits reuse the shared size/count
+// parsers with their documented defaults and bounds.
+func TestBuildCacheConfig(t *testing.T) {
+	setup(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.BuildCacheDir != "" || c.BuildCacheMaxBytes != 1<<30 || c.BuildCacheMaxFiles != 10000 {
+		t.Fatalf("build cache defaults = dir %q maxBytes %d maxFiles %d err=%v", c.BuildCacheDir, c.BuildCacheMaxBytes, c.BuildCacheMaxFiles, err)
+	}
+
+	for _, tc := range []struct{ name, dir string }{
+		{"created", filepath.Join("nested", "cache")},
+		{"existing", ""},
+	} {
+		t.Run("directory "+tc.name, func(t *testing.T) {
+			setup(t)
+			base := t.TempDir()
+			dir := tc.dir
+			if dir == "" {
+				dir = base
+			} else {
+				dir = filepath.Join(base, dir)
+			}
+			t.Setenv("AEGIS_BUILD_CACHE_DIR", dir)
+			c, err := Load()
+			if err != nil || c.BuildCacheDir != dir {
+				t.Fatalf("build cache dir = %q err=%v", c.BuildCacheDir, err)
+			}
+			if _, statErr := os.Stat(dir); statErr != nil {
+				t.Fatalf("configured build cache dir was not created: %v", statErr)
+			}
+			if runtime.GOOS != "windows" {
+				info, statErr := os.Stat(dir)
+				if statErr != nil || info.Mode().Perm() != 0o700 {
+					t.Fatalf("build cache dir mode = %v err=%v, want 0700", info.Mode().Perm(), statErr)
+				}
+			}
+		})
+	}
+
+	t.Run("path is a file", func(t *testing.T) {
+		setup(t)
+		base := t.TempDir()
+		file := filepath.Join(base, "not-a-dir")
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AEGIS_BUILD_CACHE_DIR", file)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), "AEGIS_BUILD_CACHE_DIR") {
+			t.Fatalf("build cache dir pointing at a file error = %v", err)
+		}
+		if strings.Contains(err.Error(), file) {
+			t.Fatalf("build cache dir error echoes the configured path: %v", err)
+		}
+	})
+	t.Run("control characters", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_BUILD_CACHE_DIR", "cache\x01dir")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_BUILD_CACHE_DIR") {
+			t.Fatalf("control-character build cache dir error = %v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		value   string
+		want    int64
+		invalid bool
+	}{
+		{"", 1 << 30, false},
+		{"1m", 1 << 20, false},
+		{"10g", 10 << 30, false},
+		{"512m", 512 << 20, false},
+		{"512k", 0, true},
+		{"11g", 0, true},
+		{"0m", 0, true},
+		{"2", 0, true},
+	} {
+		t.Run("maxBytes="+tc.value, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_BUILD_CACHE_MAX_BYTES", tc.value)
+			c, err := Load()
+			if (err != nil) != tc.invalid || (!tc.invalid && c.BuildCacheMaxBytes != tc.want) {
+				t.Fatalf("maxBytes=%d err=%v", c.BuildCacheMaxBytes, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		value   string
+		want    int
+		invalid bool
+	}{
+		{"", 10000, false},
+		{"1", 1, false},
+		{"100000", 100000, false},
+		{"0", 0, true},
+		{"100001", 0, true},
+		{"ten", 0, true},
+	} {
+		t.Run("maxFiles="+tc.value, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_BUILD_CACHE_MAX_FILES", tc.value)
+			c, err := Load()
+			if (err != nil) != tc.invalid || (!tc.invalid && c.BuildCacheMaxFiles != tc.want) {
+				t.Fatalf("maxFiles=%d err=%v", c.BuildCacheMaxFiles, err)
 			}
 		})
 	}

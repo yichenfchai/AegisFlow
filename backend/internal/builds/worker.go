@@ -436,6 +436,20 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	}
 	stopCloneWatch()
 
+	// Build-cache restore (batch 2): the workspace is now what this build starts
+	// from (the clone when configured, the empty workspace otherwise), so the
+	// cached files matched by the project's cachePaths are copied in before the
+	// first stage. It is strictly best-effort: a disabled cache, a project
+	// without cachePaths, a lock timeout or a cache read error only adds a system
+	// line and the build continues. A stop that landed during the clone is
+	// classified before the restore so a cancelled/timed-out build does not copy
+	// a cache it will never use.
+	if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
+		s.abortBuild(build, writer, stop, diskStopped.Load())
+		return
+	}
+	s.restoreBuildCache(runCtx, build, execDir, writer)
+
 	for index, stage := range stages {
 		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
 			s.abortBuild(build, writer, stop, diskStopped.Load())
@@ -527,10 +541,17 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 			return
 		}
 		writer.systemf("build succeeded")
+		// Save the build cache after the succeeded state is committed: a cache
+		// is only ever written for a build that really succeeded, and a save
+		// failure (or a shutdown during the copy) never changes that status.
+		s.saveBuildCache(ctx, build, execDir, writer)
 		return
 	}
+	applied := s.finish(build, StatusSucceeded)
 	writer.systemf("build succeeded")
-	s.finish(build, StatusSucceeded)
+	if applied {
+		s.saveBuildCache(ctx, build, execDir, writer)
+	}
 }
 
 // runStage launches one stage command and waits for it to finish. It is the
@@ -658,14 +679,24 @@ func (s *Service) runStage(runCtx context.Context, build *Build, writer *logWrit
 // finish writes the terminal state; it uses a fresh context so the final
 // update lands even during shutdown races. A failure is reported: an
 // unrecovered running row is exactly what the next lease holder will mark
-// interrupted, and silent loss of the terminal state hides that.
-func (s *Service) finish(build *Build, status string) {
+// interrupted, and silent loss of the terminal state hides that. The boolean
+// reports whether the compare-and-set on the running state matched; the success
+// path uses it to decide whether a build cache may be saved.
+func (s *Service) finish(build *Build, status string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := s.db.ExecContext(ctx, `UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1 AND status=$4`,
-		build.ID, status, time.Now().Unix(), StatusRunning); err != nil {
+	result, err := s.db.ExecContext(ctx, `UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1 AND status=$4`,
+		build.ID, status, time.Now().Unix(), StatusRunning)
+	if err != nil {
 		slog.Default().Error("finalize build status failed", "build_id", build.ID, "status", status, "error", err)
+		return false
 	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		slog.Default().Error("finalize build status failed", "build_id", build.ID, "status", status, "error", err)
+		return false
+	}
+	return affected > 0
 }
 
 // repositoryCredential resolves the stored credential for a build's project.

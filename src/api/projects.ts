@@ -32,6 +32,14 @@ export interface Project {
    * 产物存储。
    */
   artifactPaths: string[]
+  /**
+   * 构建缓存 glob 列表（按 position 排序）；空数组表示项目不使用构建缓存。
+   * 仅当服务端配置了 AEGIS_BUILD_CACHE_DIR 时才能保存非空列表（否则 400
+   * cache_paths_disabled）。匹配构建工作目录内的普通文件（不跟随符号链接）：
+   * 构建开始、clone 之后恢复，构建成功后保存；缓存键为项目 + 分支，失败不影响
+   * 构建状态与产物。
+   */
+  cachePaths: string[]
   status: 'active' | 'archived'
   /** public 对所有角色可见；private 仅 admin、创建者与项目成员可见 */
   visibility: ProjectVisibility
@@ -61,12 +69,17 @@ export type ProjectInput = {
   stages?: ProjectStage[]
   /** 可选构建产物 glob（最多 10 条）；服务端未配置产物目录时非空列表会被拒绝 */
   artifactPaths?: string[]
+  /** 可选构建缓存 glob（最多 10 条）；服务端未配置缓存目录时非空列表会被拒绝 */
+  cachePaths?: string[]
   /** 省略时后端按 public 处理 */
   visibility?: ProjectVisibility
 }
 
 export type ProjectPatch = Partial<
-  Pick<Project, 'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'stages' | 'artifactPaths' | 'visibility'>
+  Pick<
+    Project,
+    'name' | 'description' | 'repoUrl' | 'defaultBranch' | 'buildCommand' | 'stages' | 'artifactPaths' | 'cachePaths' | 'visibility'
+  >
 > & {
   archived?: boolean
 }

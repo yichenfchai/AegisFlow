@@ -250,18 +250,20 @@ function Invoke-OpsPsqlQuery {
 
 # Returns the canonical tenant-scoped table list in foreign-key-safe import
 # order. ScopeSql contains a single {0} placeholder for the validated tenant id.
-# The list covers every tenant-owned table through schema v25, including the
+# The list covers every tenant-owned table through schema v26, including the
 # v21-v23 tables (project_repo_credentials, project_build_stages,
-# project_artifact_paths, build_stages, build_artifacts) plus the v24 deployment
-# artifact snapshot columns and the v25 project_repo_credentials.repo_url
-# column, both copied by "SELECT *". Keep this list in sync with every migration
-# that adds a tenant-owned table: export/import, row counts and -Force deletes
-# all derive from it.
+# project_artifact_paths, build_stages, build_artifacts), the v24 deployment
+# artifact snapshot columns, the v25 project_repo_credentials.repo_url column
+# and the v26 project_cache_paths build-cache configuration, all copied by
+# "SELECT *". Keep this list in sync with every migration that adds a
+# tenant-owned table: export/import, row counts and -Force deletes all derive
+# from it.
 #
 # Tables without a tenant_id column are scoped through the parent row that
 # carries the tenant, exactly like build_log_events/deployment_events:
-#   * project_repo_credentials, project_build_stages and project_artifact_paths
-#     belong to one project (the parent project row carries the tenant);
+#   * project_repo_credentials, project_build_stages, project_artifact_paths and
+#     project_cache_paths belong to one project (the parent project row carries
+#     the tenant);
 #   * build_stages and build_artifacts belong to one build.
 # project_members has no tenant_id column either (the tenant is implied by
 # projects), but it is exported/imported explicitly so project membership
@@ -276,6 +278,7 @@ function Get-OpsTenantTableDefinitions {
         [pscustomobject]@{ Name = 'project_repo_credentials'; ScopeSql = "SELECT * FROM project_repo_credentials WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id' },
         [pscustomobject]@{ Name = 'project_build_stages'; ScopeSql = "SELECT * FROM project_build_stages WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id, position' },
         [pscustomobject]@{ Name = 'project_artifact_paths'; ScopeSql = "SELECT * FROM project_artifact_paths WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id, position' },
+        [pscustomobject]@{ Name = 'project_cache_paths'; ScopeSql = "SELECT * FROM project_cache_paths WHERE project_id IN (SELECT id FROM projects WHERE tenant_id = '{0}')"; OrderBy = 'project_id, position' },
         [pscustomobject]@{ Name = 'builds'; ScopeSql = "SELECT * FROM builds WHERE tenant_id = '{0}'"; OrderBy = 'id' },
         [pscustomobject]@{ Name = 'build_log_events'; ScopeSql = "SELECT e.* FROM build_log_events e JOIN builds b ON b.id = e.build_id WHERE b.tenant_id = '{0}'"; OrderBy = 'e.id' },
         [pscustomobject]@{ Name = 'build_stages'; ScopeSql = "SELECT * FROM build_stages WHERE build_id IN (SELECT id FROM builds WHERE tenant_id = '{0}')"; OrderBy = 'build_id, position' },
@@ -348,13 +351,14 @@ function Get-OpsTenantScopeSql {
 
 # Delete statements that remove every tenant-owned row before a -Force import.
 # Order is child-first so foreign keys never block the pass, including the
-# v21-v25 tables: deployments.artifact_id references build_artifacts(id), so
+# v21-v26 tables: deployments.artifact_id references build_artifacts(id), so
 # deployments are deleted before build_artifacts; build_stages/build_artifacts
 # reference builds; project_repo_credentials/project_build_stages/
-# project_artifact_paths reference projects. The final "DELETE FROM tenants"
-# acts as a safety net: if any tenant-owned row was missed the whole import
-# transaction fails instead of committing a partial replacement. -TenantId here
-# is the id of the tenant row that already exists in the target database.
+# project_artifact_paths/project_cache_paths reference projects. The final
+# "DELETE FROM tenants" acts as a safety net: if any tenant-owned row was missed
+# the whole import transaction fails instead of committing a partial
+# replacement. -TenantId here is the id of the tenant row that already exists in
+# the target database.
 function Get-OpsTenantDeleteStatements {
     param([Parameter(Mandatory = $true)] [string] $TenantId)
     Assert-OpsTenantId -TenantId $TenantId
@@ -375,6 +379,7 @@ function Get-OpsTenantDeleteStatements {
         "DELETE FROM project_policies WHERE tenant_id = '$id'",
         "DELETE FROM builds WHERE tenant_id = '$id'",
         "DELETE FROM project_artifact_paths pa USING projects p WHERE pa.project_id = p.id AND p.tenant_id = '$id'",
+        "DELETE FROM project_cache_paths pc USING projects p WHERE pc.project_id = p.id AND p.tenant_id = '$id'",
         "DELETE FROM project_build_stages ps USING projects p WHERE ps.project_id = p.id AND p.tenant_id = '$id'",
         "DELETE FROM project_repo_credentials c USING projects p WHERE c.project_id = p.id AND p.tenant_id = '$id'",
         "DELETE FROM deployment_targets WHERE tenant_id = '$id'",

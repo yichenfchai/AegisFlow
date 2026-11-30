@@ -3,7 +3,14 @@ import { useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { Button, Field, Input, PageHeader, Select } from '@/components/ui/DataTable'
 import { projectsAPI, type ProjectVisibility } from '@/api/projects'
-import { projectFormError, projectWriteError, type ProjectFormValues } from './projectForm'
+import {
+  MAX_CACHE_PATHS,
+  projectFormError,
+  projectWriteError,
+  serializeCachePaths,
+  type ProjectFormValues,
+} from './projectForm'
+import { WorkspacePathsEditor } from './WorkspacePathsEditor'
 
 const emptyForm: ProjectFormValues = {
   name: '',
@@ -12,8 +19,10 @@ const emptyForm: ProjectFormValues = {
   defaultBranch: 'main',
   buildCommand: '',
   stages: [],
-  // 创建向导保持最小：构建产物路径在项目编辑页配置（批次 H3）。
+  // 创建向导保持最小：构建产物路径在项目编辑页配置（批次 H3）；构建缓存路径
+  // 可直接在创建时配置（可选），其余产物相关配置仍在编辑页。
   artifactPaths: [],
+  cachePaths: [],
   visibility: 'public',
 }
 
@@ -45,6 +54,7 @@ export function ProjectWizardPage() {
         repoUrl: values.repoUrl.trim() || undefined,
         defaultBranch: values.defaultBranch.trim() || undefined,
         buildCommand: values.buildCommand.trim() || undefined,
+        cachePaths: serializeCachePaths(values.cachePaths),
         visibility: values.visibility,
       })
       await queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -115,6 +125,22 @@ export function ProjectWizardPage() {
             placeholder="echo hello"
           />
         </Field>
+        <WorkspacePathsEditor
+          headingId="project-cache-paths-heading"
+          title="构建缓存（可选）"
+          description={`构建前恢复、成功后保存；仅缓存匹配的普通文件。最多 ${MAX_CACHE_PATHS} 个相对 glob（例如 node_modules/**、.cache/**），每个 1-256 字节，不能是绝对路径、不能包含 '..' 段或反斜杠；留空表示不使用构建缓存，之后可在项目编辑页修改。`}
+          emptyText="当前不使用构建缓存：每次构建都从零开始。"
+          rowTestId="cache-path-row"
+          inputId="project-cache-path-input"
+          inputLabel="缓存路径（相对 glob）"
+          inputHint="相对构建工作目录，例如 node_modules/** 或 .cache/**；只缓存普通文件，不跟随符号链接"
+          placeholder="node_modules/**"
+          addLabel="添加缓存路径"
+          maxPaths={MAX_CACHE_PATHS}
+          paths={values.cachePaths}
+          disabled={busy}
+          onChange={(cachePaths) => setValues((prev) => ({ ...prev, cachePaths }))}
+        />
         {error && (
           <p role="alert" className="text-body-sm text-error bg-error/10 rounded px-space-lg py-space-md">
             {error}

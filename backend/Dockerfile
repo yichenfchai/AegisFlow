@@ -17,15 +17,16 @@ FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34
 # git:             AEGIS_BUILD_CLONE clones credential-free https repositories
 # docker-cli:      AEGIS_BUILD_SANDBOX=container talks to the host Docker daemon
 #                  through a mounted /var/run/docker.sock; see the comments below.
-# Build-artifact storage root (batch H3): pre-created owned by the service
-# account so a named volume mounted here inherits writable ownership on first
-# use; AEGIS_ARTIFACT_DIR only needs to point at it.
+# Build-artifact storage root (batch H3) and build-cache root (batch 2):
+# pre-created owned by the service account so a named volume mounted here
+# inherits writable ownership on first use; AEGIS_ARTIFACT_DIR /
+# AEGIS_BUILD_CACHE_DIR only need to point at them.
 RUN apk add --no-cache ca-certificates git docker-cli \
     && addgroup -S aegis \
     && adduser -S -G aegis aegis \
-    && mkdir -p /var/lib/aegisflow/artifacts \
-    && chown aegis:aegis /var/lib/aegisflow/artifacts \
-    && chmod 0700 /var/lib/aegisflow/artifacts
+    && mkdir -p /var/lib/aegisflow/artifacts /var/lib/aegisflow/build-cache \
+    && chown aegis:aegis /var/lib/aegisflow/artifacts /var/lib/aegisflow/build-cache \
+    && chmod 0700 /var/lib/aegisflow/artifacts /var/lib/aegisflow/build-cache
 WORKDIR /app
 COPY --from=build /out/server /app/server
 # The container listens on all interfaces so the ingress proxy can reach it.

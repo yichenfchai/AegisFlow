@@ -92,6 +92,15 @@ func run(logger *slog.Logger) error {
 	} else {
 		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
 	}
+	// The per-project/branch build cache (batch 2) is opt-in through its own
+	// root: unset keeps restore/save disabled (the pre-cache behavior), and a
+	// configured root is only reported by its presence and limits, never by the
+	// host path.
+	if cfg.BuildCacheDir != "" {
+		logger.Info("build cache enabled", "maxBytes", cfg.BuildCacheMaxBytes, "maxFiles", cfg.BuildCacheMaxFiles)
+	} else {
+		logger.Info("build cache disabled (AEGIS_BUILD_CACHE_DIR is unset)")
+	}
 	// Build concurrency is per replica and takes effect only while this replica
 	// holds the worker lease; every replica logs the configured value so a
 	// misconfiguration is visible even on stand-by instances.
@@ -206,6 +215,9 @@ func run(logger *slog.Logger) error {
 	// project cannot promise files the deployment never stores. The same switch
 	// enables the worker's collection and the download routes.
 	registry.WithArtifactPathsEnabled(cfg.ArtifactDir != "")
+	// Project cache globs follow the same rule: a project cannot promise a build
+	// cache the deployment never stores.
+	registry.WithCachePathsEnabled(cfg.BuildCacheDir != "")
 	// Per-project automation policy (P5 batch C): gate rules stored in the
 	// database, not the environment. The deployment service reads them through
 	// the injected gate interface; the review environment gate above stays.
@@ -249,7 +261,9 @@ func run(logger *slog.Logger) error {
 		WithRepoCredentials(buildRepoCredentials{service: repoCredentials}).
 		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
 		// the limits always carry their documented defaults.
-		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
+		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles).
+		// An unset AEGIS_BUILD_CACHE_DIR keeps restore and save disabled.
+		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles)
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
 	// configured, discovery runs before the listener opens, so a misconfigured
 	// or unreachable provider refuses startup instead of failing every login.

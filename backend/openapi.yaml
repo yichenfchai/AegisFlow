@@ -4119,7 +4119,7 @@ components:
     Project:
       type: object
       additionalProperties: false
-      required: [id, name, description, repoUrl, defaultBranch, buildCommand, stages, artifactPaths, status, visibility, createdBy, createdAt, updatedAt]
+      required: [id, name, description, repoUrl, defaultBranch, buildCommand, stages, artifactPaths, cachePaths, status, visibility, createdBy, createdAt, updatedAt]
       properties:
         id: { type: string }
         name:
@@ -4145,6 +4145,10 @@ components:
           type: array
           description: Ordered build-artifact globs matched against the build workspace after the last stage succeeds. Empty means the build collects nothing. Non-empty lists are only accepted when the deployment configured artifact storage (AEGIS_ARTIFACT_DIR); otherwise saving answers 400 artifact_paths_disabled
           items: { $ref: '#/components/schemas/ArtifactPath' }
+        cachePaths:
+          type: array
+          description: Ordered build-cache globs matched against the build workspace. Empty means the project uses no build cache. Non-empty lists are only accepted when the deployment configured build-cache storage (AEGIS_BUILD_CACHE_DIR); otherwise saving answers 400 cache_paths_disabled. Matching regular files are restored before the first stage and saved after a successful build; the cache is best-effort and never changes the build outcome
+          items: { $ref: '#/components/schemas/CachePath' }
         status: { type: string, enum: [active, archived] }
         visibility:
           type: string
@@ -4173,6 +4177,11 @@ components:
       minLength: 1
       maxLength: 256
       description: Relative glob matched against the build workspace (repo/ after a clone). Supports * , ? and ** with '/' separators; must not be absolute, contain '.'/'..'/empty segments, backslashes or control characters. Lists at most 10 patterns.
+    CachePath:
+      type: string
+      minLength: 1
+      maxLength: 256
+      description: Relative glob matched against the build workspace root (repo/ after a clone). Same syntax and safety rules as ArtifactPath; supports * , ? and ** with '/' separators, must not be absolute or contain '.'/'..'/empty segments, backslashes or control characters. Lists at most 10 patterns. Matching regular files (never symlinks) are restored before the first stage and saved after a successful build under the per-project/branch cache.
     ProjectInput:
       type: object
       additionalProperties: false
@@ -4194,6 +4203,11 @@ components:
           maxItems: 10
           description: Ordered artifact globs; omitted/empty means the build collects nothing. Non-empty lists require artifact storage configured on the server, otherwise the request fails with 400 artifact_paths_disabled
           items: { $ref: '#/components/schemas/ArtifactPath' }
+        cachePaths:
+          type: array
+          maxItems: 10
+          description: Ordered build-cache globs; omitted/empty means the project uses no build cache. Non-empty lists require build-cache storage configured on the server, otherwise the request fails with 400 cache_paths_disabled
+          items: { $ref: '#/components/schemas/CachePath' }
     ProjectPatch:
       type: object
       additionalProperties: false
@@ -4215,6 +4229,11 @@ components:
           maxItems: 10
           description: Replaces the whole ordered artifact glob list when provided; [] stops collecting artifacts; omit to leave the list untouched
           items: { $ref: '#/components/schemas/ArtifactPath' }
+        cachePaths:
+          type: array
+          maxItems: 10
+          description: Replaces the whole ordered build-cache glob list when provided; [] clears the project cache configuration; omit to leave the list untouched
+          items: { $ref: '#/components/schemas/CachePath' }
         archived:
           type: boolean
           description: true archives (idempotent); false restores an archived project
