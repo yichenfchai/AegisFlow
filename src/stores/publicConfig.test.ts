@@ -1,0 +1,80 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+/**
+ * 公共部署配置 store（增强批次 8）：登录前无会话拉取；只接受
+ * `{tenantBaseDomain, samlEnabled}` 的合法形状，网络/HTTP/畸形响应一律降级为
+ * 「未启用」且不抛错、不阻塞登录；同一页面生命周期只请求一次。
+ */
+
+function jsonResponse(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+function stubFetch(implementation: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) {
+  const mock = vi.fn(implementation)
+  vi.stubGlobal('fetch', mock)
+  return mock
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.resetModules()
+})
+
+describe('public config store', () => {
+  it('loads the SAML flag and base domain once per page lifetime', async () => {
+    let requestedURL = ''
+    const fetchMock = stubFetch(async (input) => {
+      requestedURL = String(input)
+      return jsonResponse(200, { data: { tenantBaseDomain: null, samlEnabled: true }, requestId: 'req-1' })
+    })
+    const { loadPublicConfig, usePublicConfig } = await import('./publicConfig')
+    await expect(loadPublicConfig()).resolves.toEqual({ tenantBaseDomain: null, samlEnabled: true })
+    expect(usePublicConfig.getState().config).toEqual({ tenantBaseDomain: null, samlEnabled: true })
+    expect(usePublicConfig.getState().loaded).toBe(true)
+    expect(requestedURL).toBe('/api/v1/public-config')
+    // A second caller (another component, or the login page) reuses the result.
+    await expect(loadPublicConfig()).resolves.toEqual({ tenantBaseDomain: null, samlEnabled: true })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('degrades to disabled when the probe fails', async () => {
+    stubFetch(async () => {
+      throw new TypeError('fetch failed')
+    })
+    const { loadPublicConfig, usePublicConfig } = await import('./publicConfig')
+    // The failure never rejects: login must not be blocked by an optional probe.
+    await expect(loadPublicConfig()).resolves.toEqual({ tenantBaseDomain: null, samlEnabled: false })
+    expect(usePublicConfig.getState().loaded).toBe(true)
+  })
+
+  it('degrades a non-2xx or malformed response to disabled', async () => {
+    stubFetch(async () => jsonResponse(503, { error: { code: 'dependencies_unavailable', message: 'x' } }))
+    const unavailable = await import('./publicConfig')
+    await expect(unavailable.loadPublicConfig()).resolves.toEqual({ tenantBaseDomain: null, samlEnabled: false })
+
+    vi.resetModules()
+    stubFetch(async () => jsonResponse(200, { data: { tenantBaseDomain: 'example.com', samlEnabled: 'yes' }, requestId: 'r' }))
+    const malformed = await import('./publicConfig')
+    // samlEnabled is strictly boolean: a string is not truthy permission.
+    await expect(malformed.loadPublicConfig()).resolves.toEqual({ tenantBaseDomain: 'example.com', samlEnabled: false })
+  })
+
+  it('normalizes unexpected shapes defensively', async () => {
+    const { normalizePublicConfig } = await import('./publicConfig')
+    expect(normalizePublicConfig(null)).toEqual({ tenantBaseDomain: null, samlEnabled: false })
+    expect(normalizePublicConfig('nope')).toEqual({ tenantBaseDomain: null, samlEnabled: false })
+    expect(normalizePublicConfig({ samlEnabled: true })).toEqual({ tenantBaseDomain: null, samlEnabled: true })
+    expect(normalizePublicConfig({ tenantBaseDomain: '  ', samlEnabled: true })).toEqual({
+      tenantBaseDomain: null,
+      samlEnabled: true,
+    })
+    expect(normalizePublicConfig({ tenantBaseDomain: 42, samlEnabled: false })).toEqual({
+      tenantBaseDomain: null,
+      samlEnabled: false,
+    })
+  })
+})

@@ -170,6 +170,31 @@ x-api: &api
     AEGIS_LDAP_AUTO_PROVISION: ${AEGIS_LDAP_AUTO_PROVISION:-}
     AEGIS_LDAP_LABEL: ${AEGIS_LDAP_LABEL:-}
     AEGIS_LDAP_TIMEOUT: ${AEGIS_LDAP_TIMEOUT:-}
+    # Optional SAML 2.0 single sign-on (enhancement batch 8). Empty
+    # AEGIS_SAML_ENABLED keeps the feature completely disabled: no /saml/*
+    # route is registered, the login page is unchanged and public-config reports
+    # samlEnabled=false. Setting any other AEGIS_SAML_* variable while the switch
+    # is false fails startup on purpose. Exactly one of the IdP metadata URL or
+    # file is required; the URL must be https (loopback http only for local
+    # tests), and AEGIS_PUBLIC_BASE_URL above is then required (entityID/ACS
+    # origin; https, may carry a reverse-proxy path prefix). Users are mapped by
+    # the signed assertion email to existing accounts of AEGIS_SAML_TENANT_SLUG:
+    # no auto-provisioning, no IdP-initiated login, no SLO and no multiple IdPs.
+    # The SP certificate pair is optional; without it a temporary self-signed
+    # pair is generated at startup and the SP metadata changes on every restart
+    # (mount the two PEM files read-only and set both paths for production, e.g.
+    # volumes: ['/etc/aegisflow/saml-sp.crt:/etc/aegisflow/saml-sp.crt:ro',
+    #           '/etc/aegisflow/saml-sp.key:/etc/aegisflow/saml-sp.key:ro']).
+    AEGIS_SAML_ENABLED: ${AEGIS_SAML_ENABLED:-false}
+    AEGIS_SAML_IDP_METADATA_URL: ${AEGIS_SAML_IDP_METADATA_URL:-}
+    AEGIS_SAML_IDP_METADATA_FILE: ${AEGIS_SAML_IDP_METADATA_FILE:-}
+    AEGIS_SAML_ENTITY_ID: ${AEGIS_SAML_ENTITY_ID:-}
+    AEGIS_SAML_ACS_PATH: ${AEGIS_SAML_ACS_PATH:-}
+    AEGIS_SAML_TENANT_SLUG: ${AEGIS_SAML_TENANT_SLUG:-}
+    AEGIS_SAML_EMAIL_ATTRIBUTE: ${AEGIS_SAML_EMAIL_ATTRIBUTE:-}
+    AEGIS_SAML_DEFAULT_ROLE: ${AEGIS_SAML_DEFAULT_ROLE:-}
+    AEGIS_SAML_SP_CERT_FILE: ${AEGIS_SAML_SP_CERT_FILE:-}
+    AEGIS_SAML_SP_KEY_FILE: ${AEGIS_SAML_SP_KEY_FILE:-}
     AEGIS_ALLOWED_ORIGINS: ${AEGIS_ALLOWED_ORIGINS:-http://localhost:5173}
     AEGIS_COOKIE_SECURE: ${AEGIS_COOKIE_SECURE:-false}
     AEGIS_TRUSTED_PROXIES: 172.30.88.10/32

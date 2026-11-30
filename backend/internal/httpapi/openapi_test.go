@@ -41,6 +41,7 @@ var publicOperations = map[string]bool{
 	"POST /api/v1/auth/login":                          true,
 	"POST /api/v1/auth/refresh":                        true,
 	"POST /api/v1/auth/logout":                         true,
+	"GET /api/v1/public-config":                        true,
 	"GET /api/v1/auth/oidc/config":                     true,
 	"GET /api/v1/auth/oidc/start":                      true,
 	"GET /api/v1/auth/oidc/callback":                   true,

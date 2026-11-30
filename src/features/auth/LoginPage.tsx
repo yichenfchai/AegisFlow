@@ -4,10 +4,12 @@ import { Icon } from '@/components/ui/Icon'
 import { Button } from '@/components/ui/DataTable'
 import type { LDAPConfig, OIDCConfig } from '@/api/http'
 import { errorMessage, useSession } from '@/stores/session'
+import { loadPublicConfig } from '@/stores/publicConfig'
 import { SessionGate } from './SessionGate'
 import { TENANT_REQUIRED_TEXT, runLoginAttempt, tenantSlugFromSearch } from './loginAttempt'
 import { safeReturnTo } from './returnTo'
 import { loadOIDCConfig, ssoButtonLabel, ssoErrorMessage, ssoStartURL } from './sso'
+import { SAML_LOGIN_LABEL, samlErrorMessage, samlLoginURL } from './saml'
 import {
   ldapButtonLabel,
   ldapEnabled,
@@ -34,12 +36,19 @@ function LoginForm() {
   const [tenantSlug, setTenantSlug] = useState(() => tenantSlugFromSearch(location.search))
   const [tenantOpen, setTenantOpen] = useState(() => tenantSlugFromSearch(location.search) !== '')
   const [tenantSlugRequired, setTenantSlugRequired] = useState(false)
-  // SSO callback failures arrive as ?sso_error=<固定错误码>；初始 error 直接取映射，
-  // 随后把该参数从地址栏清掉，避免刷新重复提示或把错误码留在历史记录里。
-  const [error, setError] = useState(() => ssoErrorMessage(new URLSearchParams(location.search).get('sso_error')) ?? '')
+  // SSO callback failures arrive as ?sso_error=<固定错误码>（OIDC）或
+  // ?saml_error=<固定错误码>（SAML）；初始 error 直接取映射，随后把该参数从
+  // 地址栏清掉，避免刷新重复提示或把错误码留在历史记录里。
+  const [error, setError] = useState(() => {
+    const params = new URLSearchParams(location.search)
+    return ssoErrorMessage(params.get('sso_error')) ?? samlErrorMessage(params.get('saml_error')) ?? ''
+  })
   const [loading, setLoading] = useState(false)
   const [oidc, setOIDC] = useState<OIDCConfig | null>(null)
   const ssoLabel = ssoButtonLabel(oidc)
+  // SAML 2.0（增强批次 8）是部署级可选能力：公共配置探针失败或无会话 404 都
+  // 归一为未启用，页面保持纯密码登录（或既有 OIDC/LDAP 入口）不变。
+  const [samlEnabled, setSAMLEnabled] = useState(false)
   // LDAP 目录认证（阶段 G）是可选能力：未配置时页面与纯密码登录完全一致；
   // 启用时在密码表单上方显示「{label}」入口，点击展开目录表单（用户名、密码、
   // 可选工作空间标识）。目录表单没有「保持登录」，会话为非持久 Cookie。
@@ -75,16 +84,35 @@ function LoginForm() {
     }
   }, [])
 
+  // SAML 探针与 OIDC 探针并行：未配置或探针失败都归一为未启用，不显示入口、
+  // 不报错。探针不携带会话，且 store 在同一页面生命周期内只请求一次。
+  useEffect(() => {
+    let active = true
+    void loadPublicConfig().then((config) => {
+      if (active) setSAMLEnabled(config.samlEnabled)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
   useEffect(() => {
     const params = new URLSearchParams(location.search)
-    if (!params.has('sso_error')) return
+    if (!params.has('sso_error') && !params.has('saml_error')) return
     params.delete('sso_error')
+    params.delete('saml_error')
     const search = params.toString()
     nav({ pathname: location.pathname, search: search ? `?${search}` : '' }, { replace: true })
   }, [location.pathname, location.search, nav])
 
   const startSSO = () => {
     window.location.assign(ssoStartURL(new URLSearchParams(location.search).get('returnTo')))
+  }
+
+  // SAML 入口是同源顶层跳转：/saml/login?redirect=<站内相对路径>。跳转目标已由
+  // safeReturnTo 与后端 SafeRedirect 双重白名单校验。
+  const startSAML = () => {
+    window.location.assign(samlLoginURL(new URLSearchParams(location.search).get('returnTo')))
   }
 
   const openLDAP = () => {
@@ -192,21 +220,36 @@ function LoginForm() {
           <p className="text-body-md text-outline">轻量交付治理平台</p>
         </div>
 
-        {/* 登录卡片：OIDC 已配置时在密码表单上方显示「{label}」入口，未配置时完全不渲染；
-            LDAP 已配置时同样在密码表单上方显示目录入口，未配置时保持原有占位与行为。 */}
+        {/* 登录卡片：SAML 2.0（部署级开关）与 OIDC 已配置时在密码表单上方显示
+            单点登录入口，未配置时完全不渲染；LDAP 已配置时同样显示目录入口，
+            未配置时保持原有占位与行为。 */}
         <form onSubmit={ldapOpen ? submitLDAPLogin : submit} aria-busy={loading} className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl space-y-space-lg">
-          {ssoLabel && (
+          {(samlEnabled || ssoLabel) && (
             <>
-              <Button
-                type="button"
-                variant="secondary"
-                className="w-full justify-center"
-                disabled={loading}
-                onClick={startSSO}
-              >
-                <Icon name="domain" size={16} />
-                {ssoLabel}
-              </Button>
+              {samlEnabled && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="w-full justify-center"
+                  disabled={loading}
+                  onClick={startSAML}
+                >
+                  <Icon name="domain" size={16} />
+                  {SAML_LOGIN_LABEL}
+                </Button>
+              )}
+              {ssoLabel && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  className="w-full justify-center"
+                  disabled={loading}
+                  onClick={startSSO}
+                >
+                  <Icon name="domain" size={16} />
+                  {ssoLabel}
+                </Button>
+              )}
               <div className="flex items-center gap-space-lg">
                 <span className="flex-1 h-px bg-surface-container-highest" />
                 <span className="text-label-sm text-outline">或使用密码登录</span>

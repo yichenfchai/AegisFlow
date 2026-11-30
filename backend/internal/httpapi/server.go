@@ -30,6 +30,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/ratelimit"
 	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/reviews"
+	"github.com/yichenfchai/AegisFlow/backend/internal/saml"
 	"github.com/yichenfchai/AegisFlow/backend/internal/scans"
 	"github.com/yichenfchai/AegisFlow/backend/internal/secrets"
 	"github.com/yichenfchai/AegisFlow/backend/internal/securityevents"
@@ -81,7 +82,11 @@ type Server struct {
 	platform *platform.Service
 	// oidc is the OIDC single sign-on relying-party flow; nil means the feature
 	// is not configured and its data routes stay closed (503).
-	oidc         *oidc.Service
+	oidc *oidc.Service
+	// saml is the SAML 2.0 single sign-on service provider; nil means the
+	// feature is not configured, so no /saml/* route is registered and the
+	// public configuration probe reports samlEnabled=false.
+	saml         *saml.Service
 	logger       *slog.Logger
 	ready        func(context.Context) error
 	origins      map[string]bool
@@ -166,6 +171,11 @@ type Options struct {
 	// has already succeeded at startup. Nil keeps the routes registered but
 	// closed behind a 503, and the config probe answers enabled=false.
 	OIDC *oidc.Service
+	// SAML enables the SAML 2.0 single sign-on service provider. Nil means the
+	// feature is not configured: no /saml/* route is registered (they answer
+	// the regular 404) and the public configuration probe reports
+	// samlEnabled=false.
+	SAML *saml.Service
 	// ReviewWebhookSecret verifies signed inbound external review results
 	// (AEGIS_REVIEW_WEBHOOK_SECRET). Empty keeps the external-results endpoint
 	// closed with 503; the read route stays available to authenticated viewers.
@@ -207,6 +217,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
+		saml:     opts.SAML,
 		logger:   logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
 		reviewWebhookSecret: append([]byte(nil), opts.ReviewWebhookSecret...),
 		ingestWebhookSecret: append([]byte(nil), opts.IngestWebhookSecret...),
@@ -234,6 +245,11 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		s.respond(c, 200, gin.H{"status": "ready"})
 	})
 	api := router.Group("/api/v1")
+	// The session-less deployment probe the browser reads before login. It
+	// reports only the optional tenant base domain and whether SAML single
+	// sign-on is configured; it never exposes a tenant list, Origin allowlist or
+	// any other deployment setting.
+	api.GET("/public-config", s.publicConfig)
 	authRoutes := api.Group("/auth")
 	authRoutes.POST("/login", s.login)
 	authRoutes.POST("/refresh", s.refresh)
@@ -251,6 +267,16 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	// choice: an operator can tell "not configured" from "wrong path").
 	authRoutes.GET("/ldap/config", s.ldapConfig)
 	authRoutes.POST("/ldap/login", s.ldapLogin)
+	// SAML 2.0 single sign-on is configured at deployment level and lives at
+	// top-level /saml/* paths (outside the /api/v1 contract, like /version and
+	// /healthz). The routes are only registered while the feature is enabled,
+	// so an unconfigured deployment answers the regular 404 and does not
+	// advertise the capability. The ACS path is configurable.
+	if s.saml != nil {
+		router.GET(s.saml.MetadataPath(), s.samlMetadata)
+		router.GET(s.saml.LoginPath(), s.samlLogin)
+		router.POST(s.saml.ACSPath(), s.samlACS)
+	}
 	authRoutes.GET("/me", s.authenticate(), s.me)
 	authRoutes.POST("/password", s.authenticate(), s.changePassword)
 	authRoutes.GET("/sessions", s.authenticate(), s.listSessions)
@@ -2059,13 +2085,16 @@ func (s *Server) middleware() gin.HandlerFunc {
 		// Vary also on denied/missing origins so intermediaries cannot reuse CORS decisions.
 		c.Writer.Header().Add("Vary", "Origin")
 		c.Writer.Header().Add("Vary", "Sec-Fetch-Site")
-		// Cross-site requests are rejected globally, with one documented
-		// exception: the OIDC provider redirects the browser back with a
+		// Cross-site requests are rejected globally, with two documented
+		// exceptions. The OIDC provider redirects the browser back with a
 		// top-level cross-site GET navigation, which is the normal SSO return
-		// path. The callback is protected by the one-time state cookie plus the
-		// atomically consumed state row instead, and it mutates nothing before
-		// both validate.
-		if strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")), "cross-site") && !isOIDCCallbackNavigation(c.Request) {
+		// path; it is protected by the one-time state cookie plus the atomically
+		// consumed state row instead. The SAML IdP posts the assertion to the ACS
+		// URL from the IdP origin: the POST is authenticated entirely by the
+		// signed assertion and the InResponseTo/tracking-cookie state, carries no
+		// ambient session, and mutates nothing before both validate.
+		samlACS := s.isSAMLACSRequest(c.Request)
+		if strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")), "cross-site") && !isOIDCCallbackNavigation(c.Request) && !samlACS {
 			s.fail(c, 403, "origin_denied", "cross-site requests are not allowed")
 			return
 		}
@@ -2074,7 +2103,10 @@ func (s *Server) middleware() gin.HandlerFunc {
 			s.fail(c, 403, "origin_denied", "an allowed Origin is required")
 			return
 		}
-		if origin != "" {
+		// The ACS POST arrives from the IdP's origin, which is not (and must not
+		// be) an allowed browser origin; the signed assertion is the
+		// authorization, so the Origin allowlist does not apply to it.
+		if origin != "" && !samlACS {
 			if !s.origins[origin] {
 				s.fail(c, 403, "origin_denied", "origin not allowed")
 				return

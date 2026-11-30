@@ -170,6 +170,21 @@ export const authAPI = {
 }
 
 /**
+ * 公共部署配置探针（增强批次 8，无会话）：登录页在登录前拉取一次。
+ * 响应只包含 `{tenantBaseDomain, samlEnabled}`：前者是租户子域路由的可选
+ * base domain（未实现时恒为 null），后者表示部署级 SAML 2.0 单点登录是否
+ * 已配置。租户列表、IdP 地址与来源白名单等部署配置一律不下发。
+ */
+export interface PublicConfig {
+  tenantBaseDomain: string | null
+  samlEnabled: boolean
+}
+
+export const publicConfigAPI = {
+  config: () => httpRequest<PublicConfig>('/public-config'),
+}
+
+/**
  * OIDC 单点登录可用性探针（公开、GET）。未配置时后端返回
  * `{enabled:false,label:''}`，不会泄露 issuer/client id；登录页据此决定是否
  * 渲染 SSO 入口，未启用时页面保持纯密码登录，不显示任何 SSO 占位。

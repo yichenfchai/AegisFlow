@@ -77,6 +77,22 @@ info:
     (AEGIS_METRICS_ADDR, disabled by default), never on this API listener, and it
     is deliberately unauthenticated so a scraper needs no session; bind it to
     loopback or protect it at the proxy. See the /metrics path for its payload.
+
+    Enhancement batch 8 adds deployment-level SAML 2.0 single sign-on (single
+    IdP, SP-initiated only). It is configured entirely through AEGIS_SAML_* environment
+    variables (AEGIS_SAML_ENABLED is the master switch; the IdP metadata comes from
+    AEGIS_SAML_IDP_METADATA_URL or AEGIS_SAML_IDP_METADATA_FILE, and
+    AEGIS_SAML_TENANT_SLUG selects the workspace SAML users map into). The SP
+    endpoints are top-level /saml/metadata, /saml/login and /saml/acs (outside the
+    /api/v1 contract; /saml/acs path configurable via AEGIS_SAML_ACS_PATH) and are
+    only registered while the feature is enabled; an unconfigured deployment
+    answers the regular 404. The signed assertion email is mapped to an existing
+    account of the configured tenant: there is no auto-provisioning, no admin
+    elevation, no IdP-initiated login, no single logout and no multiple IdPs. The
+    session it creates is the same Bearer access token + HttpOnly refresh cookie
+    as a password login, audited as auth.login with method=saml. The browser
+    learns whether the feature exists from the session-less probe
+    GET /api/v1/public-config.
 servers:
   - url: /
     description: Same-origin proxy; use relative /api/v1 URLs in the browser
@@ -3855,6 +3871,36 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/public-config:
+    get:
+      tags: [Auth]
+      operationId: publicConfig
+      summary: Session-less public deployment probe consumed before login
+      description: |
+        Public probe the login page calls before any account exists. It returns
+        exactly two fields: the optional DNS base domain used for tenant subdomain
+        routing (null when AEGIS_TENANT_BASE_DOMAIN is unset; subdomain routing is
+        not implemented in this batch, so it is always null here and enhancement
+        batch 7 fills it in) and whether SAML 2.0 single sign-on is configured
+        (true only when AEGIS_SAML_ENABLED=true and the IdP metadata/SP service
+        provider loaded at startup). It never exposes a tenant list, IdP URL,
+        Origin allowlist or any other deployment setting, requires no session or
+        Origin header, and does not count against the login limit. The response is
+        never cached (global Cache-Control: no-store).
+      security: []
+      responses:
+        '200':
+          description: Public deployment configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/PublicConfig' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '500': { $ref: '#/components/responses/InternalError' }
 components:
   securitySchemes:
     bearerAuth:
@@ -4018,6 +4064,21 @@ components:
         label:
           type: string
           description: Login-page button label when enabled; empty when disabled (issuer and client id are never exposed)
+    PublicConfig:
+      type: object
+      additionalProperties: false
+      required: [tenantBaseDomain, samlEnabled]
+      properties:
+        tenantBaseDomain:
+          type: string
+          nullable: true
+          description: |
+            Optional DNS base domain for tenant subdomain routing. It is null
+            when AEGIS_TENANT_BASE_DOMAIN is unset; subdomain routing is not
+            implemented in this batch, so the field is always null here.
+        samlEnabled:
+          type: boolean
+          description: True only when AEGIS_SAML_ENABLED=true and the SAML service provider (IdP metadata, SP certificate) loaded at startup
     LDAPConfig:
       type: object
       additionalProperties: false
