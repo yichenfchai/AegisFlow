@@ -505,10 +505,10 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		s.abortBuild(build, writer, stop, diskStopped.Load())
 		return
 	}
-	files, artifactDir, collectionErr := s.collectBuildArtifacts(build, execDir, writer)
+	files, collectionErr := s.collectBuildArtifacts(runCtx, build, execDir, writer)
 	if collectionErr != nil {
 		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
-			removeStoredArtifacts(artifactDir, files)
+			s.discardStoredArtifacts(files)
 			s.abortBuild(build, writer, stop, diskStopped.Load())
 			return
 		}
@@ -517,7 +517,7 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		return
 	}
 	if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		s.abortBuild(build, writer, stop, diskStopped.Load())
 		return
 	}
@@ -529,21 +529,21 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		writer.systemf("collected %d build artifact(s) (%s)", len(files), formatBytes(total))
 		// The terminal succeeded state and the artifact rows commit together: a
 		// cancel or shutdown that won the race leaves no rows and removes the
-		// copied files, so "only succeeded builds have artifacts" holds even
+		// stored objects, so "only succeeded builds have artifacts" holds even
 		// between the final stop check and this write.
-		applied, finalizeErr := s.finalizeSucceeded(build.ID, artifactDir, files)
+		applied, finalizeErr := s.finalizeSucceeded(build.ID, files)
 		if finalizeErr != nil {
-			// The artifact transaction rolled back: the files have no rows, so
-			// finalizeSucceeded removed them (the storage directory never keeps
-			// an unreferenced, never-served copy) and the build keeps the
-			// existing failure semantics.
+			// The artifact transaction rolled back: the objects have no rows, so
+			// finalizeSucceeded removed them (the storage backend never keeps an
+			// unreferenced, never-served copy) and the build keeps the existing
+			// failure semantics.
 			writer.systemf("build artifacts could not be recorded: %v", finalizeErr)
 			s.finish(build, StatusFailed)
 			return
 		}
 		if !applied {
 			// The build reached cancelled/interrupted while the artifacts were
-			// collected; the status is authoritative and the files are gone.
+			// collected; the status is authoritative and the objects are gone.
 			writer.systemf("build left the running state before artifact collection settled; collected artifacts were discarded")
 			return
 		}

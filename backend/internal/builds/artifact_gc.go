@@ -14,9 +14,14 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 )
 
-// Build-artifact retention GC (batch "产物 GC"). The server itself never deletes
-// artifacts: an operator runs cmd/artifact-gc, which is a dry run unless -apply
-// is passed. The pass is deliberately conservative:
+// Build-artifact retention GC (batch "产物 GC"; storage backends in batch 5). The
+// server itself never deletes artifacts: an operator runs cmd/artifact-gc, which
+// is a dry run unless -apply is passed. The pass talks to the configured
+// artifactStore backend (local directory or S3-compatible bucket) for the object
+// bytes; the local backend additionally supports empty-directory cleanup and the
+// explicit -prune-orphans pass, while an object store relies on its bucket
+// lifecycle policy / object inventory instead. The pass is deliberately
+// conservative:
 //   - it only considers rows whose created_at is older than the configured
 //     retention window, so recent artifacts (including ones being written by a
 //     running worker) are never touched;
@@ -24,22 +29,22 @@ import (
 //     deleting them would break the deployment's artifact download (the
 //     deployment snapshot survives, but artifact_id becomes NULL and the file is
 //     gone); -include-referenced opts into that documented trade-off;
-//   - a missing file is not an error: the row is still cleaned up, and a file the
-//     database no longer references is only removed by the explicit
-//     -prune-orphans pass;
-//   - one failing row is recorded and the pass continues, so a transient
-//     filesystem error does not abort the whole retention run. A row is never
-//     deleted when its file could not be removed, so a retry can finish the job;
+//   - a missing object is not an error: the row is still cleaned up, and an
+//     object the database no longer references is only removed by the explicit
+//     local -prune-orphans pass (the S3 backend has no list/scan in this batch);
+//   - one failing row is recorded and the pass continues, so a transient storage
+//     error does not abort the whole retention run. A row is never deleted when
+//     its object could not be removed, so a retry can finish the job;
 //   - the row DELETE is additionally guarded with NOT EXISTS(...) unless
 //     -include-referenced was passed, so a deployment created between the scan
 //     and the delete keeps its artifact live.
 //
-// The pass is safe against concurrent readers and the worker: a file unlinked
+// The pass is safe against concurrent readers and the worker: an object deleted
 // before a download opens it yields 404, a row deleted before a lookup yields
-// 404, and an open file handle keeps streaming on POSIX. On Windows a file held
-// open by a download cannot be deleted; that row is reported as a failure and
-// retried on the next run. No metric or error message contains the storage root:
-// absolute paths are rendered as "<artifact root>".
+// 404, and an open local file handle keeps streaming on POSIX. On Windows a file
+// held open by a download cannot be deleted; that row is reported as a failure
+// and retried on the next run. No metric or error message contains a host
+// storage root: absolute paths are rendered as "<artifact root>".
 
 const (
 	// DefaultArtifactGCBatch is how many candidates one page reads.
@@ -52,10 +57,13 @@ const (
 	maxArtifactGCErrors = 50
 )
 
-// ArtifactGCOptions configures one retention pass. Root and RetentionDays are
-// required; Batch<=0 uses DefaultArtifactGCBatch; Now<=0 uses time.Now (tests
-// pass a fixed clock to exercise the retention boundary).
+// ArtifactGCOptions configures one retention pass. Store and RetentionDays are
+// required; Root is the local storage root (local backend only) and enables
+// empty-build-directory cleanup and -prune-orphans, while an S3-compatible
+// backend leaves it empty. Batch<=0 uses DefaultArtifactGCBatch; Now<=0 uses
+// time.Now (tests pass a fixed clock to exercise the retention boundary).
 type ArtifactGCOptions struct {
+	Store             artifactStore
 	Root              string
 	RetentionDays     int
 	Batch             int
@@ -108,17 +116,25 @@ func GCArtifacts(ctx context.Context, db *sql.DB, opts ArtifactGCOptions) (Artif
 	if db == nil {
 		return report, errors.New("database is required")
 	}
-	if strings.TrimSpace(opts.Root) == "" {
-		return report, errors.New("artifact storage root is required")
+	if opts.Store == nil {
+		return report, errors.New("artifact storage backend is required")
+	}
+	if strings.TrimSpace(opts.Root) != "" {
+		info, statErr := os.Stat(opts.Root)
+		if statErr != nil || !info.IsDir() {
+			return report, errors.New("artifact storage root must be an existing directory")
+		}
+	}
+	if opts.PruneOrphans && strings.TrimSpace(opts.Root) == "" {
+		return report, errors.New("orphan pruning is only supported by the local artifact backend; with S3-compatible storage use the bucket lifecycle policy or an object inventory")
 	}
 	if opts.RetentionDays < 1 || opts.RetentionDays > 3650 {
 		return report, errors.New("retention days must be between 1 and 3650")
 	}
-	info, statErr := os.Stat(opts.Root)
-	if statErr != nil || !info.IsDir() {
-		return report, errors.New("artifact storage root must be an existing directory")
+	root := ""
+	if strings.TrimSpace(opts.Root) != "" {
+		root = filepath.Clean(opts.Root)
 	}
-	root := filepath.Clean(opts.Root)
 	batch := opts.Batch
 	if batch <= 0 {
 		batch = DefaultArtifactGCBatch
@@ -156,7 +172,7 @@ func GCArtifacts(ctx context.Context, db *sql.DB, opts ArtifactGCOptions) (Artif
 				report.ReferencedSkipped++
 				continue
 			}
-			if err := gcDeleteCandidate(ctx, db, root, candidate, opts.Apply, opts.IncludeReferenced, &report); err != nil {
+			if err := gcDeleteCandidate(ctx, db, opts.Store, candidate, opts.Apply, opts.IncludeReferenced, &report); err != nil {
 				report.recordError(err, root)
 				continue
 			}
@@ -168,7 +184,9 @@ func GCArtifacts(ctx context.Context, db *sql.DB, opts ArtifactGCOptions) (Artif
 			break
 		}
 	}
-	if opts.Apply {
+	// Empty build directories only exist in the local backend; an object store has
+	// no directory to clean up (and no list/scan in this batch).
+	if opts.Apply && root != "" {
 		gcRemoveEmptyBuildDirs(root, touchedBuildDirs)
 	}
 	if opts.PruneOrphans {
@@ -211,48 +229,42 @@ func gcScanPage(ctx context.Context, db *sql.DB, cutoff int64, batch int, afterC
 	return page, rows.Err()
 }
 
-// gcDeleteCandidate removes one old artifact's file and row. The file is removed
-// first (per the documented order) and a row whose file cannot be removed is
-// kept, so the next pass retries instead of leaving an untracked file behind.
-// The row delete repeats the reference check inside the statement unless
-// -include-referenced was passed, closing the scan-to-delete race with a
-// concurrent deployment creation.
-func gcDeleteCandidate(ctx context.Context, db *sql.DB, root string, candidate artifactGCCandidate, apply, includeReferenced bool, report *ArtifactGCReport) error {
-	target := filepath.Join(root, filepath.FromSlash(candidate.storageKey))
-	if err := ensureWithinRoot(root, target); err != nil {
+// gcDeleteCandidate removes one old artifact's object and row through the
+// configured backend. The object is removed first (per the documented order) and
+// a row whose object cannot be removed is kept, so the next pass retries instead
+// of leaving an untracked object behind. The row delete repeats the reference
+// check inside the statement unless -include-referenced was passed, closing the
+// scan-to-delete race with a concurrent deployment creation. A dry run only
+// proves the object exists (Open then Close) and reports the row size, so it
+// never downloads a large object from an object store.
+func gcDeleteCandidate(ctx context.Context, db *sql.DB, store artifactStore, candidate artifactGCCandidate, apply, includeReferenced bool, report *ArtifactGCReport) error {
+	if err := validateArtifactStorageKey(candidate.storageKey); err != nil {
 		return fmt.Errorf("artifact %q: invalid storage key: %w", candidate.id, err)
 	}
-	// Lstat never follows a link: a path swapped for a symlink after the row was
-	// written cannot make the GC delete a file outside the artifact root.
-	fileSize := candidate.size
-	fileExists := false
-	if info, statErr := os.Lstat(target); statErr == nil {
-		if info.IsDir() {
-			return fmt.Errorf("artifact %q: storage key names a directory, refusing to clean it", candidate.id)
-		}
-		fileExists = true
-		fileSize = info.Size()
-	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		return fmt.Errorf("artifact %q: inspect file: %w", candidate.id, statErr)
-	}
 	if !apply {
-		report.Rows++
-		if fileExists {
-			report.Files++
-			report.Bytes += fileSize
-		} else {
+		reader, err := store.Open(ctx, candidate.storageKey)
+		switch {
+		case errors.Is(err, errArtifactNotFound):
+			report.Rows++
 			report.MissingFiles++
+			return nil
+		case err != nil:
+			return fmt.Errorf("artifact %q: inspect object: %w", candidate.id, err)
 		}
+		_ = reader.Close()
+		report.Rows++
+		report.Files++
+		report.Bytes += candidate.size
 		return nil
 	}
-	if fileExists {
-		if err := os.Remove(target); err != nil {
-			return fmt.Errorf("artifact %q: remove file: %w", candidate.id, err)
+	if err := store.Delete(ctx, candidate.storageKey); err != nil {
+		if !errors.Is(err, errArtifactNotFound) {
+			return fmt.Errorf("artifact %q: remove object: %w", candidate.id, err)
 		}
-		report.Files++
-		report.Bytes += fileSize
-	} else {
 		report.MissingFiles++
+	} else {
+		report.Files++
+		report.Bytes += candidate.size
 	}
 	deleteQuery := `DELETE FROM build_artifacts WHERE id=$1`
 	if !includeReferenced {
@@ -268,7 +280,7 @@ func gcDeleteCandidate(ctx context.Context, db *sql.DB, root string, candidate a
 	}
 	if affected == 0 {
 		// A deployment started referencing the artifact after the page scan (or
-		// another process already deleted the row). The file is already gone, so
+		// another process already deleted the row). The object is already gone, so
 		// the live reference now 404s; the documented trade-off is to prefer a
 		// retryable no-op over deleting a row a deployment just linked.
 		report.ConcurrentSkipped++

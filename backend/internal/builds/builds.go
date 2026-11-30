@@ -156,8 +156,11 @@ type Service struct {
 	// interface (primitives only) keeps this package independent of the
 	// credential store, so tests can inject a fake without PostgreSQL.
 	repoCredentials RepoCredentialProvider
-	// Build-artifact storage (batch H3). artifactRoot empty disables collection
-	// and download entirely; the limits always have the documented defaults.
+	// Build-artifact storage (batch H3, backend switch in batch 5). artifactStore
+	// nil disables collection and download entirely; a local store additionally
+	// keeps artifactRoot for path-free failure messages, while the S3 backend has
+	// no host path at all. The limits always have the documented defaults.
+	artifactStore    artifactStore
 	artifactRoot     string
 	artifactMaxBytes int64
 	artifactMaxFiles int
