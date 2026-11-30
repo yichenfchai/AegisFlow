@@ -113,6 +113,14 @@ func run(logger *slog.Logger) error {
 	// holds the worker lease; every replica logs the configured value so a
 	// misconfiguration is visible even on stand-by instances.
 	logger.Info("build workers configured", "workers", cfg.BuildWorkers)
+	// Tenant subdomain routing is opt-in and purely presentational (the browser
+	// derives a workspace identifier from the host name); the base domain is
+	// public and is also served by GET /api/v1/public-config.
+	if cfg.TenantBaseDomain != "" {
+		logger.Info("tenant subdomain routing enabled", "baseDomain", cfg.TenantBaseDomain)
+	} else {
+		logger.Info("tenant subdomain routing disabled (AEGIS_TENANT_BASE_DOMAIN is unset)")
+	}
 	db, err := sql.Open("pgx", cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("invalid PostgreSQL connection configuration")
@@ -340,7 +348,7 @@ func run(logger *slog.Logger) error {
 	// alone would wait out its 10s drain whenever an SSE client is connected.
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx})
+	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, TenantBaseDomain: cfg.TenantBaseDomain, Metrics: monitoring, ShutdownContext: signalCtx})
 	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	if monitoring != nil {
 		mux := http.NewServeMux()

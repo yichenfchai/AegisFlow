@@ -36,7 +36,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -1193,6 +1193,69 @@ func TestDefaultTenantSlugConfig(t *testing.T) {
 			}
 			if c.DefaultTenantSlug != tc.want {
 				t.Fatalf("DefaultTenantSlug = %q, want %q", c.DefaultTenantSlug, tc.want)
+			}
+		})
+	}
+}
+
+// TestTenantBaseDomainConfig pins the AEGIS_TENANT_BASE_DOMAIN contract: unset
+// disables subdomain routing with an empty (null-serving) value, a configured
+// value is trimmed and lowercased, and every value that cannot work as a
+// browser host suffix fails startup instead of leaving tenant hosts unresolved.
+func TestTenantBaseDomainConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		want    string
+		invalid bool
+	}{
+		{"", "", false},
+		{"example.com", "example.com", false},
+		{"Example.COM", "example.com", false},
+		{" example.com ", "example.com", false},
+		{"aegis.example.com", "aegis.example.com", false},
+		{"acme-corp.example.com", "acme-corp.example.com", false},
+		{"x.io", "x.io", false},
+		// A trailing dot, a single label, IP addresses, schemes, ports and paths
+		// cannot be used as the exact ".{domain}" host suffix.
+		{"example.com.", "", true},
+		{"localhost", "", true},
+		{"127.0.0.1", "", true},
+		{"999.1.2.3", "", true},
+		{"::1", "", true},
+		{"https://example.com", "", true},
+		{"http://example.com", "", true},
+		{"example.com:8443", "", true},
+		{"example.com/path", "", true},
+		{"example.com?x=1", "", true},
+		{"example.com#frag", "", true},
+		{"-example.com", "", true},
+		{"example-.com", "", true},
+		{"example..com", "", true},
+		{".example.com", "", true},
+		{"exa mple.com", "", true},
+		{"exa_mple.com", "", true},
+		{"münchen.example", "", true},
+		{strings.Repeat("a", 64) + ".com", "", true},
+		{strings.Repeat(strings.Repeat("a", 63)+".", 4) + "com", "", true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_TENANT_BASE_DOMAIN", tc.value)
+			c, err := Load()
+			if tc.invalid {
+				if err == nil {
+					t.Fatalf("base domain %q accepted", tc.value)
+				}
+				if !strings.Contains(err.Error(), "AEGIS_TENANT_BASE_DOMAIN") {
+					t.Fatalf("error does not name the variable: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("base domain %q rejected: %v", tc.value, err)
+			}
+			if c.TenantBaseDomain != tc.want {
+				t.Fatalf("TenantBaseDomain = %q, want %q", c.TenantBaseDomain, tc.want)
 			}
 		})
 	}

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, httpBlobRequest, httpRequest } from './http'
+import { ApiError, httpBlobRequest, httpRequest, publicConfigAPI } from './http'
 import { FALLBACK_ERROR_TEXT, NETWORK_ERROR_TEXT, TIMEOUT_ERROR_TEXT } from './errors'
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -122,6 +122,20 @@ describe('httpRequest error localization', () => {
     const call = fetchMock.mock.calls[0]
     expect(call?.[0]).toBe('/api/v1/ping')
     expect(new Headers(call?.[1]?.headers).get('Authorization')).toBe('Bearer token-1')
+  })
+})
+
+describe('publicConfigAPI', () => {
+  it('probes the session-less public-config endpoint without a bearer token', async () => {
+    const fetchMock = stubFetch(async () =>
+      jsonResponse(200, { data: { tenantBaseDomain: null }, requestId: 'req-public' }),
+    )
+    await expect(publicConfigAPI.config()).resolves.toEqual({ tenantBaseDomain: null })
+    const call = fetchMock.mock.calls[0]
+    expect(call?.[0]).toBe('/api/v1/public-config')
+    const headers = new Headers(call?.[1]?.headers)
+    expect(headers.get('Authorization')).toBeNull()
+    expect(call?.[1]?.method ?? 'GET').toBe('GET')
   })
 })
 

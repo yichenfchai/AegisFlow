@@ -170,6 +170,12 @@ x-api: &api
     AEGIS_LDAP_AUTO_PROVISION: ${AEGIS_LDAP_AUTO_PROVISION:-}
     AEGIS_LDAP_LABEL: ${AEGIS_LDAP_LABEL:-}
     AEGIS_LDAP_TIMEOUT: ${AEGIS_LDAP_TIMEOUT:-}
+    # Optional tenant subdomain routing (enhancement batch 7, off by default).
+    # The value is public (GET /api/v1/public-config) and must be a plain DNS
+    # base domain such as example.com; subdomain deployments also need wildcard
+    # DNS/TLS and every workspace origin added to AEGIS_ALLOWED_ORIGINS. See
+    # deploy/README.md "租户子域路由".
+    AEGIS_TENANT_BASE_DOMAIN: ${AEGIS_TENANT_BASE_DOMAIN:-}
     AEGIS_ALLOWED_ORIGINS: ${AEGIS_ALLOWED_ORIGINS:-http://localhost:5173}
     AEGIS_COOKIE_SECURE: ${AEGIS_COOKIE_SECURE:-false}
     AEGIS_TRUSTED_PROXIES: 172.30.88.10/32

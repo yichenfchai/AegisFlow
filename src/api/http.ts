@@ -170,6 +170,19 @@ export const authAPI = {
 }
 
 /**
+ * 公共配置探针（增强批次 7，无会话）：登录页在登录前据此解析租户子域。
+ * 响应只包含 tenantBaseDomain；未配置 `AEGIS_TENANT_BASE_DOMAIN` 时为 null，
+ * 租户列表、来源白名单与其他部署配置一律不下发。
+ */
+export interface PublicConfig {
+  tenantBaseDomain: string | null
+}
+
+export const publicConfigAPI = {
+  config: () => httpRequest<PublicConfig>('/public-config'),
+}
+
+/**
  * OIDC 单点登录可用性探针（公开、GET）。未配置时后端返回
  * `{enabled:false,label:''}`，不会泄露 issuer/client id；登录页据此决定是否
  * 渲染 SSO 入口，未启用时页面保持纯密码登录，不显示任何 SSO 占位。

@@ -4,6 +4,12 @@ import { errorMessage, useSession } from '@/stores/session'
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
+import {
+  SWITCH_WORKSPACE_CONFIRM_BUTTON,
+  SWITCH_WORKSPACE_CONFIRM_TEXT,
+  SWITCH_WORKSPACE_TITLE,
+  runWorkspaceSwitch,
+} from '@/features/auth/workspaceSwitch'
 
 const ROLE_TEXT: Record<string, string> = { admin: '管理员', member: '成员', viewer: '只读用户' }
 
@@ -13,8 +19,11 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
   const queryClient = useQueryClient()
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState<string | null>(null)
+  // 失败重试按钮需要知道刚才失败的是普通退出还是切换工作空间。
+  const [retryAction, setRetryAction] = useState<'logout' | 'switch'>('logout')
   const [menuOpen, setMenuOpen] = useState(false)
   const [confirmingLogout, setConfirmingLogout] = useState(false)
+  const [confirmingSwitch, setConfirmingSwitch] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -33,15 +42,41 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
     }
   }, [menuOpen])
 
+  const clearClientState = () => {
+    void queryClient.cancelQueries()
+    queryClient.clear()
+  }
+
   const handleLogout = async () => {
     if (loggingOut) return
     setLoggingOut(true)
     setLogoutError(null)
+    setRetryAction('logout')
     try {
       await logout()
-      void queryClient.cancelQueries()
-      queryClient.clear()
+      clearClientState()
       nav('/login', { replace: true })
+    } catch (cause) {
+      setLogoutError(errorMessage(cause))
+    } finally {
+      setLoggingOut(false)
+    }
+  }
+
+  // 切换工作空间 = 既有登出（撤销服务端会话、清 Cookie、清本地状态）+ 跳转登录页
+  // 并预填当前工作空间。服务端没有跨租户会话切换语义，因此不自动登录。
+  const handleWorkspaceSwitch = async () => {
+    if (loggingOut) return
+    setLoggingOut(true)
+    setLogoutError(null)
+    setRetryAction('switch')
+    try {
+      await runWorkspaceSwitch({
+        tenantSlug: user?.tenant.slug ?? '',
+        logout,
+        clearClientState,
+        navigate: (to) => nav(to, { replace: true }),
+      })
     } catch (cause) {
       setLogoutError(errorMessage(cause))
     } finally {
@@ -57,6 +92,18 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
   const confirmLogout = () => {
     setConfirmingLogout(false)
     void handleLogout()
+  }
+  const requestSwitch = () => {
+    setMenuOpen(false)
+    setLogoutError(null)
+    setConfirmingSwitch(true)
+  }
+  const confirmSwitch = () => {
+    setConfirmingSwitch(false)
+    void handleWorkspaceSwitch()
+  }
+  const retryFailedAction = () => {
+    void (retryAction === 'switch' ? handleWorkspaceSwitch() : handleLogout())
   }
 
   return (
@@ -83,9 +130,9 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
 
       {logoutError && (
         <div role="alert" className="absolute top-14 right-space-lg max-w-lg rounded border border-error/40 bg-surface p-space-lg text-body-sm text-error shadow-lg">
-          <p>退出失败：{logoutError}。会话已保留，请重试。</p>
-          <button type="button" disabled={loggingOut} onClick={() => void handleLogout()} className="mt-space-sm underline disabled:opacity-50">
-            {loggingOut ? '正在退出...' : '重试退出'}
+          <p>{retryAction === 'switch' ? '切换失败' : '退出失败'}：{logoutError}。会话已保留，请重试。</p>
+          <button type="button" disabled={loggingOut} onClick={retryFailedAction} className="mt-space-sm underline disabled:opacity-50">
+            {loggingOut ? '正在退出...' : retryAction === 'switch' ? '重试切换' : '重试退出'}
           </button>
         </div>
       )}
@@ -150,6 +197,20 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
                 平台控制台
               </Link>
             )}
+            {user?.tenant && (
+              // 切换工作空间：确认后调用既有登出（撤销会话）并跳转登录页预填当前
+              // 工作空间；用户再用目标工作空间的账号重新登录，绝不自动登录/保留旧会话。
+              <button
+                type="button"
+                role="menuitem"
+                onClick={requestSwitch}
+                disabled={loggingOut}
+                className="w-full flex items-center gap-space-sm px-space-md py-space-sm rounded text-body-sm text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface disabled:opacity-50"
+              >
+                <Icon name="alt_route" size={14} />
+                切换工作空间
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -172,6 +233,15 @@ export function TopBar({ onOpenPalette }: { onOpenPalette?: () => void }) {
         onCancel={() => setConfirmingLogout(false)}
       >
         退出后当前浏览器的会话将被撤销，需要重新登录。
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirmingSwitch}
+        title={SWITCH_WORKSPACE_TITLE}
+        confirmText={SWITCH_WORKSPACE_CONFIRM_BUTTON}
+        onConfirm={confirmSwitch}
+        onCancel={() => setConfirmingSwitch(false)}
+      >
+        {SWITCH_WORKSPACE_CONFIRM_TEXT}
       </ConfirmDialog>
     </>
   )

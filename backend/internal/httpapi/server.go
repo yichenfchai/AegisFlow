@@ -100,6 +100,11 @@ type Server struct {
 	// those always take the tenant from the authenticated actor.
 	defaultTenantID string
 	metrics         *metrics.Registry
+	// tenantBaseDomain is the optional public DNS base domain used for tenant
+	// subdomain routing (AEGIS_TENANT_BASE_DOMAIN). Empty (the default) keeps
+	// the public configuration probe reporting null. The value is public by
+	// design; no other deployment setting is exposed next to it.
+	tenantBaseDomain string
 	// shutdownCtx is never nil: New substitutes context.Background() when the
 	// embedder does not pass one, so streaming selects can always wait on it.
 	shutdownCtx context.Context
@@ -182,6 +187,12 @@ type Options struct {
 	// Metrics, when set, records request counters and latency histograms keyed
 	// by the matched route template. Nil disables recording.
 	Metrics *metrics.Registry
+	// TenantBaseDomain is the optional DNS base domain used by the browser to
+	// derive a workspace from the host name (AEGIS_TENANT_BASE_DOMAIN, for
+	// example example.com). Empty (the default) disables subdomain prefill:
+	// GET /api/v1/public-config then reports tenantBaseDomain: null. The value
+	// is normalized by the config layer before it reaches this package.
+	TenantBaseDomain string
 	// ShutdownContext ends long-lived streams like build-event SSE when the
 	// process starts draining. Nil keeps the previous behavior (streams only
 	// end with the client or the server-side lifetime cap), which is what
@@ -211,6 +222,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		reviewWebhookSecret: append([]byte(nil), opts.ReviewWebhookSecret...),
 		ingestWebhookSecret: append([]byte(nil), opts.IngestWebhookSecret...),
 		defaultTenantID:     defaultTenantID,
+		tenantBaseDomain:    opts.TenantBaseDomain,
 		metrics:             opts.Metrics, shutdownCtx: shutdownCtx}
 	for _, o := range origins {
 		s.origins[o] = true
@@ -234,6 +246,11 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		s.respond(c, 200, gin.H{"status": "ready"})
 	})
 	api := router.Group("/api/v1")
+	// Public deployment probe: a session-less GET the login page calls before
+	// any account exists. It deliberately exposes only the tenant base domain
+	// used for subdomain routing (null when the feature is unconfigured); no
+	// tenant list, origin or other deployment setting is returned.
+	api.GET("/public-config", s.publicConfig)
 	authRoutes := api.Group("/auth")
 	authRoutes.POST("/login", s.login)
 	authRoutes.POST("/refresh", s.refresh)

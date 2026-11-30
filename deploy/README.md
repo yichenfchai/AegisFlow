@@ -34,6 +34,22 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 - **证书**：可用 ACME webroot（样例保留了 `/.well-known/acme-challenge/`），续期后 `nginx -s reload`。证书私钥与 `AEGIS_JWT_SECRET` 一样属于需要备份的机密。
 - **数据库与 Redis**：样例 compose 中 `sslmode=disable` 且 Redis 无密码，仅适用于隔离本地网络。生产必须启用 PostgreSQL TLS、Redis 认证/TLS 与网络隔离；应用侧只改连接 URL，不改代码。
 
+## 租户子域路由（增强批次 7，可选）
+
+可选能力：让每个工作空间使用独立 host（`https://acme.example.com`），登录页据此**预填**工作空间标识。它只影响浏览器端的登录预填与提示，**不改变鉴权、租户隔离、Cookie 与 Origin 约定**：服务端仍不按 Host 解析租户，登录请求照常携带 `tenantSlug`，跨租户会话不存在。未配置 `AEGIS_TENANT_BASE_DOMAIN` 时功能完全关闭，行为与升级前一致。
+
+- **配置**：`AEGIS_TENANT_BASE_DOMAIN`（可选）必须是**普通 DNS 域名**——至少两段、小写化、每段 1–63 个 ASCII 字母/数字/中间短横线、总长 ≤253 字节，且不得包含 scheme、端口、路径、查询串、末尾点或 IP 地址（非法值启动失败，日志与错误不回显其他配置）。设置后 `GET /api/v1/public-config` 返回 `{"tenantBaseDomain":"example.com"}`，未设置返回 `null`；该端点无会话、只暴露这一个字段、响应 `Cache-Control: no-store`，不泄露租户列表或其他部署配置。
+- **浏览器语义**：只有 `https://<slug>.example.com` 的**最左单标签**会被当作工作空间，且必须是合法租户 slug（1–32 个小写字母/数字/中间短横线）。`example.com`（base 本身）、`www.example.com`、`a.b.example.com`（多级子域）、带端口/非法字符的 host 一律**不预填**，宁可让用户手填也不猜测。子域来源的工作空间输入框为**只读**并提示「当前工作空间由访问子域确定」；用户要换工作空间必须走用户菜单「切换工作空间」——确认后先调用既有登出撤销会话，再回到登录页并预填当前工作空间，由用户重新登录（不自动登录、不保留旧会话）。`?tenant=<slug>`（含切换入口）优先于子域且可编辑。
+- **DNS 与证书**：为 `example.com` 与 `*.example.com` 配置 A/AAAA（或 CNAME）记录指向入口；TLS 使用同时覆盖 `example.com` 与 `*.example.com` 的证书（通配符只匹配一级，与浏览器侧「只认最左单标签」一致）。只签 base 域名会让所有租户 host TLS 失败；通配证书的私钥与 `AEGIS_JWT_SECRET` 一样属于需要备份的机密。样例见 [nginx-tenant-subdomain.example.conf](nginx-tenant-subdomain.example.conf)（通配 `server_name`、wildcard 证书占位、SSE/健康检查/SPA fallback 与既有 TLS 样例一致）。
+- **Cookie 与工作空间隔离**：refresh Cookie 仍是 host-only（无 `Domain` 属性、`Path=/api/v1/auth`、`SameSite=Strict`），因此一个工作空间 host 的会话**不会**自动带到另一个租户 host；用户在每个 host 需要单独登录。这正是「切换工作空间 = 登出 + 重新登录」的语义基础，不要为了「无感切换」给 Cookie 加 `Domain=.example.com`（那会让所有租户 host 共享同一 Cookie，扩大凭证面）。
+- **Origin 白名单（必须显式列出，不能放宽）**：既有安全约定要求 `AEGIS_ALLOWED_ORIGINS` 与浏览器实际 Origin **逐字符精确匹配**，没有通配符；浏览器对同源 POST 也会发送 `Origin`，因此每个实际使用的租户 host 都必须列入，例如：
+  ```text
+  AEGIS_ALLOWED_ORIGINS=https://example.com,https://acme.example.com,https://globex.example.com
+  ```
+  代理必须原样透传 `Origin`/`Sec-Fetch-Site`（样例只覆盖 `X-Forwarded-For`），**不要**用 `proxy_set_header Origin ...` 改写或用通配符放宽校验。平台控制台动态新建的租户不会自动加入该列表：新增 host 后必须更新 `AEGIS_ALLOWED_ORIGINS` 并滚动重启所有副本，否则该 host 的登录 POST 会被 403 `origin_denied`。若租户集合无法预先枚举（频繁动态开通），建议不使用子域路由，继续用单一 base 域名 + `?tenant=` 预填/深链（功能未配置时行为完全不变）。
+- **反向代理**：子域与 base 域共用同一入口与同一批 API 副本；保留 `/api` 代理、SSE 专用 location、`/healthz`/`/readyz` 与 SPA `try_files` fallback；`proxy_set_header Host $host` 只是把 Host 原样转发（应用不据此选租户），不要把它改写成单一固定域名。`/api/v1/public-config` 不需要额外代理规则，也不要在代理层缓存它。
+- **验证与边界**：本批单测覆盖 base domain 校验、子域解析（正常/www/多级/端口/非法 slug/未配置）、登录页预填与切换入口参数、切换动作顺序与失败保留会话、public-config 响应形状与缓存头、OpenAPI 双向契约；E2E 覆盖「用户菜单 → 切换工作空间 → 确认 → 登录页预填/提示/密码为空 → 旧会话失效与受保护页重定向」。**未在真实 DNS/证书环境验证**：通配 DNS、通配证书签发与自动续期、真实浏览器在子域的 Cookie/Origin 行为、多副本 TLS 入口；未做每租户品牌、租户配额、按子域自动开通租户、深于一级的子域（如 `eu.acme.example.com`）语义。上线前需在预发环境用真实通配证书跑一遍登录、刷新与退出流程。
+
 ## 出站 TLS 与私有 CA
 
 批次 G3 增加**统一的出站 TLS 配置**：服务作为客户端发起的全部 TLS 连接共用一份在启动时构建、之后只读的配置——部署目标探测与部署请求、审批/审查 Webhook、OIDC discovery/JWKS/token、LDAP LDAPS/StartTLS。入站 HTTPS 仍由入口代理终止（见上节），本配置不改变服务端 TLS；构建 `git clone` 由 git 二进制自身的配置决定，也不在本范围。
@@ -607,7 +623,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 后端真实集成：在 `backend` 目录设置 AEGIS_TEST_DATABASE_URL 与 AEGIS_TEST_REDIS_URL 后运行 `go test ./...`（仓库根目录没有 `go.mod`），测试使用随机隔离 schema 和 Redis namespace。测试数据库角色需要 CREATE SCHEMA 与 DROP SCHEMA 权限，不使用生产数据库。
 
-浏览器 E2E：设置 AEGIS_E2E_DATABASE_URL 指向专用可丢弃数据库、AEGIS_E2E_REDIS_URL 指向测试 Redis，再 npm run test:e2e。E2E 会初始化管理员和创建用户，不要指向生产；8080/5173 须空闲。本地重复运行需要空库时，先执行 `pwsh scripts/reset-e2e-db.ps1`（默认读取 `AEGIS_E2E_DATABASE_URL`，删除并重建该一次性库；`-WhatIf` 只打印将执行的 SQL）；CI 的 e2e 任务每次使用全新的 PostgreSQL 服务容器，无需重置。**批次 C 起默认套件不依赖重置**：项目/用户/部署目标等分页列表用唯一名称/ID 定位（`tests/e2e/projectHelpers.ts`），用户名与项目名带 `Date.now()` 后缀；不重置数据库连续运行两遍（第二遍数据累积）默认 36 例仍应全绿，这是本地复跑的推荐验收方式（`zz-` 文件名不再表示执行顺序依赖）。多实例集成测试额外启动两个真实 httptest HTTP server、独立数据库池及 Redis clients，验证会话互通、刷新/退出撤销及共享限额。
+浏览器 E2E：设置 AEGIS_E2E_DATABASE_URL 指向专用可丢弃数据库、AEGIS_E2E_REDIS_URL 指向测试 Redis，再 npm run test:e2e。E2E 会初始化管理员和创建用户，不要指向生产；8080/5173 须空闲。本地重复运行需要空库时，先执行 `pwsh scripts/reset-e2e-db.ps1`（默认读取 `AEGIS_E2E_DATABASE_URL`，删除并重建该一次性库；`-WhatIf` 只打印将执行的 SQL）；CI 的 e2e 任务每次使用全新的 PostgreSQL 服务容器，无需重置。**批次 C 起默认套件不依赖重置**：项目/用户/部署目标等分页列表用唯一名称/ID 定位（`tests/e2e/projectHelpers.ts`），用户名与项目名带 `Date.now()` 后缀；不重置数据库连续运行两遍（第二遍数据累积）默认 37 例仍应全绿，这是本地复跑的推荐验收方式（`zz-` 文件名不再表示执行顺序依赖）。多实例集成测试额外启动两个真实 httptest HTTP server、独立数据库池及 Redis clients，验证会话互通、刷新/退出撤销及共享限额。
 
 部署配置的 CI 检查：`infra` 任务执行 `docker build -t aegisflow-api:ci ./backend`，在占位 `AEGIS_POSTGRES_PASSWORD`/`AEGIS_JWT_SECRET`（只用于 compose 插值，不会启动服务）下运行 `docker compose config -q`，并用本样例同款 `nginx:1.28-alpine` 镜像对网关配置运行 `nginx -t`。nginx 在加载配置时解析 upstream 主机名，因此该检查用 `--add-host api1:127.0.0.1 --add-host api2:127.0.0.1` 满足解析、只校验语法与指令，不启动整套双副本样例；本机没有 Docker 守护进程时以 CI 结果为准。
 
