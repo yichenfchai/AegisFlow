@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -547,6 +548,13 @@ func (s *Service) collectBuildArtifacts(ctx context.Context, build *Build, root 
 	return files, nil
 }
 
+// artifactEndpointPattern matches one absolute http(s) URL in a storage-backend
+// error. SDK transport failures include the full request URL (endpoint, bucket
+// and object key), and build logs are readable by every project viewer, so the
+// log boundary replaces the URL with a fixed placeholder instead of exposing the
+// deployment's object-storage topology.
+var artifactEndpointPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
 // artifactCollectionFailureText renders a collection failure for the build log
 // without host absolute paths. Build logs are readable by everyone who can see
 // the project (including viewers), so the server's artifact root and the
@@ -554,7 +562,9 @@ func (s *Service) collectBuildArtifacts(ctx context.Context, build *Build, root 
 // artifact path and the operating-system reason stay available for
 // troubleshooting. The substitution happens at the log boundary on purpose: any
 // future error wrapping that mentions a path is covered without changing the
-// low-level error values other callers (and tests) inspect.
+// low-level error values other callers (and tests) inspect. S3 SDK errors are
+// covered too: their transport errors embed the request URL
+// (endpoint/bucket/object key), which is replaced by "<artifact endpoint>".
 func artifactCollectionFailureText(err error, artifactRoot, workDir string) string {
 	message := err.Error()
 	for _, item := range []struct{ root, placeholder string }{
@@ -572,5 +582,5 @@ func artifactCollectionFailureText(err error, artifactRoot, workDir string) stri
 			message = strings.ReplaceAll(message, absolute, item.placeholder)
 		}
 	}
-	return message
+	return artifactEndpointPattern.ReplaceAllString(message, "<artifact endpoint>")
 }

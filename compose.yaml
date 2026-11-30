@@ -330,8 +330,11 @@ volumes:
 # volumes:
 #   minio-data:
 #
-# Then: AEGIS_ARTIFACT_S3_ACCESS_KEY=... AEGIS_ARTIFACT_S3_SECRET_KEY=... \
-#   docker compose -f compose.yaml -f deploy/docker-compose.s3.override.yaml up --build -d
+# To apply: save the commented services/volumes block above as an override file
+# (for example deploy/docker-compose.s3.override.yaml; an override file contains
+# only the services/volumes keys it adds or changes), then run:
+#   AEGIS_ARTIFACT_S3_ACCESS_KEY=... AEGIS_ARTIFACT_S3_SECRET_KEY=... \
+#     docker compose -f compose.yaml -f deploy/docker-compose.s3.override.yaml up --build -d
 #
 # ---------------------------------------------------------------------------
 # Optional container sandbox (NOT enabled by default)

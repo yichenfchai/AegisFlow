@@ -188,16 +188,24 @@ func (l *localArtifactStore) Put(_ context.Context, key string, r io.Reader, siz
 		return fmt.Errorf("create artifact directory: %w", err)
 	}
 	if err = os.Chmod(directory, 0o700); err != nil {
+		_ = os.Remove(directory)
 		return fmt.Errorf("secure artifact directory: %w", err)
 	}
 	temp, err := os.CreateTemp(directory, artifactTempPrefix)
 	if err != nil {
+		_ = os.Remove(directory)
 		return fmt.Errorf("create artifact file: %w", err)
 	}
 	tempName := temp.Name()
+	// discard removes the partial file and then the build directory when it is
+	// still empty. The directory is created by this Put, so a failure on the
+	// first object of a build (disk full, size change) must not leave an empty
+	// build directory behind; os.Remove refuses a non-empty directory, so an
+	// existing build with other objects is never touched.
 	discard := func() {
 		_ = temp.Close()
 		_ = os.Remove(tempName)
+		_ = os.Remove(directory)
 	}
 	if err = temp.Chmod(0o600); err != nil {
 		discard()
@@ -220,11 +228,11 @@ func (l *localArtifactStore) Put(_ context.Context, key string, r io.Reader, siz
 		return fmt.Errorf("sync artifact: %w", err)
 	}
 	if err = temp.Close(); err != nil {
-		_ = os.Remove(tempName)
+		discard()
 		return fmt.Errorf("close artifact: %w", err)
 	}
 	if err = os.Rename(tempName, target); err != nil {
-		_ = os.Remove(tempName)
+		discard()
 		return fmt.Errorf("store artifact: %w", err)
 	}
 	return nil

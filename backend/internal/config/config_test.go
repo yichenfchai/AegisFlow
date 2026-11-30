@@ -420,25 +420,40 @@ func TestArtifactS3Config(t *testing.T) {
 	if c, err = Load(); err != nil || c.ArtifactStorage != ArtifactStorageLocal {
 		t.Fatalf("explicit local backend = %q err=%v", c.ArtifactStorage, err)
 	}
-	// Only the two documented modes are accepted.
-	for _, mode := range []string{"s4", "S3", "minio", " s3 "} {
+	// Only the two documented modes are accepted. The parser trims surrounding
+	// whitespace first (see the " s3 " / " local " cases below), so an invalid
+	// mode must fail with the mode error itself, not with a missing-required
+	// variable error that would mask a regression in the mode parser.
+	for _, mode := range []string{"s4", "S3", "minio", " s4 "} {
 		setup(t)
 		t.Setenv("AEGIS_ARTIFACT_STORAGE", mode)
-		if _, err = Load(); err == nil {
-			t.Fatalf("storage mode %q accepted", mode)
+		if _, err = Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_STORAGE must be local or s3") {
+			t.Fatalf("storage mode %q error = %v", mode, err)
 		}
 	}
+	// Surrounding whitespace is trimmed before matching, so " local " selects
+	// the local backend.
+	t.Run("local mode whitespace", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_STORAGE", " local ")
+		c, err := Load()
+		if err != nil || c.ArtifactStorage != ArtifactStorageLocal || c.ArtifactsEnabled() {
+			t.Fatalf("trimmed local backend = %q enabled=%v err=%v", c.ArtifactStorage, c.ArtifactsEnabled(), err)
+		}
+	})
 	// A complete s3 configuration needs no local directory, enables the feature
-	// and applies the documented defaults.
+	// and applies the documented defaults. " s3 " (trimmed) selects s3 for real,
+	// which is the case the previous invalid-mode list accidentally asserted.
 	t.Run("s3 complete", func(t *testing.T) {
 		setup(t)
 		setS3ArtifactEnv(t)
+		t.Setenv("AEGIS_ARTIFACT_STORAGE", " s3 ")
 		c, err := Load()
 		if err != nil {
 			t.Fatalf("complete s3 config rejected: %v", err)
 		}
-		if !c.ArtifactsEnabled() || c.ArtifactDir != "" {
-			t.Fatalf("s3 feature state = enabled %v dir %q", c.ArtifactsEnabled(), c.ArtifactDir)
+		if c.ArtifactStorage != ArtifactStorageS3 || !c.ArtifactsEnabled() || c.ArtifactDir != "" {
+			t.Fatalf("s3 feature state = backend %q enabled %v dir %q", c.ArtifactStorage, c.ArtifactsEnabled(), c.ArtifactDir)
 		}
 		want := ArtifactS3{
 			Endpoint:  "https://minio.example.com:9000",

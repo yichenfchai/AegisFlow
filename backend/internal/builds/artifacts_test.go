@@ -702,6 +702,53 @@ func TestWorkerArtifactCollectionErrorHidesHostPaths(t *testing.T) {
 	}
 }
 
+// TestArtifactCollectionFailureTextRedactsEndpointURLs covers the S3 backend: a
+// transport error from the SDK embeds the full request URL (endpoint, bucket and
+// object key), and build logs are readable by every project viewer, so the log
+// boundary replaces the URL with a fixed placeholder while the relative artifact
+// path and the operative reason stay available.
+func TestArtifactCollectionFailureTextRedactsEndpointURLs(t *testing.T) {
+	err := errors.New(`store artifact "dist/app.bin": operation error S3: PutObject, failed to send request: Put "https://minio.internal:9000/aegis-artifacts/build-1/0001-app.bin?x-id=PutObject": dial tcp 10.0.0.5:9000: connect: connection refused`)
+	got := artifactCollectionFailureText(err, "", "")
+	for _, forbidden := range []string{"minio.internal", "aegis-artifacts", "x-id=PutObject", "build-1/0001-app.bin"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("artifact failure text leaked %q: %s", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "<artifact endpoint>") || !strings.Contains(got, "dist/app.bin") || !strings.Contains(got, "connection refused") {
+		t.Fatalf("artifact failure text = %q", got)
+	}
+}
+
+// TestLocalArtifactStoreRemovesEmptyBuildDirOnFirstPutFailure covers the local
+// backend's failure path: when the first object of a build fails to store, the
+// build directory created by that Put must not be left behind (discardStoredArtifacts
+// has no key to remove yet). A directory that already holds stored objects is
+// never removed by the cleanup.
+func TestLocalArtifactStoreRemovesEmptyBuildDirOnFirstPutFailure(t *testing.T) {
+	root := t.TempDir()
+	store := newLocalArtifactStore(root)
+
+	// A source longer than the declared size makes Put fail after the temp write.
+	if err := store.Put(context.Background(), "build-1/0001-a.bin", strings.NewReader("too long"), 3); err == nil {
+		t.Fatal("Put accepted a size mismatch")
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "build-1")); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed first Put left the empty build directory behind: %v", statErr)
+	}
+
+	// A later failure must keep the directory when it still has an object.
+	if err := store.Put(context.Background(), "build-2/0001-a.bin", strings.NewReader("abc"), 3); err != nil {
+		t.Fatalf("store first object: %v", err)
+	}
+	if err := store.Put(context.Background(), "build-2/0002-b.bin", strings.NewReader("abcd"), 3); err == nil {
+		t.Fatal("Put accepted a size mismatch")
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "build-2", "0001-a.bin")); statErr != nil {
+		t.Fatalf("failed later Put removed a stored object or its directory: %v", statErr)
+	}
+}
+
 // TestDisplayArtifactNameReplacesControlsAndFormatCharacters proves the API-facing
 // artifact name cannot carry control characters or Unicode format/bidirectional
 // characters, which would let a hostile file name reorder visually in a client
