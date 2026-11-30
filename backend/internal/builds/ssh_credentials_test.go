@@ -293,7 +293,7 @@ func fileMode(path string) string {
 	if err != nil {
 		return ""
 	}
-	return info.Mode().Perm().String()
+	return info.Mode().String()
 }
 `
 
