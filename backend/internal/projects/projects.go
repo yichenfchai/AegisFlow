@@ -387,16 +387,18 @@ func requireActiveProject(ctx context.Context, tx *sql.Tx, projectID, tenantID s
 }
 
 // Source locations serve different deployment scenarios: http/https git URLs
-// for hosted repositories, absolute local paths for single-node checkout
-// deployments. Plain http is accepted for a git server on a trusted local
-// network (and for local smart-HTTP test servers); production repositories
-// should use https, especially when they carry a repository credential. The
-// branch keeps a light git-ref shape check; full ref validation happens where
-// refs are actually used (builds).
+// for hosted repositories, ssh:// and scp-like git@ URLs for SSH deploy-key
+// repositories, absolute local paths for single-node checkout deployments.
+// Plain http is accepted for a git server on a trusted local network (and for
+// local smart-HTTP test servers); production repositories should use https,
+// especially when they carry a repository credential. The branch keeps a light
+// git-ref shape check; full ref validation happens where refs are actually used
+// (builds).
 var (
 	repoURLPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`^https://[^\s]+$`),
 		regexp.MustCompile(`^http://[^\s]+$`),
+		regexp.MustCompile(`^ssh://[^\s]+$`),
 		regexp.MustCompile(`^git@[A-Za-z0-9._-]+:[^\s]+$`),
 		regexp.MustCompile(`^file:///[^\s]*$`),
 		regexp.MustCompile(`^/[^\s]*$`),
@@ -432,34 +434,54 @@ func validateRepoURL(repoURL string) error {
 	if repoURL == "" {
 		return nil
 	}
-	// http(s) URLs must never embed a username or password: the API and every
+	// http(s) and ssh:// URLs must never embed a password: the API and every
 	// project/build response echo repoUrl, so inline credentials would leak to
-	// viewers and end up in the build snapshot. Private repositories carry a
-	// token through the encrypted credential store instead.
+	// viewers and end up in the build snapshot. An SSH login name (git@) is
+	// transport syntax, not a credential; a password is not allowed. Private
+	// repositories carry a token or deploy key through the encrypted credential
+	// store instead.
 	if RepoURLHasInlineCredentials(repoURL) {
 		return fmt.Errorf("%w: repoUrl must not embed a username or password; remove the inline credentials and save a repository credential instead", ErrValidation)
+	}
+	// An ssh:// URL must include a host; the light pattern below only rejects
+	// whitespace and non-URL schemes, and a malformed SSH URL would otherwise
+	// reach the clone worker.
+	if strings.HasPrefix(repoURL, "ssh://") {
+		parsed, err := url.Parse(repoURL)
+		if err != nil || parsed.Hostname() == "" {
+			return fmt.Errorf("%w: repoUrl must be an ssh:// URL with a host (for example ssh://git@github.com/example/repo.git)", ErrValidation)
+		}
 	}
 	for _, pattern := range repoURLPatterns {
 		if pattern.MatchString(repoURL) {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: repoUrl must be an http(s):// or git@ URL, a file:/// URL, or an absolute local path", ErrValidation)
+	return fmt.Errorf("%w: repoUrl must be an http(s)://, ssh:// or git@ URL, a file:/// URL, or an absolute local path", ErrValidation)
 }
 
-// RepoURLHasInlineCredentials reports whether an http(s) repository URL carries
-// a userinfo component (a username and/or password before the host). The check
-// is exported for the build trigger: projects saved before this validation
-// existed may still hold an inline-credential URL, and the trigger must reject
-// them explicitly instead of relying on the clone-time failure.
+// RepoURLHasInlineCredentials reports whether a repository URL carries an inline
+// credential. For http(s) URLs any userinfo component (username and/or password
+// before the host) counts. For ssh:// URLs the login name is legitimate
+// transport syntax and only a password counts. The check is exported for the
+// build trigger: projects saved before this validation existed may still hold an
+// inline-credential URL, and the trigger must reject them explicitly instead of
+// relying on the clone-time failure.
 func RepoURLHasInlineCredentials(repoURL string) bool {
 	value := strings.TrimSpace(repoURL)
-	if !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") {
+	if !strings.HasPrefix(value, "http://") && !strings.HasPrefix(value, "https://") && !strings.HasPrefix(value, "ssh://") {
 		return false
 	}
 	parsed, err := url.Parse(value)
 	if err != nil {
 		return false
+	}
+	if parsed.Scheme == "ssh" {
+		if parsed.User == nil {
+			return false
+		}
+		_, hasPassword := parsed.User.Password()
+		return hasPassword
 	}
 	return parsed.User != nil
 }

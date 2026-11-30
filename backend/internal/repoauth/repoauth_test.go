@@ -2,12 +2,18 @@ package repoauth
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/dbmigrate"
@@ -47,6 +53,43 @@ func createProject(t *testing.T, registry *projects.Service, actor auth.Actor, n
 	return project
 }
 
+// testSSHMaterial generates one unencrypted Ed25519 OpenSSH private key and a
+// known_hosts line pinning its public part. Values are generated per test so no
+// real key material is ever committed to the repository.
+func testSSHMaterial(t *testing.T) (privateKey, knownHosts string) {
+	t.Helper()
+	publicKey, privateKeyValue, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(privateKeyValue, "aegis-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey = string(pem.EncodeToMemory(block))
+	sshPublic, err := ssh.NewPublicKey(publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	knownHosts = "[git.example.com]:2222 " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPublic))) + "\n"
+	return privateKey, knownHosts
+}
+
+// encryptedTestPrivateKey generates a passphrase-protected OpenSSH key, the
+// documented rejected shape.
+func encryptedTestPrivateKey(t *testing.T) string {
+	t.Helper()
+	_, privateKeyValue, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(privateKeyValue, "aegis-test", []byte("correct horse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(block))
+}
+
 // createAccount inserts the auth account a project membership refers to.
 func createAccount(t *testing.T, db *sql.DB, actor auth.Actor) {
 	t.Helper()
@@ -83,7 +126,7 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 	ctx := context.Background()
 	project := createProject(t, registry, testActor, "credential-project", "https://git.example.com/team/app.git")
 
-	metadata, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "deploy-bot", testToken)
+	metadata, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Username: "deploy-bot", Token: testToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,14 +134,14 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 		metadata.UpdatedBy != testActor.ID || metadata.UpdatedByUsername != testActor.Username || metadata.UpdatedAt == 0 {
 		t.Fatalf("metadata = %+v", metadata)
 	}
-	// The token must not be part of any JSON view of the metadata. ("https_token"
-	// legitimately contains the word token, so only the value and a token field
-	// name are checked.)
+	// The token and every write-only SSH field must not be part of any JSON view
+	// of the metadata. ("https_token" legitimately contains the word token, so
+	// only the value and a token field name are checked.)
 	encoded, err := json.Marshal(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{testToken, `"ciphertext"`, `"token":`} {
+	for _, forbidden := range []string{testToken, `"ciphertext"`, `"token":`, `"privateKey"`, `"knownHosts"`, `"private_key"`} {
 		if strings.Contains(string(encoded), forbidden) {
 			t.Fatalf("metadata JSON leaked %q: %s", forbidden, encoded)
 		}
@@ -116,7 +159,8 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if credential.Kind != KindHTTPSToken || credential.Username != "deploy-bot" || credential.Token != testToken || credential.RepoURL != "https://git.example.com/team/app.git" {
+	if credential.Kind != KindHTTPSToken || credential.Username != "deploy-bot" || credential.Token != testToken ||
+		credential.RepoURL != "https://git.example.com/team/app.git" || credential.PrivateKey != "" || credential.KnownHosts != "" {
 		t.Fatalf("credential = %+v", credential)
 	}
 
@@ -158,7 +202,7 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 
 	// A replace rewrites the ciphertext and bumps key_version; both audits exist.
 	const replacement = "replacement-token-value"
-	if _, err = service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", replacement); err != nil {
+	if _, err = service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: replacement}); err != nil {
 		t.Fatal(err)
 	}
 	var replaced []byte
@@ -185,11 +229,201 @@ func TestSetGetForBuildAndAudit(t *testing.T) {
 	}
 }
 
+// TestSSHKeySetGetForBuildAndAudit is the batch-4 acceptance path for an SSH
+// deploy-key credential: the key and known_hosts are sealed at rest, the
+// metadata response has no key material, ForBuild returns the plaintext for the
+// worker, and the audit detail contains only the project id and kind.
+func TestSSHKeySetGetForBuildAndAudit(t *testing.T) {
+	service, registry, db := testService(t)
+	ctx := context.Background()
+	privateKey, knownHosts := testSSHMaterial(t)
+	project := createProject(t, registry, testActor, "ssh-credential-project", "ssh://git@git.example.com:2222/team/app.git")
+
+	metadata, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !metadata.Configured || metadata.Kind != KindSSHKey || metadata.Username != "" || metadata.UpdatedAt == 0 {
+		t.Fatalf("metadata = %+v", metadata)
+	}
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"PRIVATE KEY", "privateKey", "knownHosts", "known_hosts", "git.example.com "} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("metadata JSON leaked %q: %s", forbidden, encoded)
+		}
+	}
+
+	// The ciphertext contains neither the key markers nor a key body line.
+	var sealed []byte
+	var keyVersionInt int
+	var username, kind, boundURL string
+	if err = db.QueryRow(`SELECT ciphertext,key_version,kind,username,repo_url FROM project_repo_credentials WHERE project_id=$1`, project.ID).
+		Scan(&sealed, &keyVersionInt, &kind, &username, &boundURL); err != nil {
+		t.Fatal(err)
+	}
+	keyBody := strings.Split(strings.TrimSpace(privateKey), "\n")
+	for _, forbidden := range []string{"PRIVATE KEY", keyBody[len(keyBody)/2]} {
+		if strings.Contains(string(sealed), forbidden) {
+			t.Fatalf("stored ciphertext leaked key material %q", forbidden)
+		}
+	}
+	if kind != KindSSHKey || username != "" || boundURL != "ssh://git@git.example.com:2222/team/app.git" || keyVersionInt != 1 || len(sealed) <= 12 {
+		t.Fatalf("stored ssh row = kind=%q username=%q url=%q version=%d len=%d", kind, username, boundURL, keyVersionInt, len(sealed))
+	}
+
+	credential, err := service.ForBuild(ctx, project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credential.Kind != KindSSHKey || credential.PrivateKey != privateKey || credential.KnownHosts != knownHosts ||
+		credential.RepoURL != "ssh://git@git.example.com:2222/team/app.git" || credential.Token != "" || credential.Username != "" {
+		t.Fatalf("ForBuild returned %+v", credential)
+	}
+
+	details := auditRows(t, db, ActionSet)
+	if len(details) != 1 {
+		t.Fatalf("audit rows = %d, want 1: %v", len(details), details)
+	}
+	if !strings.Contains(details[0], project.ID) || !strings.Contains(details[0], "kind=ssh_key") {
+		t.Fatalf("audit detail = %q", details[0])
+	}
+	for _, forbidden := range []string{"PRIVATE KEY", knownHosts, keyBody[len(keyBody)/2]} {
+		if strings.Contains(details[0], forbidden) {
+			t.Fatalf("audit detail leaked key material %q: %q", forbidden, details[0])
+		}
+	}
+
+	// Re-saving rotates the sealed payload and bumps key_version; the scp-like
+	// form is accepted on the same project only after the project URL changes, so
+	// re-save in place and check the replace path.
+	newPrivateKey, _ := testSSHMaterial(t)
+	if _, err = service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: newPrivateKey, KnownHosts: knownHosts}); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRow(`SELECT key_version FROM project_repo_credentials WHERE project_id=$1`, project.ID).Scan(&keyVersionInt); err != nil {
+		t.Fatal(err)
+	}
+	if keyVersionInt != 2 {
+		t.Fatalf("key_version after replace = %d", keyVersionInt)
+	}
+	if credential, err = service.ForBuild(ctx, project.ID); err != nil || credential.PrivateKey != newPrivateKey {
+		t.Fatalf("rotated credential err=%v keyMatch=%v", err, credential.PrivateKey == newPrivateKey)
+	}
+}
+
+// TestSCPLikeSSHProjectBinding covers the git@host:path scp-like repository form
+// and proves that a project repoUrl edit invalidates an SSH credential exactly
+// like an HTTPS one.
+func TestSCPLikeSSHProjectBinding(t *testing.T) {
+	service, registry, _ := testService(t)
+	ctx := context.Background()
+	privateKey, knownHosts := testSSHMaterial(t)
+	project := createProject(t, registry, testActor, "ssh-scp-project", "git@github.com:example/app.git")
+	if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
+		t.Fatal(err)
+	}
+	credential, err := service.ForBuild(ctx, project.ID)
+	if err != nil || credential.RepoURL != "git@github.com:example/app.git" {
+		t.Fatalf("scp-like credential = %+v err=%v", credential, err)
+	}
+	if err = service.InvalidateForURLChange(ctx, testActor, project.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.ForBuild(ctx, project.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ForBuild after URL change invalidation error = %v", err)
+	}
+}
+
+// TestSSHKeyValidationMatrix pins the SSH write validation: a passphrase-
+// protected or malformed key, a missing/empty/malformed known_hosts file,
+// oversized payloads, mixed https/ssh fields and a repoUrl transport mismatch
+// all fail with the documented sentinel and never write a row.
+func TestSSHKeyValidationMatrix(t *testing.T) {
+	service, registry, _ := testService(t)
+	ctx := context.Background()
+	privateKey, knownHosts := testSSHMaterial(t)
+	knownHostsFields := strings.Fields(knownHosts)
+	sshProject := createProject(t, registry, testActor, "ssh-validation-project", "git@github.com:example/validation.git")
+	httpsProject := createProject(t, registry, testActor, "ssh-validation-https-project", "https://git.example.com/team/validation.git")
+	fileProject := createProject(t, registry, testActor, "ssh-validation-file-project", "file:///srv/repos/validation")
+	emptyProject := createProject(t, registry, testActor, "ssh-validation-empty-project", "")
+
+	cases := []struct {
+		name      string
+		projectID string
+		input     SetInput
+		want      error
+	}{
+		{"encrypted key", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: encryptedTestPrivateKey(t), KnownHosts: knownHosts}, ErrEncryptedPrivateKey},
+		{"garbage key", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: "not a private key", KnownHosts: knownHosts}, ErrInvalidPrivateKey},
+		{"public key only", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: knownHostsFields[1] + " " + knownHostsFields[2], KnownHosts: knownHosts}, ErrInvalidPrivateKey},
+		{"empty key", sshProject.ID, SetInput{Kind: KindSSHKey, KnownHosts: knownHosts}, ErrInvalidPrivateKey},
+		{"oversized key", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey + strings.Repeat("A", maxPrivateKeyBytes), KnownHosts: knownHosts}, ErrInvalidPrivateKey},
+		{"missing known_hosts", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey}, ErrInvalidKnownHosts},
+		{"comments-only known_hosts", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: "# no host keys here\n"}, ErrInvalidKnownHosts},
+		{"malformed known_hosts", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: "git.example.com ssh-ed25519 not-base64\n"}, ErrInvalidKnownHosts},
+		{"oversized known_hosts", sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts + strings.Repeat("#", maxKnownHostsBytes)}, ErrInvalidKnownHosts},
+		{"mixed ssh fields on https kind", httpsProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken, PrivateKey: privateKey, KnownHosts: knownHosts}, ErrValidation},
+		{"mixed https fields on ssh kind", sshProject.ID, SetInput{Kind: KindSSHKey, Username: "bot", PrivateKey: privateKey, KnownHosts: knownHosts}, ErrValidation},
+		{"unknown kind", sshProject.ID, SetInput{Kind: "ssh_private_key", PrivateKey: privateKey, KnownHosts: knownHosts}, ErrValidation},
+		{"ssh kind on https project", httpsProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}, ErrRepoKindMismatch},
+		{"https kind on scp project", sshProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, ErrRepoKindMismatch},
+		{"ssh kind on file project", fileProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}, ErrValidation},
+		{"ssh kind on empty project", emptyProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}, ErrValidation},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := service.Set(ctx, testActor, tc.projectID, tc.input)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Set error = %v, want %v", err, tc.want)
+			}
+			// No rejected write may echo key material in its error message.
+			if strings.Contains(err.Error(), "PRIVATE KEY") || strings.Contains(err.Error(), knownHosts) {
+				t.Fatalf("validation error leaked key material: %v", err)
+			}
+		})
+	}
+	var rows int
+	if err := service.db.QueryRow(`SELECT COUNT(*) FROM project_repo_credentials`).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("credential rows after rejected writes = %d err=%v", rows, err)
+	}
+}
+
+// TestSSHProjectURLAcceptsUserButRejectsPassword pins the ssh:// repoUrl rule:
+// git@ is transport syntax, a password is an inline credential and must be
+// rejected (the deploy key is the only SSH secret).
+func TestSSHProjectURLAcceptsUserButRejectsPassword(t *testing.T) {
+	service, registry, db := testService(t)
+	ctx := context.Background()
+	privateKey, knownHosts := testSSHMaterial(t)
+	// A password-bearing ssh URL cannot be saved through the project API (the
+	// project validator rejects inline credentials), so seed a legacy row.
+	project := createProject(t, registry, testActor, "ssh-password-project", "git@github.com:example/password.git")
+	if _, err := db.ExecContext(ctx, `UPDATE projects SET repo_url=$2 WHERE id=$1`, project.ID, "ssh://git:secret@git.example.com/team/app.git"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts})
+	if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "must not embed a password") {
+		t.Fatalf("ssh password URL error = %v", err)
+	}
+
+	// The same row with an ssh:// user-only URL is accepted.
+	if _, err := db.ExecContext(ctx, `UPDATE projects SET repo_url=$2 WHERE id=$1`, project.ID, "ssh://git@git.example.com:2222/team/app.git"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
+		t.Fatalf("ssh user-only URL rejected: %v", err)
+	}
+}
+
 func TestClearIsAuditedAndIdempotent(t *testing.T) {
 	service, registry, db := testService(t)
 	ctx := context.Background()
 	project := createProject(t, registry, testActor, "clear-project", "https://git.example.com/team/clear.git")
-	if _, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+	if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.Clear(ctx, testActor, project.ID); err != nil {
@@ -226,7 +460,7 @@ func TestPermissions(t *testing.T) {
 	publicProject := createProject(t, registry, testActor, "public-credential", "https://git.example.com/team/public.git")
 
 	set := func(actor auth.Actor) error {
-		_, err := service.Set(ctx, actor, publicProject.ID, KindHTTPSToken, "", testToken)
+		_, err := service.Set(ctx, actor, publicProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken})
 		return err
 	}
 	if err := set(outsiderActor); !errors.Is(err, ErrForbidden) {
@@ -259,7 +493,7 @@ func TestPermissions(t *testing.T) {
 	if _, err = service.GetMetadata(ctx, outsiderActor, privateProject.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("outsider metadata error = %v", err)
 	}
-	if _, err = service.Set(ctx, outsiderActor, privateProject.ID, KindHTTPSToken, "", testToken); !errors.Is(err, ErrNotFound) {
+	if _, err = service.Set(ctx, outsiderActor, privateProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("outsider private set error = %v", err)
 	}
 	if err = service.Clear(ctx, outsiderActor, privateProject.ID); !errors.Is(err, ErrNotFound) {
@@ -271,13 +505,13 @@ func TestPermissions(t *testing.T) {
 	if _, err = service.GetMetadata(ctx, viewerActor, privateProject.ID); err != nil {
 		t.Fatalf("viewer member metadata error = %v", err)
 	}
-	if _, err = service.Set(ctx, viewerActor, privateProject.ID, KindHTTPSToken, "", testToken); !errors.Is(err, ErrForbidden) {
+	if _, err = service.Set(ctx, viewerActor, privateProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("viewer member set error = %v", err)
 	}
 	if _, err = registry.AddMember(ctx, adminActor, privateProject.ID, outsiderActor.ID, projects.RoleMaintainer); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = service.Set(ctx, outsiderActor, privateProject.ID, KindHTTPSToken, "", testToken); err != nil {
+	if _, err = service.Set(ctx, outsiderActor, privateProject.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
 		t.Fatalf("maintainer member private set error = %v", err)
 	}
 }
@@ -301,29 +535,27 @@ func TestValidation(t *testing.T) {
 	cases := []struct {
 		name      string
 		projectID string
-		kind      string
-		username  string
-		token     string
+		input     SetInput
 		want      string
 	}{
-		{"invalid project id", "too-short", KindHTTPSToken, "", testToken, "invalid project id"},
-		{"ssh kind", https.ID, "ssh_private_key", "", testToken, "SSH"},
-		{"unknown kind", https.ID, "basic_auth", "", testToken, "kind must be https_token"},
-		{"long username", https.ID, KindHTTPSToken, strings.Repeat("u", 257), testToken, "username"},
-		{"control username", https.ID, KindHTTPSToken, "deploy\nbot", testToken, "username"},
-		{"empty token", https.ID, KindHTTPSToken, "", "", "token"},
-		{"control token", https.ID, KindHTTPSToken, "", "tok\x00en", "token"},
-		{"long token", https.ID, KindHTTPSToken, "", strings.Repeat("t", 4097), "token"},
-		{"ssh project", ssh.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
-		{"file project", file.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
-		{"local project", local.ID, KindHTTPSToken, "", testToken, "https:// (or loopback http://)"},
-		{"empty project", empty.ID, KindHTTPSToken, "", testToken, "no repository URL"},
-		{"inline credential project", inline.ID, KindHTTPSToken, "", testToken, "must not embed credentials"},
-		{"non-loopback http project", nonLoopbackHTTP.ID, KindHTTPSToken, "", testToken, "loopback host"},
+		{"invalid project id", "too-short", SetInput{Kind: KindHTTPSToken, Token: testToken}, "invalid project id"},
+		{"unknown kind", https.ID, SetInput{Kind: "basic_auth", Token: testToken}, "kind must be https_token or ssh_key"},
+		{"long username", https.ID, SetInput{Kind: KindHTTPSToken, Username: strings.Repeat("u", 257), Token: testToken}, "username"},
+		{"control username", https.ID, SetInput{Kind: KindHTTPSToken, Username: "deploy\nbot", Token: testToken}, "username"},
+		{"empty token", https.ID, SetInput{Kind: KindHTTPSToken}, "token"},
+		{"control token", https.ID, SetInput{Kind: KindHTTPSToken, Token: "tok\x00en"}, "token"},
+		{"long token", https.ID, SetInput{Kind: KindHTTPSToken, Token: strings.Repeat("t", 4097)}, "token"},
+		{"ssh project", ssh.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "does not match the credential kind"},
+		{"file project", file.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "https:// (or loopback http://)"},
+		{"local project", local.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "https:// (or loopback http://)"},
+		{"empty project", empty.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "no repository URL"},
+		{"inline credential project", inline.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "must not embed credentials"},
+		{"non-loopback http project", nonLoopbackHTTP.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}, "loopback host"},
+		{"ssh mixed with token", ssh.ID, SetInput{Kind: KindSSHKey, Token: testToken}, "only accepted for kind https_token"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := service.Set(ctx, testActor, tc.projectID, tc.kind, tc.username, tc.token)
+			_, err := service.Set(ctx, testActor, tc.projectID, tc.input)
 			if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Set error = %v, want validation containing %q", err, tc.want)
 			}
@@ -355,7 +587,7 @@ func TestCredentialTransportRequiresHTTPSOrLoopbackHTTP(t *testing.T) {
 	for index, repoURL := range loopback {
 		name := "loopback-" + strconv.Itoa(index)
 		project := createProject(t, registry, testActor, name, repoURL)
-		if _, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+		if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
 			t.Fatalf("Set for %q: %v", repoURL, err)
 		}
 		credential, err := service.ForBuild(ctx, project.ID)
@@ -370,7 +602,7 @@ func TestCredentialTransportRequiresHTTPSOrLoopbackHTTP(t *testing.T) {
 		"http://10.0.0.1/team/app.git",
 	} {
 		project := createProject(t, registry, testActor, "rejected-"+strconv.Itoa(index), repoURL)
-		_, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken)
+		_, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken})
 		if !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "loopback host") {
 			t.Fatalf("Set for %q error = %v, want the loopback validation error", repoURL, err)
 		}
@@ -380,12 +612,12 @@ func TestCredentialTransportRequiresHTTPSOrLoopbackHTTP(t *testing.T) {
 // TestInvalidateForURLChange proves the URL-change cleanup: the row and the
 // project.repo_credential.clear audit entry (reason=repo_url_changed) commit
 // together, a repeat is a no-op, and the cleanup also works without
-// AEGIS_SECRET_KEY (removing a token never needs decryption).
+// AEGIS_SECRET_KEY (removing a credential never needs decryption).
 func TestInvalidateForURLChange(t *testing.T) {
 	service, registry, db := testService(t)
 	ctx := context.Background()
 	project := createProject(t, registry, testActor, "invalidate-project", "https://git.example.com/team/app.git")
-	if _, err := service.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+	if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
 		t.Fatal(err)
 	}
 	// A keyless instance still removes the credential row.
@@ -427,11 +659,16 @@ func TestNotConfiguredSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	registry := projects.New(db)
+	privateKey, knownHosts := testSSHMaterial(t)
 	project := createProject(t, registry, testActor, "unconfigured-project", "https://git.example.com/team/unconfigured.git")
+	sshProject := createProject(t, registry, testActor, "unconfigured-ssh-project", "git@github.com:example/unconfigured.git")
 	unconfigured := New(db, registry, Options{})
 
-	if _, err := unconfigured.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); !errors.Is(err, ErrNotConfigured) {
+	if _, err := unconfigured.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("set without key error = %v", err)
+	}
+	if _, err := unconfigured.Set(ctx, testActor, sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("ssh set without key error = %v", err)
 	}
 	if err := unconfigured.Clear(ctx, testActor, project.ID); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("clear without key error = %v", err)
@@ -440,9 +677,12 @@ func TestNotConfiguredSemantics(t *testing.T) {
 	if metadata, err := unconfigured.GetMetadata(ctx, testActor, project.ID); err != nil || metadata.Configured {
 		t.Fatalf("unconfigured metadata = %+v err=%v", metadata, err)
 	}
-	// Seed a row with a keyed service, then observe the unconfigured worker path.
+	// Seed rows with a keyed service, then observe the unconfigured worker path.
 	keyed := New(db, registry, Options{SecretKey: testKey})
-	if _, err := keyed.Set(ctx, testActor, project.ID, KindHTTPSToken, "", testToken); err != nil {
+	if _, err := keyed.Set(ctx, testActor, project.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keyed.Set(ctx, testActor, sshProject.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
 		t.Fatal(err)
 	}
 	if metadata, err := unconfigured.GetMetadata(ctx, testActor, project.ID); err != nil || !metadata.Configured {
@@ -451,37 +691,126 @@ func TestNotConfiguredSemantics(t *testing.T) {
 	if _, err := unconfigured.ForBuild(ctx, project.ID); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("ForBuild without key error = %v", err)
 	}
+	if _, err := unconfigured.ForBuild(ctx, sshProject.ID); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("ssh ForBuild without key error = %v", err)
+	}
 }
 
 func TestForBuildBindsCiphertextToProjectAndKey(t *testing.T) {
 	service, registry, db := testService(t)
 	ctx := context.Background()
+	privateKey, knownHosts := testSSHMaterial(t)
 	first := createProject(t, registry, testActor, "aad-first", "https://git.example.com/team/first.git")
 	second := createProject(t, registry, testActor, "aad-second", "https://git.example.com/team/second.git")
-	if _, err := service.Set(ctx, testActor, first.ID, KindHTTPSToken, "", testToken); err != nil {
+	sshFirst := createProject(t, registry, testActor, "aad-ssh-first", "git@github.com:example/first.git")
+	sshSecond := createProject(t, registry, testActor, "aad-ssh-second", "git@github.com:example/second.git")
+	if _, err := service.Set(ctx, testActor, first.ID, SetInput{Kind: KindHTTPSToken, Token: testToken}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Set(ctx, testActor, second.ID, KindHTTPSToken, "", "second-token"); err != nil {
+	if _, err := service.Set(ctx, testActor, second.ID, SetInput{Kind: KindHTTPSToken, Token: "second-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Set(ctx, testActor, sshFirst.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
+		t.Fatal(err)
+	}
+	// The second SSH project gets its own credential row; the AAD test below
+	// then moves the first row's ciphertext onto it.
+	if _, err := service.Set(ctx, testActor, sshSecond.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
 		t.Fatal(err)
 	}
 	// Move the first project's ciphertext onto the second row: the AAD binds it
 	// to its project, so the worker must refuse to open it there.
-	var sealed []byte
-	if err := db.QueryRow(`SELECT ciphertext FROM project_repo_credentials WHERE project_id=$1`, first.ID).Scan(&sealed); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`UPDATE project_repo_credentials SET ciphertext=$2 WHERE project_id=$1`, second.ID, sealed); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.ForBuild(ctx, second.ID); !errors.Is(err, ErrDecrypt) {
-		t.Fatalf("swapped ciphertext open error = %v", err)
+	for _, pair := range [][2]string{{first.ID, second.ID}, {sshFirst.ID, sshSecond.ID}} {
+		var sealed []byte
+		if err := db.QueryRow(`SELECT ciphertext FROM project_repo_credentials WHERE project_id=$1`, pair[0]).Scan(&sealed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE project_repo_credentials SET ciphertext=$2 WHERE project_id=$1`, pair[1], sealed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.ForBuild(ctx, pair[1]); !errors.Is(err, ErrDecrypt) {
+			t.Fatalf("swapped ciphertext open for %s error = %v", pair[1], err)
+		}
 	}
 	if credential, err := service.ForBuild(ctx, first.ID); err != nil || credential.Token != testToken {
 		t.Fatalf("original credential = %+v err=%v", credential, err)
+	}
+	if credential, err := service.ForBuild(ctx, sshFirst.ID); err != nil || credential.PrivateKey != privateKey {
+		t.Fatalf("original ssh credential err=%v", err)
 	}
 	// A different key cannot open the stored ciphertext.
 	wrongKey := New(db, registry, Options{SecretKey: []byte("ffffffffffffffffffffffffffffffff")})
 	if _, err := wrongKey.ForBuild(ctx, first.ID); !errors.Is(err, ErrDecrypt) {
 		t.Fatalf("wrong-key open error = %v", err)
+	}
+	if _, err := wrongKey.ForBuild(ctx, sshFirst.ID); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("wrong-key ssh open error = %v", err)
+	}
+}
+
+// TestForBuildRejectsCorruptedSSHPayload covers a row whose ciphertext decrypts
+// (the key is right) but whose payload is not a valid versioned SSH document: the
+// worker path must fail closed with the generic decrypt error and never panic or
+// return partial key material.
+func TestForBuildRejectsCorruptedSSHPayload(t *testing.T) {
+	service, registry, db := testService(t)
+	ctx := context.Background()
+	project := createProject(t, registry, testActor, "corrupt-ssh-project", "git@github.com:example/corrupt.git")
+	privateKey, knownHosts := testSSHMaterial(t)
+	if _, err := service.Set(ctx, testActor, project.ID, SetInput{Kind: KindSSHKey, PrivateKey: privateKey, KnownHosts: knownHosts}); err != nil {
+		t.Fatal(err)
+	}
+	payloads := []string{
+		"not-json",
+		`{"version":1,"private_key":"","known_hosts":"x"}`,
+		`{"version":2,"private_key":"` + strings.ReplaceAll(privateKey, "\n", `\n`) + `","known_hosts":"x"}`,
+	}
+	for _, payload := range payloads {
+		sealed, err := service.box.Seal(aad(project.ID), payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`UPDATE project_repo_credentials SET ciphertext=$2 WHERE project_id=$1`, project.ID, sealed); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = service.ForBuild(ctx, project.ID); !errors.Is(err, ErrDecrypt) {
+			t.Fatalf("corrupted payload error = %v", err)
+		}
+	}
+	// An empty sealed plaintext (never produced by Set) is also fail-closed.
+	sealed, err := service.box.Seal(aad(project.ID), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE project_repo_credentials SET kind='https_token', ciphertext=$2 WHERE project_id=$1`, project.ID, sealed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.ForBuild(ctx, project.ID); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("empty https payload error = %v", err)
+	}
+}
+
+// TestSSHKnownHostsAcceptValidEntries pins the accepted known_hosts shapes:
+// hashed host names, a port-qualified host and a host list must all pass the
+// parser. The content never needs to be a real server.
+func TestSSHKnownHostsAcceptValidEntries(t *testing.T) {
+	privateKey, knownHostsLine := testSSHMaterial(t)
+	fields := strings.Fields(knownHostsLine)
+	publicKey := fields[1] + " " + fields[2]
+	for name, knownHosts := range map[string]string{
+		"plain":        "git.example.com " + publicKey + "\n",
+		"port":         knownHostsLine,
+		"host list":    "git.example.com,10.0.0.1 " + publicKey + "\n",
+		"hashed":       knownhosts.HashHostname("git.example.com") + " " + publicKey + "\n",
+		"comment line": "# deploy keys for the release repository\n\ngit.example.com " + publicKey + " # main\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateKnownHosts(knownHosts); err != nil {
+				t.Fatalf("valid known_hosts rejected: %v", err)
+			}
+		})
+	}
+	if err := validatePrivateKey(privateKey); err != nil {
+		t.Fatalf("valid private key rejected: %v", err)
 	}
 }

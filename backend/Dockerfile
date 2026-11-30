@@ -15,13 +15,16 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/serve
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # ca-certificates: outbound HTTPS (deployment targets, approval webhooks, git clone)
 # git:             AEGIS_BUILD_CLONE clones credential-free https repositories
+# openssh-client:  AEGIS_BUILD_CLONE uses the documented `ssh` client for project
+#                  ssh_key (deploy key) credentials via GIT_SSH_COMMAND; the clone
+#                  runs in this API container, not in the build sandbox container.
 # docker-cli:      AEGIS_BUILD_SANDBOX=container talks to the host Docker daemon
 #                  through a mounted /var/run/docker.sock; see the comments below.
 # Build-artifact storage root (batch H3) and build-cache root (batch 2):
 # pre-created owned by the service account so a named volume mounted here
 # inherits writable ownership on first use; AEGIS_ARTIFACT_DIR /
 # AEGIS_BUILD_CACHE_DIR only need to point at them.
-RUN apk add --no-cache ca-certificates git docker-cli \
+RUN apk add --no-cache ca-certificates git openssh-client docker-cli \
     && addgroup -S aegis \
     && adduser -S -G aegis aegis \
     && mkdir -p /var/lib/aegisflow/artifacts /var/lib/aegisflow/build-cache \
