@@ -283,7 +283,9 @@ jobs:
       # ships with the ubuntu-latest runner image (same as python3); this adds no
       # action, service or package dependency. The metric-name filter keeps the
       # active alert rules and dashboard queries limited to the metrics
-      # AegisFlow really exposes (see backend/internal/metrics/metrics.go).
+      # AegisFlow really exposes (see backend/internal/metrics/metrics.go), and
+      # each runbook link must resolve to a real heading anchor in the README so
+      # an alert cannot ship a dead runbook link.
       - name: Validate monitoring assets
         run: |
           python3 - <<'PY'
@@ -352,6 +354,23 @@ jobs:
           # --- Alert rules ------------------------------------------------------
           alerts = read_yaml('deploy/monitoring/alerts.yml')
           rule_count = 0
+          # GitHub-style heading anchors of the runbook README: lowercase,
+          # punctuation dropped, spaces turned into hyphens (Chinese text is
+          # preserved). Every runbook link must resolve to one of them.
+          try:
+              monitoring_readme = (root / 'deploy/monitoring/README.md').read_text(encoding='utf-8')
+          except OSError as exc:  # noqa: BLE001 - report and keep checking
+              fail(f'deploy/monitoring/README.md: {exc}')
+              monitoring_readme = ''
+          heading_slugs = set()
+          for line in monitoring_readme.splitlines():
+              line = line.strip()
+              if not line.startswith('#'):
+                  continue
+              text = line.lstrip('#')
+              if text == line or not text.startswith(' '):
+                  continue
+              heading_slugs.add(re.sub(r'[^\w\- ]', '', text.strip().lower()).replace(' ', '-'))
           if alerts:
               groups = alerts.get('groups') or []
               if not groups:
@@ -386,8 +405,13 @@ jobs:
                       for field in ('summary', 'runbook'):
                           if not str(annotations.get(field) or '').strip():
                               fail(f'alerts.yml: {alert} has no annotations.{field}')
-                      if not str(annotations.get('runbook') or '').startswith('deploy/monitoring/README.md#'):
+                      runbook = str(annotations.get('runbook') or '')
+                      if not runbook.startswith('deploy/monitoring/README.md#'):
                           fail(f'alerts.yml: {alert} runbook must point at deploy/monitoring/README.md#anchor')
+                      else:
+                          anchor = runbook.split('#', 1)[1]
+                          if anchor not in heading_slugs:
+                              fail(f'alerts.yml: {alert} runbook anchor #{anchor} is missing from deploy/monitoring/README.md headings')
                       rule_count += 1
               print(f'alerts.yml: {len(groups)} groups, {rule_count} active rules')
 
@@ -478,6 +502,21 @@ jobs:
               sys.exit(1)
           print('monitoring asset validation passed')
           PY
+      # The release workflow only runs on a real tag, so validate the notes
+      # script here: it must extract the VERSION changelog section and reject a
+      # malformed tag. This catches VERSION/CHANGELOG drift in review instead of
+      # at first release time (release.yml runs the same script after checking
+      # out the tag commit).
+      - name: Validate the release notes script
+        run: |
+          set -eu
+          bash -n scripts/release/notes.sh
+          release_tag="v$(tr -d '[:space:]' < VERSION)"
+          bash scripts/release/notes.sh "$release_tag" > /dev/null
+          if bash scripts/release/notes.sh "${release_tag#v}" > /dev/null 2>&1; then
+            echo 'error: notes.sh accepted a tag without the v prefix' >&2
+            exit 1
+          fi
       # The gateway config is bind-mounted by compose; check it with the same
       # nginx image the stack uses. nginx resolves upstream hostnames while
       # loading the config, so the isolated container needs api1/api2 in

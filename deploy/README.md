@@ -24,7 +24,9 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 
 ## TLS 终止与反向代理
 
-生产必须让 SPA 与 `/api/v1` 共用同一个 HTTPS 入口（同源），否则 `SameSite=Strict` 的 refresh Cookie、Origin 白名单与 CORS 凭据约定都会失效。TLS 在入口代理终止，应用副本之间保持内网明文；见 [nginx-tls.example.conf](nginx-tls.example.conf)，它在本地样例 [nginx.conf](nginx.conf) 的基础上补了 HTTPS、HSTS、SSE 专用 location、`/healthz`/`/readyz` 代理与 SPA 静态托管。
+生产必须让 SPA 与 `/api/v1` 共用同一个 HTTPS 入口（同源），否则 `SameSite=Strict` 的 refresh Cookie、Origin 白名单与 CORS 凭据约定都会失效。TLS 在入口代理终止，应用副本之间保持内网明文；见 [nginx-tls.example.conf](nginx-tls.example.conf)，它在本地样例 [nginx.conf](nginx.conf) 的基础上补了 HTTPS、HSTS、SSE 专用 location、`/healthz`/`/readyz`/`/version` 代理与 SPA 静态托管。
+
+- **版本/健康端点**：`/healthz`、`/readyz` 与发布后冒烟用的 `/version` 都必须在 SPA 兜底之前代理到 API；否则 `location / { try_files ... /index.html; }` 会把它们变成返回 200 HTML 的页面，监控与 `curl -fsS https://<入口>/version` 会“成功”但拿到 `index.html`。compose 的 [nginx.conf](nginx.conf) 是全量代理、不受影响。
 
 - **Cookie 与来源**：入口启用 HTTPS 后设置 `AEGIS_COOKIE_SECURE=true`。该值是显式配置，不会从 `X-Forwarded-Proto` 推断，代理也无法用转发头改变它。
 - **可信代理**：`AEGIS_TRUSTED_PROXIES` 只写入口代理的精确地址/CIDR（样例为 `172.30.88.10/32`）。应用只信任来自这些地址的 `X-Forwarded-For`，代理侧必须覆盖而不是追加该头（样例 `proxy_set_header X-Forwarded-For $remote_addr`）。把它写成 `0.0.0.0/0` 等于让任意客户端伪造登录限流来源。
@@ -705,8 +707,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
   持锁副本断开或退出后锁随连接释放，待命副本接管并把遗留的 `running` 构建恢复为
   `interrupted`（阶段 running→cancelled、queued→skipped），不会重复执行。`AEGIS_BUILD_WORKERS`
   （1–16）只增加**持锁副本内部**的并行执行数，不是多副本并行方案。部署 worker 使用**另一个
-  独立租约键**（可与构建租约分布在不同副本），审批过期扫描与通知 outbox 由所有副本以
-  claim/SKIP LOCKED 方式消费，不依赖单一副本。
+  独立租约键**（可与构建租约分布在不同副本）：**审批过期扫描只由部署租约持有者执行**（进入
+  租约持有者循环时一次、之后每 30s 一次，租约释放即停止，避免多副本重复扫描）；**通知 outbox
+  由所有副本以 claim/SKIP LOCKED 方式并发消费**，不依赖单一副本。
 - **迁移窗口（关键）**：每个副本启动时在 advisory 事务锁下执行迁移，`dbmigrate.Apply`
   **在同一个事务内**应用全部待执行版本并持锁到提交（`deployments` ACCESS EXCLUSIVE、
   `projects`/`builds` SHARE ROW EXCLUSIVE 等，见「滚动升级」→「迁移锁窗口」）。滚动升级只做
@@ -776,6 +779,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 浏览器 E2E：设置 AEGIS_E2E_DATABASE_URL 指向专用可丢弃数据库、AEGIS_E2E_REDIS_URL 指向测试 Redis，再 npm run test:e2e。E2E 会初始化管理员和创建用户，不要指向生产；8080/5173 须空闲。本地重复运行需要空库时，先执行 `pwsh scripts/reset-e2e-db.ps1`（默认读取 `AEGIS_E2E_DATABASE_URL`，删除并重建该一次性库；`-WhatIf` 只打印将执行的 SQL）；CI 的 e2e 任务每次使用全新的 PostgreSQL 服务容器，无需重置。**批次 C 起默认套件不依赖重置**：项目/用户/部署目标等分页列表用唯一名称/ID 定位（`tests/e2e/projectHelpers.ts`），用户名与项目名带 `Date.now()` 后缀；不重置数据库连续运行两遍（第二遍数据累积）默认 36 例仍应全绿，这是本地复跑的推荐验收方式（`zz-` 文件名不再表示执行顺序依赖）。多实例集成测试额外启动两个真实 httptest HTTP server、独立数据库池及 Redis clients，验证会话互通、刷新/退出撤销及共享限额。
 
-部署配置的 CI 检查：`infra` 任务执行 `docker build -t aegisflow-api:ci ./backend`，在占位 `AEGIS_POSTGRES_PASSWORD`/`AEGIS_JWT_SECRET`（只用于 compose 插值，不会启动服务）下运行 `docker compose config -q`，并用本样例同款 `nginx:1.28-alpine` 镜像对网关配置运行 `nginx -t`。nginx 在加载配置时解析 upstream 主机名，因此该检查用 `--add-host api1:127.0.0.1 --add-host api2:127.0.0.1` 满足解析、只校验语法与指令，不启动整套双副本样例；本机没有 Docker 守护进程时以 CI 结果为准。
+部署配置的 CI 检查：`infra` 任务执行 `docker build -t aegisflow-api:ci ./backend`，在占位 `AEGIS_POSTGRES_PASSWORD`/`AEGIS_JWT_SECRET`（只用于 compose 插值，不会启动服务）下运行 `docker compose config -q`，并用本样例同款 `nginx:1.28-alpine` 镜像对网关配置运行 `nginx -t`。同一任务还运行 `docker compose --profile monitoring config -q`、监控资产结构与 runbook 锚点校验，以及 `bash -n scripts/release/notes.sh` 与 `bash scripts/release/notes.sh "v$(cat VERSION)"`（发布说明提取与 VERSION/CHANGELOG 一致）。nginx 在加载配置时解析 upstream 主机名，因此该检查用 `--add-host api1:127.0.0.1 --add-host api2:127.0.0.1` 满足解析、只校验语法与指令，不启动整套双副本样例；本机没有 Docker 守护进程时以 CI 结果为准。
 
 SQLite 开发库不自动迁移。若有重要数据先备份，另行执行经审核的离线导入；上线不依赖保留开发会话。

@@ -54,6 +54,10 @@ bash scripts/release/notes.sh v1.0.0
 # tag 与 VERSION 不一致或 CHANGELOG 缺节时脚本以非 0 退出
 ```
 
+CI 的 `infra` 任务在每次 PR 上执行 `bash -n scripts/release/notes.sh` 与
+`bash scripts/release/notes.sh "v$(cat VERSION)"`，发布 PR 的 VERSION/CHANGELOG 漂移在合并前就会
+暴露，而不是等到打 tag。
+
 ## 4. 打 tag 与触发发布
 
 以下步骤由**仓库所有者**在已合并的 main 上执行（AI 代理不执行）：
@@ -72,13 +76,21 @@ git push origin v1.0.0                    # push tag 即触发 Release workflow
 - 用与 CI 相同的 Go/Node 版本交叉编译 `linux/amd64`、`linux/arm64`、`windows/amd64` 的
   `aegisflow-server-*`、`aegisflow-tenant-*`、`aegisflow-artifact-gc-*`（`CGO_ENABLED=0`，与
   生产镜像一致），并构建前端 `npm run build` 打包 `aegisflow-web-<版本>.zip`；
-- 用 release notes 校验发布身份（linux-amd64 二进制执行 `-version` 必须报告 tag 版本与提交）；
+- 用 release notes 校验发布身份（linux-amd64 二进制执行 `-version` 必须报告 tag 版本与**tag 提交**）；
 - 生成 `SHA256SUMS`；
-- 用 `gh release create --draft` 创建**草稿** GitHub Release 并上传全部产物。workflow **不会**
-  发布 Release、不会移动/推送 tag、不发布容器镜像或任何 package manifest。
+- 用 `gh release create --draft --verify-tag` 创建**草稿** GitHub Release 并上传全部产物。
+  该命令只为**已存在**的 tag 创建草稿；workflow **不会**发布 Release、不会创建/移动/推送 tag、
+  不发布容器镜像或任何 package manifest。
 
-可选的 `workflow_dispatch` 输入 `version` 用于 tag 已存在但草稿构建失败的补跑；版本必须与所选
-ref 的 `VERSION`/CHANGELOG 一致。正常发布始终以 push tag 为准。
+可选的 `workflow_dispatch` 输入 `version` 仅用于 tag 已存在但草稿构建失败的补跑，规则是：
+
+- **tag 必须已存在于远端**：workflow 先校验 `refs/tags/<version>`，不存在立即失败，绝不会在
+  创建草稿时隐式生成 tag；`gh release create --verify-tag` 再做一道远端校验。
+- **构建的是 tag 提交，不是所选 ref**：dispatch 页面选择的分支只决定运行哪份 workflow 定义；
+  workflow 在构建前执行 `git checkout --detach refs/tags/<version>^{commit}` 并断言 `HEAD`
+  等于该提交，随后 `VERSION`/`CHANGELOG.md` 校验、交叉编译、`COMMIT` 注入与 `-version` 冒烟
+  全部基于 tag 树。即使所选分支已前进，产物与 `-version` 报告仍属于 tag。
+- 正常发布始终以 push tag 为准；首次发布不要用 dispatch 代替 push tag。
 
 ## 5. 校验产物（发布前必做）
 
@@ -98,7 +110,10 @@ ref 的 `VERSION`/CHANGELOG 一致。正常发布始终以 push tag 为准。
    ```
 
 4. **部署后核对**：实例的 `GET /version`（如 `curl -fsS https://aegis.example.com/version`）
-   返回同一组 `version`/`commit`/`date`；该端点只读、无认证，可直接用于发布后冒烟。
+   返回同一组 `version`/`commit`/`date`；该端点只读、无认证，可直接用于发布后冒烟。生产同源
+   TLS 入口样例 `deploy/nginx-tls.example.conf` 已把 `/version` 与 `/healthz`/`/readyz` 一起
+   代理到 API（不能被 SPA 静态兜底）；若入口由其它网关提供，先确认 `/version` 返回 JSON 而不是
+   `index.html`。
 5. **草稿确认无误后**，仓库所有者在 GitHub Releases 页面点击 **Publish release**（这一步只能
    人工完成，任何人不得用脚本/API 代替所有者发布）。
 
@@ -130,6 +145,10 @@ tag；如果只是 workflow 配置问题且 tag 尚未对外发布，可在仓�
 - 打 tag、push tag、Publish release 只能由仓库所有者执行；AI 代理只准备发布 PR 与发布正文。
 - release workflow 的 `permissions` 仅 `contents: write`（创建草稿 release 必须），不申请
   `packages`/`id-token`，不推送镜像、不发布 manifest。
+- release workflow **不创建、不移动、不推送 tag**：`push` 触发时只使用触发它的 tag；
+  `workflow_dispatch` 要求 tag 已在远端存在（缺失即失败）并在构建前检出该 tag 提交；
+  `gh release create --verify-tag` 拒绝为不存在的 tag 创建 release，因此不存在“创建草稿时
+  由 GitHub 隐式补 tag”的路径。`--target` 回退已删除。
 - 当前**未实现**：自动生成 changelog、容器镜像/多架构 manifest 发布、产物签名
   （cosign/SLSA attestation）、stable/nightly 双通道、预发布（`-rc`）版本。需要时先补设计再
   扩展本流程。

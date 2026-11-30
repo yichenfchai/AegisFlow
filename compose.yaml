@@ -91,8 +91,8 @@ x-api: &api
     # value explicitly (`AEGIS_ARTIFACT_DIR= docker compose ...`) to disable the
     # feature like a plain non-compose deployment. Both replicas mount the same
     # volume because only the lease-holding worker collects but any replica may
-    # answer a download; for a multi-host deployment use NFS/S3-style shared
-    # storage instead (see deploy/README.md "构建产物存储"). Per-build caps:
+    # answer a download; for a multi-host deployment mount a shared filesystem
+    # (NFS or equivalent) instead (see deploy/README.md "构建产物存储"). Per-build caps:
     AEGIS_ARTIFACT_DIR: ${AEGIS_ARTIFACT_DIR-/var/lib/aegisflow/artifacts}
     AEGIS_ARTIFACT_MAX_BYTES: ${AEGIS_ARTIFACT_MAX_BYTES:-512m}
     AEGIS_ARTIFACT_MAX_FILES: ${AEGIS_ARTIFACT_MAX_FILES:-1000}
@@ -259,7 +259,6 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --web.enable-lifecycle
     ports: ['127.0.0.1:9090:9090']
     volumes:
       - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro

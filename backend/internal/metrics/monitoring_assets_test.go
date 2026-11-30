@@ -1,15 +1,48 @@
 package metrics
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/goccy/go-yaml"
 )
+
+// markdownHeadingSlugs returns the GitHub-style anchors of every ATX heading
+// ("# Title") in markdown: lowercase, punctuation dropped and spaces turned
+// into hyphens (Chinese text is preserved, as on GitHub). The alert runbook
+// links point at these anchors, so a renamed heading must fail the test instead
+// of leaving a dead link in the shipped rule file.
+func markdownHeadingSlugs(markdown string) map[string]bool {
+	slugs := map[string]bool{}
+	scanner := bufio.NewScanner(strings.NewReader(markdown))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "#") {
+			continue
+		}
+		text := strings.TrimLeft(line, "#")
+		if text == line || !strings.HasPrefix(text, " ") {
+			continue // not an ATX heading: no space after the hash marks
+		}
+		var slug strings.Builder
+		for _, r := range strings.ToLower(strings.TrimSpace(text)) {
+			switch {
+			case unicode.IsLetter(r), unicode.IsDigit(r), r == '-', r == '_':
+				slug.WriteRune(r)
+			case r == ' ':
+				slug.WriteRune('-')
+			}
+		}
+		slugs[slug.String()] = true
+	}
+	return slugs
+}
 
 // The Prometheus rules and Grafana dashboard under deploy/monitoring are
 // deployed independently of the Go binary, so a renamed or removed metric would
@@ -94,7 +127,10 @@ func TestMonitoringAssetsReferenceRealMetrics(t *testing.T) {
 	}
 
 	// alerts.yml: every active rule must select the real job, fan out only real
-	// metrics, and carry the documented for/severity/summary/runbook fields.
+	// metrics, and carry the documented for/severity/summary/runbook fields. The
+	// runbook anchors must also exist as headings in the monitoring README: a
+	// prefix-only check would pass while every alert linked to a 404.
+	runbookAnchors := markdownHeadingSlugs(string(readFile("README.md")))
 	var alerts struct {
 		Groups []struct {
 			Name  string `yaml:"name"`
@@ -142,6 +178,8 @@ func TestMonitoringAssetsReferenceRealMetrics(t *testing.T) {
 			}
 			if !strings.HasPrefix(rule.Annotations["runbook"], "deploy/monitoring/README.md#") {
 				t.Errorf("%s: annotations.runbook must point at deploy/monitoring/README.md#anchor, got %q", where, rule.Annotations["runbook"])
+			} else if anchor := strings.TrimPrefix(rule.Annotations["runbook"], "deploy/monitoring/README.md#"); !runbookAnchors[anchor] {
+				t.Errorf("%s: annotations.runbook anchor #%s is missing from deploy/monitoring/README.md headings", where, anchor)
 			}
 			activeRules++
 		}

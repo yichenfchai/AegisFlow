@@ -91,42 +91,112 @@ curl -fsS http://127.0.0.1:3000/api/health
 
 ## 告警含义与处理
 
-规则同时写在 `alerts.yml` 注释里，锚点与下表一致。
+规则同时写在 `alerts.yml` 的注释里。每条活动告警（以及可选 exporter 规则）的
+`annotations.runbook` 指向本节对应小标题的锚点（`#<告警名小写>`，例如
+`deploy/monitoring/README.md#aegisflowapidown`）；**改标题文字会让告警链接失效**，Go 测试
+`TestMonitoringAssetsReferenceRealMetrics` 与 CI `infra` 任务都会校验锚点真实存在（见「校验」）。
 
-| 告警 | 条件（摘要） | 级别 | 含义与处理 |
-| --- | --- | --- | --- |
-| `AegisFlowAPIDown` | `up{job="aegisflow-api"} == 0` 持续 2m | critical | 某副本的 metrics target 抓不到：进程挂了、`AEGIS_METRICS_ADDR` 未开启或网络/端口不通。用 `/healthz` 判断进程、`/readyz` 判断依赖；多副本时其余副本仍可服务，入口应摘除该副本。 |
-| `AegisFlowNotReady` | `/readyz` 的 5xx 速率 > 0 持续 5m | critical | 入口/探针调用 `/readyz` 返回 503：PostgreSQL 或 Redis 不可用（readiness fail-closed，2s 超时）。排查两个依赖与副本日志；入口应已摘流。 |
-| `AegisFlowHighAPI5xxRate` | `/api/v1/*` 5xx 比例 > 5% 持续 10m（流量 ≥ 0.2 req/s） | critical | 业务 API 错误率高。看 dashboard 状态码/按路由面板与 `X-Request-ID` 日志；常见根因是 PG/Redis 压力而非路由 bug，结合 `AegisFlowNotReady` 与构建队列判断。 |
-| `AegisFlowHighLatencyP95` | `/api/v1/*` 聚合 p95 > 2s 持续 10m | warning | 延迟劣化。聚合 p95 是近似值，用 dashboard「p95 latency by route」定位慢路由；审计列表/构建列表的全量精确 `COUNT(*)` 与构建日志全量计数是已知慢查询（见 `deploy/README.md`「容量与性能基线」）。 |
-| `AegisFlowBuildMetricsMissing` | `absent(aegisflow_builds{job="aegisflow-api"})` 持续 10m | warning | 抓取时构建状态查询失败（PostgreSQL 异常），服务日志有 `metrics build gauges unavailable`；HTTP 指标不受影响，但队列告警暂时失明。 |
-| `AegisFlowBuildQueueStalled` | queued > 0 且 running == 0 持续 15m | warning | 构建队列停滞：没有副本持有构建 worker 租约（租约是 PostgreSQL 会话锁，只有持锁副本执行构建），或 worker 卡住。查副本日志 `build worker lease acquired`、崩溃循环、工作区/产物磁盘、卡住的构建；重启一个 standby 副本可触发接管。 |
-| `AegisFlowBuildQueueBacklog` | queued > 25 持续 30m | warning | 构建积压。若仍在推进，按连接预算（`workers + 8` 每副本）与宿主资源调大 `AEGIS_BUILD_WORKERS`；若不推进，应同时触发 `AegisFlowBuildQueueStalled`。见 `deploy/README.md`「构建容量与并发调优」。 |
+### AegisFlowAPIDown
+
+- **条件**：`up{job="aegisflow-api"} == 0` 持续 2m（每个副本一个 target，整个部署不可用时每个副本各一条，属预期）。
+- **级别**：critical。
+- **含义与处理**：某副本的 metrics target 抓不到：进程挂了、该副本未设置 `AEGIS_METRICS_ADDR`
+  （未开启 metrics 监听器）、监听地址/端口不对，或 Prometheus 到该副本的网络/端口被阻断。
+- **排查**：确认副本进程与编排状态；用 `GET /healthz` 判断进程、`GET /readyz` 判断依赖；核对该
+  副本的 `AEGIS_METRICS_ADDR` 与 `prometheus.yml` 的 target 是否一致。多副本时其余副本仍可服务，
+  入口应摘除该副本后重建。
+
+### AegisFlowNotReady
+
+- **条件**：`/readyz` 的 5xx 速率 > 0 持续 5m（仅当入口探针或合成监控真的调用 `/readyz` 时才会触发，需在目标旁记录探针周期）。
+- **级别**：critical。
+- **含义与处理**：`GET /readyz` 连续 5 分钟返回 5xx（`not_ready`）：readiness 对 PostgreSQL 与
+  Redis fail-closed（2s 超时），任一不可用即 503。排查两个依赖与副本日志；入口此时应已把该副本
+  摘流。若只有一个副本告警，先按单副本依赖连接问题处理；全部副本告警则按数据库/Redis 故障处理。
+
+### AegisFlowHighAPI5xxRate
+
+- **条件**：`/api/v1/*` 的 5xx 比例 > 5% 持续 10m，且同窗口流量 ≥ 0.2 req/s（低流量不触发）。
+- **级别**：critical。
+- **含义与处理**：业务 API 错误率高。看 dashboard 的状态码/按路由面板与副本 JSON 日志
+  （`X-Request-ID`），结合依赖健康（`/readyz`）判断。常见根因是 PostgreSQL/Redis 压力而非路由
+  bug；与 `AegisFlowNotReady`、构建队列面板对照，排除依赖侧问题后再按路由定位。
+
+### AegisFlowHighLatencyP95
+
+- **条件**：所有 `/api/v1/*` 路由的聚合 p95 > 2s 持续 10m（跨路由求和，是近似值）。
+- **级别**：warning。
+- **含义与处理**：延迟劣化。用 dashboard「p95 latency by route」面板定位慢路由（聚合 p95 只能
+  说明整体）。检查 PostgreSQL 慢查询（审计列表/构建列表的全量精确 `COUNT(*)` 与构建日志全量计数
+  是已知慢查询，见 `deploy/README.md`「容量与性能基线」）、Redis 延迟与连接池压力；告警作用于
+  服务自身，也会覆盖部署探测、LDAP、OIDC 等慢上游依赖。
+
+### AegisFlowBuildMetricsMissing
+
+- **条件**：`absent(aegisflow_builds{job="aegisflow-api"})` 持续 10m（target 仍在抓取）。
+- **级别**：warning。
+- **含义与处理**：抓取时 `StatusCounts` 查询失败（通常是 PostgreSQL 异常），服务日志出现
+  `metrics build gauges unavailable`。HTTP 请求指标不受影响，但构建队列告警在修复前失明；
+  按 PostgreSQL 连接/权限/慢查询排查。
+
+### AegisFlowBuildQueueStalled
+
+- **条件**：`sum(aegisflow_builds{job="aegisflow-api",status="queued"}) > 0` 且
+  `sum(aegisflow_builds{job="aegisflow-api",status="running"}) == 0` 持续 15m。
+- **级别**：warning。
+- **含义与处理**：构建队列停滞。构建 worker 租约是 PostgreSQL 会话锁，只有持锁副本执行构建；
+  没有副本持有租约（全部副本日志都没有 `build worker lease acquired`）、候选副本崩溃循环、
+  工作区/产物磁盘耗尽或 workspace watcher 卡住都会造成该现象。排查副本日志与磁盘；重试/取消
+  排队的构建，或重启一个 standby 副本触发租约接管。
+
+### AegisFlowBuildQueueBacklog
+
+- **条件**：`sum(aegisflow_builds{status="queued"}) > 25` 持续 30m。
+- **级别**：warning。
+- **含义与处理**：构建积压。若仍在推进，先确认连接预算（每副本 `AEGIS_BUILD_WORKERS + 8`）与
+  宿主 CPU/内存/磁盘后再调大 `AEGIS_BUILD_WORKERS`；若不推进，`AegisFlowBuildQueueStalled` 应同时
+  触发。见 `deploy/README.md`「构建容量与并发调优」。
 
 ### 可选 exporter 规则（默认注释）
 
 `alerts.yml` 末尾以注释给出依赖 exporter 的规则，启用前必须：
 
-- **PostgreSQL 连接饱和**：部署 `postgres_exporter` 并抓取 `postgres` job，确认
+#### AegisFlowPostgresConnectionsHigh
+
+- 部署 `postgres_exporter` 并抓取 `postgres` job，确认
   `pg_stat_activity_count{datname="aegisflow"}` 与 `pg_settings_max_connections` 存在。应用自身
   连接池使用量（每副本 `AEGIS_DB_MAX_OPEN`）没有指标，只能用服务端总连接数近似；连接预算仍是
   「副本数 × `AEGIS_DB_MAX_OPEN` + 迁移/备份/监控余量」。
-- **Redis 故障**：部署 `redis_exporter`，`redis_up == 0`。Redis 是共享登录限流与会话依赖，故障
-  时登录 fail-closed、`/readyz` 503。
-- **磁盘/产物目录**：部署 `node_exporter`，用 `node_filesystem_*` 监控产物/缓存卷余量；**按目录
-  的产物大小**需要 textfile collector + 自定义 gauge（例如定时 `du -sb` 写入
-  `aegisflow_artifact_dir_bytes`），当前服务不暴露该指标。注意产物目录按「成功构建速率 × 平均
-  产物大小 × 保留天数」规划，构建缓存是可丢弃数据。
+
+#### AegisFlowRedisDown
+
+- 部署 `redis_exporter`，`redis_up == 0`。Redis 是共享登录限流与会话依赖，故障时登录
+  fail-closed、`/readyz` 503。
+
+#### AegisFlowArtifactDiskLow
+
+- 部署 `node_exporter`，用 `node_filesystem_*` 监控产物/缓存卷余量（`mountpoint` 指向
+  `AEGIS_ARTIFACT_DIR`/`AEGIS_BUILD_CACHE_DIR` 所在文件系统）。产物目录按「成功构建速率 × 平均
+  产物大小 × 保留天数」规划，构建缓存是可丢弃数据；用 `cmd/artifact-gc` 清理或扩容。
+
+#### AegisFlowArtifactDirLarge
+
+- **示例，当前未提供活动规则**：按目录的产物大小需要 textfile collector + 自定义 gauge（例如
+  定时 `du -sb` 写入 `aegisflow_artifact_dir_bytes`），服务本身不暴露该指标；先补指标再启用
+  `alerts.yml` 中的示例规则。
 
 ## 校验
 
 - **本地**（无 Python/Docker 守护进程）：用仓库 Go 模块自带的 `goccy/go-yaml` 解析
   `prometheus.yml`/`alerts.yml`/provisioning 文件，用 Node `JSON.parse` 解析 dashboard，并断言
   关键字段（`rule_files`、`scrape_configs[].job_name`、规则 `alert/expr/for/labels.severity/
-  annotations.summary/annotations.runbook`、dashboard `uid/templating.DS_PROMETHEUS/panels`）。
+  annotations.summary/annotations.runbook`、dashboard `uid/templating.DS_PROMETHEUS/panels`）；
+  `TestMonitoringAssetsReferenceRealMetrics` 同时校验每条活动告警的 `annotations.runbook` 锚点在
+  本 README 的标题中**真实存在**（不只是前缀），避免链接 404。
 - **CI**：`.github/workflows/ci.yml` 的 `infra` 任务在既有 `docker compose config -q` 之外：
   `docker compose --profile monitoring config -q`（校验 profile 服务可解析）与 `python3` 的
-  YAML/JSON 结构断言（ubuntu-latest 预装 PyYAML；不引入新的 action/服务依赖）。
+  YAML/JSON 结构断言（ubuntu-latest 预装 PyYAML；不引入新的 action/服务依赖），并执行同样的
+  runbook 锚点存在性校验。
 - **真实生效未在本机验证**：本机没有运行 Prometheus/Grafana/Alertmanager，也没有触发真实告警；
   规则语义与 dashboard 面板的查询在本机只做了语法/结构校验。生产接入前应在预发按
   `deploy/README.md`「高可用拓扑」的故障演练清单验证「down / 5xx / 延迟 / 队列停滞」四类告警

@@ -31,7 +31,8 @@
   `monitoring` profile（Prometheus + Grafana）。`GET /metrics` 仍只存在于独立监听地址
   （`AEGIS_METRICS_ADDR`，默认关闭、无用户鉴权）。
 - **HA 拓扑与故障演练文档**：`deploy/README.md` 新增高可用章节：N 个无状态 API 副本 + 外部
-  PostgreSQL/Redis（主备或托管）、共享产物/缓存存储（NFS/S3）、入口健康检查（`/healthz` liveness、
+  PostgreSQL/Redis（主备或托管）、共享产物/缓存存储（目录后端 / NFS 共享卷；对象存储 S3 后端
+  不在本版本范围）、入口健康检查（`/healthz` liveness、
   `/readyz` readiness）、构建 worker 租约语义（部署级仅一个副本执行构建，副本内
   `AEGIS_BUILD_WORKERS` 并行）、迁移窗口、Redis 依赖、RPO/RTO 建议与故障演练清单。
 - **核心平台能力**（初始版本包含）：真实鉴权（短期 Bearer access token + HttpOnly refresh Cookie
