@@ -738,6 +738,24 @@ var Migrations = [][]string{{
 	 position INTEGER NOT NULL,
 	 path TEXT NOT NULL,
 	 PRIMARY KEY (project_id, position))`,
+}, {
+	// SSH deploy-key repository credentials (enhancement batch 4). The v21 table
+	// limited kind to https_token because SSH private keys were deliberately out
+	// of scope; this batch stores an ssh_key credential (an unencrypted OpenSSH
+	// or PEM private key plus the known_hosts file that pins the server host
+	// key) in the same write-only row. The sealed payload keeps the exact
+	// existing layout — AES-256-GCM, [12-byte nonce][ciphertext+tag], AAD
+	// aegisflow:repo_credential:<project_id> — but an ssh_key row seals a small
+	// JSON document {"private_key":...,"known_hosts":...} instead of the raw
+	// token; no column changes are needed, so the migration only relaxes the
+	// kind CHECK. The v21 CHECK was created inline, so PostgreSQL named it
+	// project_repo_credentials_kind_check; the DROP IF EXISTS keeps the
+	// migration safe to reason about while the named ADD restores exactly one
+	// constraint for both kinds. Existing https_token rows are untouched and
+	// remain readable by the previous release; the enum widening is a no-op for
+	// it, so this is a rolling-upgrade-safe additive migration.
+	`ALTER TABLE project_repo_credentials DROP CONSTRAINT IF EXISTS project_repo_credentials_kind_check`,
+	`ALTER TABLE project_repo_credentials ADD CONSTRAINT project_repo_credentials_kind_check CHECK(kind IN ('https_token','ssh_key'))`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

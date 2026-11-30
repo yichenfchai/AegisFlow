@@ -42,6 +42,11 @@ func TestCreateValidationAndUniqueness(t *testing.T) {
 		{Name: "valid-name", RepoURL: "https://user:pass@example.com/repo.git"},
 		{Name: "valid-name", RepoURL: "https://user@example.com/repo.git"},
 		{Name: "valid-name", RepoURL: "http://user:pass@127.0.0.1:8080/repo.git"},
+		// ssh:// URLs may carry a login name but never a password (the deploy key
+		// is the SSH secret), and the URL must have a host.
+		{Name: "valid-name", RepoURL: "ssh://git:secret@git.example.com/team/app.git"},
+		{Name: "valid-name", RepoURL: "ssh://git@/team/app.git"},
+		{Name: "valid-name", RepoURL: "ssh://"},
 		// Commands reject control characters (tab is legitimate whitespace; a
 		// NUL or ESC would corrupt the log row or exec).
 		{Name: "valid-name", BuildCommand: "echo\x00bad"},
@@ -67,6 +72,12 @@ func TestCreateValidationAndUniqueness(t *testing.T) {
 		{Name: "zeta-http", RepoURL: "http://git.internal.example/team/zeta.git"},
 		// Tab is the one control character a single-line command may contain.
 		{Name: "tab-command", BuildCommand: "echo\tok"},
+		// SSH repositories: both the ssh:// form (with an optional port) and the
+		// scp-like git@host:path form are accepted; the login name is transport
+		// syntax, not an inline credential. These can carry a deploy-key
+		// credential.
+		{Name: "eta-ssh", RepoURL: "ssh://git@github.com/example/eta.git"},
+		{Name: "theta-ssh-port", RepoURL: "ssh://git@git.example.com:2222/team/theta.git"},
 	} {
 		if _, err := s.Create(ctx, testActor, input); err != nil {
 			t.Fatalf("Create(%q) error = %v", input.Name, err)

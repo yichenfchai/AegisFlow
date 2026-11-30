@@ -494,9 +494,10 @@ func run(logger *slog.Logger) error {
 // worker's provider interface (primitives only). The adapter lives in the
 // entrypoint so internal/builds never imports the credential store, and the
 // "no credential configured" result is distinguished from a load/decrypt
-// failure: only the latter fails a build. The credential's bound repository URL
-// travels with it so the worker can fail closed when a project repoUrl changed
-// after the token was saved.
+// failure: only the latter fails a build. The credential's kind and bound
+// repository URL travel with it so the worker can fail closed when a project
+// repoUrl changed after the credential was saved or when the stored kind does
+// not match the build's repository transport.
 type buildRepoCredentials struct {
 	service *repoauth.Service
 }
@@ -509,5 +510,12 @@ func (a buildRepoCredentials) ForBuild(ctx context.Context, projectID string) (b
 	if err != nil {
 		return builds.RepoCredential{}, false, err
 	}
-	return builds.RepoCredential{Username: credential.Username, Token: credential.Token, RepoURL: credential.RepoURL}, true, nil
+	return builds.RepoCredential{
+		Kind:       credential.Kind,
+		Username:   credential.Username,
+		Token:      credential.Token,
+		PrivateKey: credential.PrivateKey,
+		KnownHosts: credential.KnownHosts,
+		RepoURL:    credential.RepoURL,
+	}, true, nil
 }

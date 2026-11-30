@@ -110,21 +110,28 @@ export const projectsAPI = {
 }
 
 /**
- * 私有仓库凭据（批次 H1）。本批只支持 `https_token`：可选用户名 + token/密码，
- * 以 HTTP Basic 认证用于 GitHub PAT、GitLab token、私有 registry 等；SSH 私钥
- * 明确不支持（服务端返回 400）。
+ * 私有仓库凭据（批次 H1 / 增强批次 4）。支持两种 kind：
+ * - `https_token`：可选用户名 + token/密码，以 HTTP Basic 认证用于 GitHub PAT、
+ *   GitLab token、私有 registry 等；
+ * - `ssh_key`：无口令的 OpenSSH/PEM 私钥（deploy key）+ known_hosts 内容，构建时由
+ *   worker 通过 GIT_SSH_COMMAND 注入（StrictHostKeyChecking=yes、IdentitiesOnly、
+ *   BatchMode）。
  *
- * 安全属性：token 只出现在 PUT 请求体里，服务端以 AES-256-GCM 加密存储，任何
- * 接口都不回显；元数据只有 configured/kind/username/更新人/更新时间。本模块只
- * 传递请求与响应，绝不把 token 写入 localStorage、全局 store 或日志。
+ * 安全属性：token、私钥与 known_hosts 只出现在 PUT 请求体里，服务端以 AES-256-GCM
+ * 加密存储，任何接口都不回显；元数据只有 configured/kind/username/更新人/更新时间。
+ * 本模块只传递请求与响应，绝不把凭据写入 localStorage、全局 store 或日志。
  */
-export type RepoCredentialKind = 'https_token'
+export type RepoCredentialKind = 'https_token' | 'ssh_key'
+
+/** SSH 私钥与 known_hosts 的服务端上限（与 backend repoauth 对齐）。 */
+export const MAX_SSH_PRIVATE_KEY_BYTES = 32 * 1024
+export const MAX_SSH_KNOWN_HOSTS_BYTES = 32 * 1024
 
 export interface RepoCredentialMetadata {
   configured: boolean
-  /** 已配置时为 https_token；未配置时缺省 */
+  /** 已配置时为 https_token 或 ssh_key；未配置时缺省 */
   kind?: RepoCredentialKind
-  /** 可选用户名；空表示构建时使用 x-access-token 占位符 */
+  /** 可选用户名（仅 https_token）；空表示构建时使用 x-access-token 占位符 */
   username?: string
   /** 最近一次更新的操作人用户名（仅展示） */
   updatedByUsername?: string
@@ -132,11 +139,9 @@ export interface RepoCredentialMetadata {
   updatedAt?: number
 }
 
-export interface RepoCredentialInput {
-  kind: RepoCredentialKind
-  username?: string
-  token: string
-}
+export type RepoCredentialInput =
+  | { kind: 'https_token'; username?: string; token: string }
+  | { kind: 'ssh_key'; privateKey: string; knownHosts: string }
 
 /**
  * 本机回环主机（与后端 repoauth 规则对齐）：localhost（不区分大小写）、
@@ -186,6 +191,42 @@ export function repoURLIsNonLoopbackHTTP(repoUrl: string): boolean {
   return parsed !== null && parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)
 }
 
+/**
+ * 该仓库地址是否允许保存 SSH 私钥凭据（与后端 repoauth.validateSSHRepoURL 对齐）：
+ * `ssh://` URL（可带 git@ 登录名与端口；不得带密码、query 或 fragment）或
+ * scp-like `git@host:path` / `user@host:path`；允许的登录名是 SSH 传输语法而不是
+ * 内联凭据。file:///、本地路径与 http(s) URL 一律不允许。
+ */
+export function repoURLSupportsSSHKey(repoUrl: string): boolean {
+  const value = repoUrl.trim()
+  if (/^ssh:\/\//i.test(value)) {
+    try {
+      const parsed = new URL(value)
+      if (parsed.hostname === '') return false
+      if (parsed.password !== '') return false
+      if (parsed.search !== '' || parsed.hash !== '') return false
+      return true
+    } catch {
+      return false
+    }
+  }
+  return /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\s]+$/.test(value)
+}
+
+/**
+ * 所选凭据类型与仓库地址的传输方式是否匹配（任一方向都不允许）：
+ * https_token 只接受 http(s)（https 或本机回环 http），ssh_key 只接受 SSH 形式。
+ * 用于仓库地址是「另一种凭据支持的地址」时给出针对性的不匹配提示。
+ */
+export function repoURLKindMismatch(repoUrl: string, kind: RepoCredentialKind): boolean {
+  return kind === 'https_token' ? repoURLSupportsSSHKey(repoUrl) : repoURLSupportsCredential(repoUrl)
+}
+
+/** 所选凭据类型能否用于该仓库地址（与后端一致）。 */
+export function repoURLSupportsCredentialKind(repoUrl: string, kind: RepoCredentialKind): boolean {
+  return kind === 'https_token' ? repoURLSupportsCredential(repoUrl) : repoURLSupportsSSHKey(repoUrl)
+}
+
 export const repoCredentialsAPI = {
   get: (projectId: string) =>
     apiRequest<RepoCredentialMetadata>(`/projects/${encodeURIComponent(projectId)}/repo-credential`),
@@ -202,6 +243,7 @@ export const repoCredentialsAPI = {
 
 export const REPO_CREDENTIAL_KIND_TEXT: Record<RepoCredentialKind, string> = {
   https_token: 'HTTPS Token',
+  ssh_key: 'SSH 私钥（Deploy Key）',
 }
 
 export const PROJECT_VISIBILITY_TEXT: Record<ProjectVisibility, string> = {

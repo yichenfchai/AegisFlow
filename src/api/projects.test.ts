@@ -3,7 +3,10 @@ import {
   projectsAPI,
   repoCredentialsAPI,
   repoURLIsNonLoopbackHTTP,
+  repoURLKindMismatch,
   repoURLSupportsCredential,
+  repoURLSupportsCredentialKind,
+  repoURLSupportsSSHKey,
   REPO_CREDENTIAL_KIND_TEXT,
   type RepoCredentialMetadata,
 } from './projects'
@@ -68,6 +71,29 @@ describe('repoCredentialsAPI', () => {
     apiRequestMock.mockResolvedValueOnce({ cleared: true })
     await expect(repoCredentialsAPI.clear('proj-1')).resolves.toEqual({ cleared: true })
     expect(apiRequestMock).toHaveBeenCalledWith('/projects/proj-1/repo-credential', { method: 'DELETE' })
+  })
+
+  it('stores an SSH deploy key with the documented ssh_key payload', async () => {
+    const privateKey = '-----BEGIN OPENSSH PRIVATE KEY-----\nTESTKEYBODY\n-----END OPENSSH PRIVATE KEY-----'
+    const knownHosts = 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest'
+    apiRequestMock.mockResolvedValueOnce({ configured: true, kind: 'ssh_key' })
+    await repoCredentialsAPI.set('proj-1', { kind: 'ssh_key', privateKey, knownHosts })
+    expect(apiRequestMock).toHaveBeenCalledTimes(1)
+    expect(apiRequestMock).toHaveBeenCalledWith('/projects/proj-1/repo-credential', {
+      method: 'PUT',
+      // The key material exists only in the request body; the response type has
+      // no privateKey/knownHosts field.
+      body: JSON.stringify({ kind: 'ssh_key', privateKey, knownHosts }),
+    })
+  })
+
+  it('reads ssh_key metadata without any key field', async () => {
+    const sshMetadata: RepoCredentialMetadata = { configured: true, kind: 'ssh_key', updatedAt: 1_790_000_001 }
+    apiRequestMock.mockResolvedValueOnce(sshMetadata)
+    await expect(repoCredentialsAPI.get('proj-1')).resolves.toEqual(sshMetadata)
+    expect(sshMetadata).not.toHaveProperty('username')
+    expect(sshMetadata).not.toHaveProperty('privateKey')
+    expect(sshMetadata).not.toHaveProperty('knownHosts')
   })
 
   it('propagates the localized ApiError unchanged (503 secrets_not_configured)', async () => {
@@ -145,9 +171,61 @@ describe('repoURLIsNonLoopbackHTTP', () => {
   })
 })
 
+describe('repoURLSupportsSSHKey', () => {
+  it('accepts ssh:// URLs (with a login name and port) and scp-like forms', () => {
+    for (const supported of [
+      'git@github.com:example/private.git',
+      'deploy@git.example.com:team/app.git',
+      'ssh://git@github.com/example/private.git',
+      'ssh://git@git.example.com:2222/team/app.git',
+      'ssh://github.com/example/private.git',
+      '  ssh://git@github.com/example/private.git  ',
+    ]) {
+      expect(repoURLSupportsSSHKey(supported)).toBe(true)
+    }
+  })
+
+  it('rejects http(s), inline ssh passwords, malformed URLs and local paths', () => {
+    for (const unsupported of [
+      '',
+      'https://github.com/example/private.git',
+      'http://localhost:8080/team/app.git',
+      'ssh://git:secret@git.example.com/team/app.git',
+      'ssh://',
+      'ssh://git@/team/app.git',
+      'ssh://git@git.example.com/team/app.git?ref=main',
+      'git@github.com',
+      'file:///srv/repos/app',
+      '/srv/repos/app',
+      'D:\\repos\\app',
+    ]) {
+      expect(repoURLSupportsSSHKey(unsupported)).toBe(false)
+    }
+  })
+})
+
+describe('repoURLKindMismatch and repoURLSupportsCredentialKind', () => {
+  it('matches each kind to its transport in both directions', () => {
+    expect(repoURLSupportsCredentialKind('https://github.com/a/b.git', 'https_token')).toBe(true)
+    expect(repoURLSupportsCredentialKind('https://github.com/a/b.git', 'ssh_key')).toBe(false)
+    expect(repoURLSupportsCredentialKind('git@github.com:a/b.git', 'ssh_key')).toBe(true)
+    expect(repoURLSupportsCredentialKind('git@github.com:a/b.git', 'https_token')).toBe(false)
+    expect(repoURLSupportsCredentialKind('file:///srv/repos/app', 'https_token')).toBe(false)
+    expect(repoURLSupportsCredentialKind('file:///srv/repos/app', 'ssh_key')).toBe(false)
+
+    expect(repoURLKindMismatch('https://github.com/a/b.git', 'ssh_key')).toBe(true)
+    expect(repoURLKindMismatch('git@github.com:a/b.git', 'https_token')).toBe(true)
+    expect(repoURLKindMismatch('git@github.com:a/b.git', 'ssh_key')).toBe(false)
+    expect(repoURLKindMismatch('https://github.com/a/b.git', 'https_token')).toBe(false)
+  })
+})
+
 describe('REPO_CREDENTIAL_KIND_TEXT', () => {
-  it('localizes the supported kind', () => {
-    expect(REPO_CREDENTIAL_KIND_TEXT).toEqual({ https_token: 'HTTPS Token' })
+  it('localizes the supported kinds', () => {
+    expect(REPO_CREDENTIAL_KIND_TEXT).toEqual({
+      https_token: 'HTTPS Token',
+      ssh_key: 'SSH 私钥（Deploy Key）',
+    })
   })
 })
 
