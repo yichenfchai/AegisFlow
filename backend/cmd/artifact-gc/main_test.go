@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -292,5 +295,234 @@ func TestRunRejectsUnexpectedPositional(t *testing.T) {
 	cliTestEnv(t)
 	if _, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30", "apply"}) }); err == nil {
 		t.Fatal("positional argument ignored")
+	}
+}
+
+// fakeGCS3Bucket is a minimal path-style S3-compatible endpoint for the CLI
+// integration tests: it stores/seeds/deletes objects in memory and answers the
+// S3 NoSuchKey 404 shape. It exists so the command's s3 wiring (config → store →
+// GC) is exercised end to end without a real object store.
+type fakeGCS3Bucket struct {
+	bucket  string
+	server  *httptest.Server
+	mu      sync.Mutex
+	objects map[string][]byte
+	deletes int
+}
+
+// newFakeGCS3Bucket starts the fake endpoint.
+func newFakeGCS3Bucket(t *testing.T, bucket string) *fakeGCS3Bucket {
+	t.Helper()
+	fake := &fakeGCS3Bucket{bucket: bucket, objects: make(map[string][]byte)}
+	fake.server = httptest.NewServer(http.HandlerFunc(fake.handle))
+	t.Cleanup(fake.server.Close)
+	return fake
+}
+
+// seed stores one object directly, as if a build had uploaded it.
+func (f *fakeGCS3Bucket) seed(key string, content []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.objects[key] = append([]byte(nil), content...)
+}
+
+// has reports whether one object is still stored.
+func (f *fakeGCS3Bucket) has(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.objects[key]
+	return ok
+}
+
+// count reports how many objects are stored.
+func (f *fakeGCS3Bucket) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.objects)
+}
+
+// handle implements the GET/DELETE/PUT subset the command uses.
+func (f *fakeGCS3Bucket) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw := strings.TrimPrefix(r.URL.Path, "/")
+	bucket, key, ok := strings.Cut(raw, "/")
+	if !ok || bucket != f.bucket {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		content, exists := f.objects[key]
+		if !exists {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(content)
+	case http.MethodDelete:
+		f.deletes++
+		delete(f.objects, key)
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodPut:
+		content, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		f.objects[key] = content
+		w.WriteHeader(http.StatusOK)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// setS3CLIEnv switches the command environment to the S3 backend and clears the
+// local directory (the two are mutually exclusive in this configuration).
+func setS3CLIEnv(t *testing.T, fake *fakeGCS3Bucket) {
+	t.Helper()
+	t.Setenv("AEGIS_ARTIFACT_STORAGE", "s3")
+	t.Setenv("AEGIS_ARTIFACT_S3_ENDPOINT", fake.server.URL)
+	t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", fake.bucket)
+	t.Setenv("AEGIS_ARTIFACT_S3_ACCESS_KEY", "fake-access-key")
+	t.Setenv("AEGIS_ARTIFACT_S3_SECRET_KEY", "fake-secret-key")
+	t.Setenv("AEGIS_ARTIFACT_DIR", "")
+}
+
+// TestRunS3BackendApplyAndOrphanRejection proves the CLI works end to end against
+// an S3-compatible bucket: the dry run reports without deleting, -apply deletes
+// the old object and row, and -prune-orphans is refused with a pointer to the
+// bucket lifecycle policy because an object store has no directory tree to walk.
+func TestRunS3BackendApplyAndOrphanRejection(t *testing.T) {
+	db, root := cliTestEnv(t)
+	fake := newFakeGCS3Bucket(t, "aegis-artifacts")
+	now := time.Now()
+	oldBuild, oldArtifact, oldKey := seedCLIArtifact(t, db, root, now.Add(-40*24*time.Hour).Unix(), "")
+	_ = oldBuild
+	fake.seed(oldKey, []byte("artifact bytes"))
+	_, newArtifact, newKey := seedCLIArtifact(t, db, root, now.Unix(), "")
+	fake.seed(newKey, []byte("artifact bytes"))
+	setS3CLIEnv(t, fake)
+
+	// -prune-orphans is local-only and must fail before any row or object moves.
+	_, _, err := captureRun(t, func() error {
+		return run([]string{"-retention-days", "30", "-apply", "-prune-orphans"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "lifecycle") || !strings.Contains(err.Error(), "local") {
+		t.Fatalf("s3 prune-orphans error = %v", err)
+	}
+	if fake.deletes != 0 || fake.count() != 2 || artifactRowCount(t, db) != 2 {
+		t.Fatalf("rejected prune touched state: deletes=%d objects=%d rows=%d", fake.deletes, fake.count(), artifactRowCount(t, db))
+	}
+
+	// Dry run: reports the S3 backend and deletes nothing.
+	stdout, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "storage=s3") || !strings.Contains(stdout, "would_delete_rows=1") || strings.Contains(stdout, "storage=local") {
+		t.Fatalf("s3 dry-run output = %q", stdout)
+	}
+	if fake.deletes != 0 || fake.count() != 2 || artifactRowCount(t, db) != 2 {
+		t.Fatalf("s3 dry run changed state: deletes=%d objects=%d rows=%d", fake.deletes, fake.count(), artifactRowCount(t, db))
+	}
+
+	// Apply: the old object and row are deleted, the fresh pair stays.
+	stdout, _, err = captureRun(t, func() error { return run([]string{"-retention-days", "30", "-apply"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "storage=s3") || !strings.Contains(stdout, "deleted_rows=1") {
+		t.Fatalf("s3 apply output = %q", stdout)
+	}
+	if fake.has(oldKey) {
+		t.Fatal("apply kept the old S3 object")
+	}
+	if !fake.has(newKey) {
+		t.Fatal("apply deleted the fresh S3 object")
+	}
+	var oldRows, newRows int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM build_artifacts WHERE id=$1`, oldArtifact).Scan(&oldRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM build_artifacts WHERE id=$1`, newArtifact).Scan(&newRows); err != nil {
+		t.Fatal(err)
+	}
+	if oldRows != 0 || newRows != 1 {
+		t.Fatalf("s3 apply rows old=%d new=%d", oldRows, newRows)
+	}
+}
+
+// TestRunS3ConfigValidation covers the fail-closed configuration matrix of the
+// maintenance command: the backend switch and its variables are validated before
+// any object is touched, a local directory is rejected in s3 mode, credentials
+// are never echoed, and a corrupt storage key is still reported as a failure.
+func TestRunS3ConfigValidation(t *testing.T) {
+	db, root := cliTestEnv(t)
+	fake := newFakeGCS3Bucket(t, "aegis-artifacts")
+	seedCLIArtifact(t, db, root, time.Now().Add(-40*24*time.Hour).Unix(), "")
+	setS3CLIEnv(t, fake)
+	_ = db
+
+	// An invalid mode fails before anything else.
+	t.Setenv("AEGIS_ARTIFACT_STORAGE", "minio")
+	if _, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30"}) }); err == nil {
+		t.Fatal("invalid storage mode accepted")
+	}
+	setS3CLIEnv(t, fake)
+
+	// A stale local directory in s3 mode fails closed.
+	t.Setenv("AEGIS_ARTIFACT_DIR", t.TempDir())
+	if _, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30"}) }); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_DIR") {
+		t.Fatalf("local directory in s3 mode error = %v", err)
+	}
+	setS3CLIEnv(t, fake)
+
+	// Missing required values fail closed and never echo the secret.
+	for _, tc := range []struct{ key, value, want string }{
+		{"AEGIS_ARTIFACT_S3_ENDPOINT", "", "AEGIS_ARTIFACT_S3_ENDPOINT"},
+		{"AEGIS_ARTIFACT_S3_BUCKET", "", "AEGIS_ARTIFACT_S3_BUCKET"},
+		{"AEGIS_ARTIFACT_S3_ACCESS_KEY", "", "AEGIS_ARTIFACT_S3_ACCESS_KEY"},
+		{"AEGIS_ARTIFACT_S3_SECRET_KEY", "", "AEGIS_ARTIFACT_S3_SECRET_KEY"},
+		{"AEGIS_ARTIFACT_S3_BUCKET", "Bad_Bucket", "AEGIS_ARTIFACT_S3_BUCKET"},
+	} {
+		setS3CLIEnv(t, fake)
+		t.Setenv(tc.key, tc.value)
+		_, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30"}) })
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s=%q error = %v", tc.key, tc.value, err)
+		}
+		if tc.key == "AEGIS_ARTIFACT_S3_SECRET_KEY" && strings.Contains(err.Error(), "fake-secret-key") {
+			t.Fatalf("configuration error echoes the secret: %v", err)
+		}
+	}
+	// Local mode rejects S3 variables instead of ignoring them.
+	t.Setenv("AEGIS_ARTIFACT_STORAGE", "local")
+	t.Setenv("AEGIS_ARTIFACT_DIR", root)
+	if _, _, err := captureRun(t, func() error { return run([]string{"-retention-days", "30"}) }); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_S3_") {
+		t.Fatalf("s3 variable in local mode error = %v", err)
+	}
+}
+
+// TestRunS3FailureRowKeepsObject proves a corrupt storage key is a counted
+// failure (non-zero exit, row kept) and never reaches the bucket.
+func TestRunS3FailureRowKeepsObject(t *testing.T) {
+	db, root := cliTestEnv(t)
+	fake := newFakeGCS3Bucket(t, "aegis-artifacts")
+	setS3CLIEnv(t, fake)
+	_, _, _ = seedCLIArtifact(t, db, root, time.Now().Add(-40*24*time.Hour).Unix(), "../escape.txt")
+	_, stderr, err := captureRun(t, func() error {
+		return run([]string{"-retention-days", "30", "-apply"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "could not be processed") {
+		t.Fatalf("failing s3 pass error = %v (stderr=%q)", err, stderr)
+	}
+	if artifactRowCount(t, db) != 1 {
+		t.Fatalf("failing row deleted: %d", artifactRowCount(t, db))
+	}
+	if fake.deletes != 0 {
+		t.Fatalf("invalid key produced %d S3 deletes", fake.deletes)
 	}
 }

@@ -392,6 +392,69 @@ func TestArtifactStorageStartupWiring(t *testing.T) {
 	}
 }
 
+// TestS3ArtifactStorageStartupWiring proves the enhancement-batch-5 backend
+// switch is wired into cmd/server: a valid s3 configuration logs the enabled S3
+// backend without requiring a local directory, while a missing S3 variable or a
+// stale local directory fails startup before the unreachable database is even
+// touched and never echoes a credential. Only the startup lines written before
+// the connection attempt are inspected, because the process then exits for the
+// deliberately unreachable database/Redis.
+func TestS3ArtifactStorageStartupWiring(t *testing.T) {
+	bin := buildServer(t)
+	run := func(overrides map[string]string) string {
+		base := map[string]string{
+			"AEGIS_DATABASE_URL":           "postgres://user:pass@127.0.0.1:1/aegis?sslmode=disable",
+			"AEGIS_REDIS_URL":              "redis://127.0.0.1:1/0",
+			"AEGIS_JWT_SECRET":             strings.Repeat("s", 32),
+			"AEGIS_ARTIFACT_DIR":           "",
+			"AEGIS_ARTIFACT_STORAGE":       "s3",
+			"AEGIS_ARTIFACT_S3_ENDPOINT":   "http://127.0.0.1:9000",
+			"AEGIS_ARTIFACT_S3_BUCKET":     "aegis-artifacts",
+			"AEGIS_ARTIFACT_S3_ACCESS_KEY": "access-key-do-not-echo",
+			"AEGIS_ARTIFACT_S3_SECRET_KEY": "secret-key-do-not-echo",
+		}
+		for key, value := range overrides {
+			base[key] = value
+		}
+		cmd := exec.Command(bin)
+		cmd.Env = envWith(base)
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		_ = cmd.Run() // the process is expected to exit for the unreachable database
+		return output.String()
+	}
+
+	// A complete s3 configuration enables the feature and logs the backend; no
+	// local directory exists or is created.
+	out := run(nil)
+	if !strings.Contains(out, "build artifact storage enabled") || !strings.Contains(out, `"backend":"s3"`) || !strings.Contains(out, `"bucket":"aegis-artifacts"`) {
+		t.Fatalf("startup output does not report the s3 artifact backend: %s", out)
+	}
+	if strings.Contains(out, "access-key-do-not-echo") || strings.Contains(out, "secret-key-do-not-echo") {
+		t.Fatalf("startup output leaked an artifact credential: %s", out)
+	}
+
+	// Missing required values and a stale local directory fail startup; the
+	// failure names the variable and never echoes a credential.
+	for _, tc := range []struct{ key, value, want string }{
+		{"AEGIS_ARTIFACT_S3_BUCKET", "", "AEGIS_ARTIFACT_S3_BUCKET"},
+		{"AEGIS_ARTIFACT_S3_ENDPOINT", "", "AEGIS_ARTIFACT_S3_ENDPOINT"},
+		{"AEGIS_ARTIFACT_S3_SECRET_KEY", "", "AEGIS_ARTIFACT_S3_SECRET_KEY"},
+		{"AEGIS_ARTIFACT_DIR", t.TempDir(), "AEGIS_ARTIFACT_DIR"},
+		{"AEGIS_ARTIFACT_STORAGE", "minio", "AEGIS_ARTIFACT_STORAGE"},
+		{"AEGIS_ARTIFACT_S3_BUCKET", "Bad_Bucket", "AEGIS_ARTIFACT_S3_BUCKET"},
+	} {
+		out := run(map[string]string{tc.key: tc.value})
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("%s invalid: startup output does not name the switch: %s", tc.key, out)
+		}
+		if strings.Contains(out, "access-key-do-not-echo") || strings.Contains(out, "secret-key-do-not-echo") {
+			t.Fatalf("%s invalid: startup output leaked an artifact credential: %s", tc.key, out)
+		}
+	}
+}
+
 // TestBuildWorkersStartupWiring proves cmd/server validates
 // AEGIS_BUILD_WORKERS before it touches any dependency and reports the
 // configured concurrency in its startup log: an invalid value fails closed and

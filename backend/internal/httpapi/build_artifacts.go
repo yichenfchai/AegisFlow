@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -32,9 +33,11 @@ func (s *Server) listBuildArtifacts(c *gin.Context) {
 // downloadBuildArtifact streams one stored artifact with the bearer-authenticated
 // API: Content-Type is always application/octet-stream, the file name is an
 // ASCII-safe base name, ETag is the content SHA-256 and caching is explicitly
-// private/no-store. A row whose file was removed from the storage directory is a
-// 404; when the file exists but its size disagrees with the database row the
-// response uses the actual length and logs a path-free warning.
+// private/no-store. A row whose stored object was removed (local directory or S3
+// bucket) is a 404; the persisted size is the response length, and for the local
+// backend a file whose size disagrees with the database row is served with the
+// actual length and a path-free warning (an object store returns exactly the
+// stored object, so the row is authoritative there).
 func (s *Server) downloadBuildArtifact(c *gin.Context) {
 	if s.builds == nil {
 		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
@@ -42,35 +45,42 @@ func (s *Server) downloadBuildArtifact(c *gin.Context) {
 	}
 	buildID := c.Param("id")
 	artifactID := c.Param("artifactId")
-	artifact, file, err := s.builds.OpenArtifact(c.Request.Context(), actorFrom(c), buildID, artifactID)
+	artifact, reader, err := s.builds.OpenArtifact(c.Request.Context(), actorFrom(c), buildID, artifactID)
 	if err != nil {
 		s.buildError(c, err)
 		return
 	}
-	defer file.Close()
-	s.streamArtifact(c, buildID, artifact, file)
+	defer reader.Close()
+	s.streamArtifact(c, buildID, artifact, reader)
 }
 
 // streamArtifact writes one opened artifact with the shared download contract:
 // Content-Type is always application/octet-stream, the file name is an ASCII-safe
 // base name, ETag is the content SHA-256 and caching is explicitly
-// private/no-store. A file whose size disagrees with the database row is served
-// with the actual length and a path-free warning (the file is what gets served;
-// the row is only the reporting source of truth). The write deadline is cleared
-// because a large download may outlive the server's global WriteTimeout.
-func (s *Server) streamArtifact(c *gin.Context, buildID string, artifact *builds.Artifact, file *os.File) {
-	info, err := file.Stat()
-	if err != nil {
-		s.logger.ErrorContext(c.Request.Context(), "build artifact stat failed", "requestId", requestID(c),
-			"buildId", buildID, "artifactId", artifact.ID, "error", err)
-		s.fail(c, 404, "not_found", "resource not found")
-		return
-	}
-	length := info.Size()
-	if artifact.Size != length {
-		s.logger.WarnContext(c.Request.Context(), "build artifact size mismatch; serving the file's actual length",
-			"requestId", requestID(c), "buildId", buildID, "artifactId", artifact.ID,
-			"recordedSize", artifact.Size, "actualSize", length)
+// private/no-store. The row's size is the response length; the local backend
+// returns an *os.File, and a local file whose size disagrees with the database row
+// is served with the actual length and a path-free warning (the file is what gets
+// served; the row is only the reporting source of truth). The write deadline is
+// cleared because a large download may outlive the server's global WriteTimeout.
+func (s *Server) streamArtifact(c *gin.Context, buildID string, artifact *builds.Artifact, reader io.ReadCloser) {
+	length := artifact.Size
+	// The local backend opens a real file: its size is authoritative and a
+	// mismatch is worth a warning (an object store returns exactly the object it
+	// stores, so the database row stays the only length source there).
+	if file, ok := reader.(*os.File); ok {
+		info, err := file.Stat()
+		if err != nil {
+			s.logger.ErrorContext(c.Request.Context(), "build artifact stat failed", "requestId", requestID(c),
+				"buildId", buildID, "artifactId", artifact.ID, "error", err)
+			s.fail(c, 404, "not_found", "resource not found")
+			return
+		}
+		length = info.Size()
+		if artifact.Size != length {
+			s.logger.WarnContext(c.Request.Context(), "build artifact size mismatch; serving the file's actual length",
+				"requestId", requestID(c), "buildId", buildID, "artifactId", artifact.ID,
+				"recordedSize", artifact.Size, "actualSize", length)
+		}
 	}
 	// A large download may outlive the server's global WriteTimeout; the same
 	// explicit-clearing used by the SSE stream keeps the copy from being cut off.
@@ -83,7 +93,7 @@ func (s *Server) streamArtifact(c *gin.Context, buildID string, artifact *builds
 	c.Header("Content-Disposition", `attachment; filename="`+artifactDownloadFilename(artifact.Name)+`"`)
 	c.Header("ETag", `"`+artifact.SHA256+`"`)
 	c.Header("Cache-Control", "private, no-store")
-	c.DataFromReader(http.StatusOK, length, "application/octet-stream", file, nil)
+	c.DataFromReader(http.StatusOK, length, "application/octet-stream", reader, nil)
 }
 
 // artifactDownloadFilename renders the ASCII-safe Content-Disposition file name.

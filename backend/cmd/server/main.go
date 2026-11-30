@@ -84,11 +84,22 @@ func run(logger *slog.Logger) error {
 		logger.Info("build commands run as a dedicated OS account",
 			"sandbox", string(cfg.BuildSandbox), "user", cfg.BuildUser)
 	}
-	// Build-artifact storage is opt-in (batch H3). The configured directory was
-	// validated, created and probed by config.Load; only its presence and the
-	// per-build limits are logged, never the host path itself.
-	if cfg.ArtifactDir != "" {
-		logger.Info("build artifact storage enabled", "maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+	// Build-artifact storage is opt-in (batch H3) and its backend is selectable
+	// since enhancement batch 5. The local directory was validated, created and
+	// probed by config.Load; the s3 configuration was validated there too. Only
+	// the presence, the backend and the per-build limits are logged: the host
+	// path, the endpoint and the credentials are never echoed.
+	if cfg.ArtifactsEnabled() {
+		if cfg.ArtifactStorage == config.ArtifactStorageS3 {
+			logger.Info("build artifact storage enabled", "backend", "s3", "bucket", cfg.ArtifactS3.Bucket,
+				"pathStyle", cfg.ArtifactS3.PathStyle, "region", cfg.ArtifactS3.Region,
+				"maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+			if cfg.ArtifactS3.InsecureSkipVerify {
+				logger.Warn("artifact storage TLS certificate verification is disabled (AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY); this is a testing fallback for a self-signed endpoint and must not be used in production")
+			}
+		} else {
+			logger.Info("build artifact storage enabled", "backend", "local", "maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+		}
 	} else {
 		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
 	}
@@ -221,8 +232,9 @@ func run(logger *slog.Logger) error {
 	registry := projects.New(db)
 	// Project artifact globs are only accepted when artifact storage exists: a
 	// project cannot promise files the deployment never stores. The same switch
-	// enables the worker's collection and the download routes.
-	registry.WithArtifactPathsEnabled(cfg.ArtifactDir != "")
+	// enables the worker's collection and the download routes; with the s3 backend
+	// the validated configuration alone enables it (no local directory needed).
+	registry.WithArtifactPathsEnabled(cfg.ArtifactsEnabled())
 	// Project cache globs follow the same rule: a project cannot promise a build
 	// cache the deployment never stores.
 	registry.WithCachePathsEnabled(cfg.BuildCacheDir != "")
@@ -267,14 +279,34 @@ func run(logger *slog.Logger) error {
 	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout).
 		WithWorkers(cfg.BuildWorkers).
 		WithRepoCredentials(buildRepoCredentials{service: repoCredentials}).
-		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
-		// the limits always carry their documented defaults.
-		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles).
 		// An unset AEGIS_ARTIFACT_DOWNLOAD_SECRET keeps signed distribution off:
 		// no URL in deploy payloads and the public endpoint answers 503.
 		WithArtifactDistribution(cfg.ArtifactDownloadSecret, cfg.PublicBaseURL, cfg.ArtifactDownloadTTL).
 		// An unset AEGIS_BUILD_CACHE_DIR keeps restore and save disabled.
 		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles)
+	// Artifact storage backend: the local directory keeps the pre-S3 behavior and
+	// its unset directory disables collection/download; the s3 backend streams to
+	// the configured bucket and needs no local directory. Both share the same
+	// per-build limits.
+	if cfg.ArtifactStorage == config.ArtifactStorageS3 {
+		artifactStore, storeErr := builds.NewS3ArtifactStore(builds.S3ArtifactOptions{
+			Endpoint:           cfg.ArtifactS3.Endpoint,
+			Bucket:             cfg.ArtifactS3.Bucket,
+			AccessKey:          cfg.ArtifactS3.AccessKey,
+			SecretKey:          cfg.ArtifactS3.SecretKey,
+			Region:             cfg.ArtifactS3.Region,
+			PathStyle:          cfg.ArtifactS3.PathStyle,
+			Prefix:             cfg.ArtifactS3.Prefix,
+			InsecureSkipVerify: cfg.ArtifactS3.InsecureSkipVerify,
+			TLSConfig:          cfg.TLS.ClientConfig,
+		})
+		if storeErr != nil {
+			return storeErr
+		}
+		pipeline.WithArtifactStore(artifactStore, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
+	} else {
+		pipeline.WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
+	}
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
 	// configured, discovery runs before the listener opens, so a misconfigured
 	// or unreachable provider refuses startup instead of failing every login.

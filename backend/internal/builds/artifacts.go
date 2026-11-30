@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -22,12 +23,14 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 )
 
-// Build artifacts (batch H3): a successful build copies the files matched by the
-// project's artifactPaths globs out of its temporary workspace into a
-// deployment-wide storage root, stores one row per file, and serves authenticated
-// downloads. The storage root is a master switch (AEGIS_ARTIFACT_DIR): unset
-// disables the whole feature, so an upgrade that does not configure it behaves
-// exactly as before.
+// Build artifacts (batch H3, storage backends in batch 5): a successful build
+// copies the files matched by the project's artifactPaths globs out of its
+// temporary workspace into a deployment-wide artifact storage backend, stores one
+// row per file, and serves authenticated downloads. Storage is selected by
+// configuration (local directory or S3-compatible bucket) behind the
+// artifactStore interface; the local backend is the default, and an unset
+// AEGIS_ARTIFACT_DIR with the default backend disables the whole feature, so an
+// upgrade that does not configure it behaves exactly as before.
 const (
 	// DefaultArtifactMaxBytes caps the bytes collected from one build (512 MiB).
 	DefaultArtifactMaxBytes int64 = 512 << 20
@@ -61,11 +64,33 @@ type Artifact struct {
 // buildArtifactColumns is the shared SELECT list of artifact reads.
 const buildArtifactColumns = `id,name,path,size,sha256,storage_key,created_at`
 
-// WithArtifacts configures build-artifact storage. An empty root disables the
-// feature (the default); non-positive limits fall back to the documented
-// defaults so a partially wired deployment cannot collect without bounds.
+// WithArtifacts configures local build-artifact storage. An empty root disables
+// the feature (the default); non-positive limits fall back to the documented
+// defaults so a partially wired deployment cannot collect without bounds. The
+// local backend keeps the pre-S3 behavior: files below root with 0700/0600
+// permissions and an atomic temp-file rename.
 func (s *Service) WithArtifacts(root string, maxBytes int64, maxFiles int) *Service {
+	s.artifactStore = nil
 	s.artifactRoot = root
+	if root != "" {
+		s.artifactStore = newLocalArtifactStore(root)
+	}
+	return s.withArtifactLimits(maxBytes, maxFiles)
+}
+
+// WithArtifactStore configures build-artifact storage with an explicit backend
+// (the S3-compatible store in production, a fake store in tests). A nil store
+// disables the feature exactly like an empty local root does. artifactRoot stays
+// empty: only the local backend has a host path to redact from build logs.
+func (s *Service) WithArtifactStore(store artifactStore, maxBytes int64, maxFiles int) *Service {
+	s.artifactStore = store
+	s.artifactRoot = ""
+	return s.withArtifactLimits(maxBytes, maxFiles)
+}
+
+// withArtifactLimits applies the per-build artifact limits, replacing
+// non-positive values with the documented defaults.
+func (s *Service) withArtifactLimits(maxBytes int64, maxFiles int) *Service {
 	if maxBytes <= 0 {
 		maxBytes = DefaultArtifactMaxBytes
 	}
@@ -78,7 +103,7 @@ func (s *Service) WithArtifacts(root string, maxBytes int64, maxFiles int) *Serv
 }
 
 // artifactsEnabled reports whether this deployment stores build artifacts.
-func (s *Service) artifactsEnabled() bool { return s.artifactRoot != "" }
+func (s *Service) artifactsEnabled() bool { return s.artifactStore != nil }
 
 // artifactDownloadURL is the authenticated download path of one artifact. The
 // token is never part of a URL; the HTTP layer streams the bytes to a fetch.
@@ -123,11 +148,11 @@ func (s *Service) Artifacts(ctx context.Context, actor auth.Actor, buildID strin
 }
 
 // OpenArtifact resolves one artifact of a build the actor may see and opens its
-// stored file for streaming. A database row whose file is missing or no longer
-// a regular file is reported as ErrNotFound (404), never as an internal error:
-// an operator may have cleaned the storage directory out from under the rows.
-// The caller owns the returned file handle.
-func (s *Service) OpenArtifact(ctx context.Context, actor auth.Actor, buildID, artifactID string) (*Artifact, *os.File, error) {
+// stored bytes for streaming. A database row whose object is missing is reported
+// as ErrNotFound (404), never as an internal error: an operator may have cleaned
+// the storage directory or bucket out from under the rows. The caller owns the
+// returned reader.
+func (s *Service) OpenArtifact(ctx context.Context, actor auth.Actor, buildID, artifactID string) (*Artifact, io.ReadCloser, error) {
 	if !auth.ValidID(buildID) {
 		return nil, nil, fmt.Errorf("%w: invalid build id", ErrValidation)
 	}
@@ -148,11 +173,11 @@ func (s *Service) OpenArtifact(ctx context.Context, actor auth.Actor, buildID, a
 	if !s.artifactsEnabled() {
 		return nil, nil, ErrNotFound
 	}
-	file, err := s.openStoredArtifact(artifact)
+	reader, err := s.openStoredArtifact(ctx, artifact)
 	if err != nil {
 		return nil, nil, err
 	}
-	return artifact, file, nil
+	return artifact, reader, nil
 }
 
 // artifactPathsForBuild resolves the project's configured artifact globs for the
@@ -274,42 +299,35 @@ func ensureWithinRoot(root, target string) error {
 	return nil
 }
 
-// storedArtifact is one copied file before its DB row exists.
+// storedArtifact is one stored object before its DB row exists.
 type storedArtifact struct {
-	name         string
-	path         string
-	size         int64
-	sha256       string
-	storageKey   string
-	absolutePath string
+	name       string
+	path       string
+	size       int64
+	sha256     string
+	storageKey string
 }
 
-// collectArtifacts matches patterns under root and copies every matched file into
-// destRoot/buildID with a content-addressed name, hashing while copying. It is
-// all-or-nothing: any failure removes the files copied so far (and the build
-// directory when it becomes empty) and the caller fails the build, so a partial
-// artifact set never reaches the database. Returns the build directory used, so
-// the caller can clean it after a later database failure.
-func (s *Service) collectArtifacts(root, destRoot, buildID string, patterns []string) ([]storedArtifact, string, error) {
+// collectArtifacts matches patterns under root and stores every matched file
+// through the configured artifact backend, hashing the bytes while they are
+// written so the row's sha256 always describes the stored object. It is
+// all-or-nothing: any failure removes the objects stored so far and the caller
+// fails the build, so a partial artifact set never reaches the database.
+func (s *Service) collectArtifacts(ctx context.Context, root, buildID string, patterns []string) ([]storedArtifact, error) {
 	candidates, err := matchArtifacts(root, patterns)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if len(candidates) == 0 {
-		return nil, "", nil
+		return nil, nil
 	}
 	if len(candidates) > s.artifactMaxFiles {
-		return nil, "", fmt.Errorf("artifact file count %d exceeds the limit of %d", len(candidates), s.artifactMaxFiles)
+		return nil, fmt.Errorf("artifact file count %d exceeds the limit of %d", len(candidates), s.artifactMaxFiles)
 	}
-	buildDir := filepath.Join(destRoot, buildID)
-	if err = os.MkdirAll(buildDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create artifact directory: %w", err)
+	stored := make([]storedArtifact, 0, len(candidates))
+	cleanup := func() {
+		s.discardStoredArtifacts(stored)
 	}
-	if err = os.Chmod(buildDir, 0o700); err != nil {
-		_ = os.Remove(buildDir)
-		return nil, "", fmt.Errorf("secure artifact directory: %w", err)
-	}
-	copied := make([]storedArtifact, 0, len(candidates))
 	// The match already refused linked components, but the workspace is built by
 	// an untrusted command: a hostile background process could swap a matched
 	// path for a link between the match and the copy. os.Root refuses to open
@@ -317,37 +335,32 @@ func (s *Service) collectArtifacts(root, destRoot, buildID string, patterns []st
 	// leaving the tree), so the copy cannot read host files either way.
 	workRoot, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, "", fmt.Errorf("open the build workspace: %w", err)
+		return nil, fmt.Errorf("open the build workspace: %w", err)
 	}
 	defer workRoot.Close()
 	var total int64
-	cleanup := func() {
-		removeStoredArtifacts(buildDir, copied)
-	}
-	for _, candidate := range candidates {
+	for position, candidate := range candidates {
 		if total+candidate.size > s.artifactMaxBytes {
 			cleanup()
-			return nil, "", fmt.Errorf("artifact %q would exceed the total size limit of %s", candidate.rel, formatBytes(s.artifactMaxBytes))
+			return nil, fmt.Errorf("artifact %q would exceed the total size limit of %s", candidate.rel, formatBytes(s.artifactMaxBytes))
 		}
-		stored, err := copyArtifact(workRoot, candidate, buildID, buildDir, s.artifactMaxBytes-total)
+		file, err := s.storeArtifact(ctx, workRoot, candidate, position, buildID)
 		if err != nil {
 			cleanup()
-			return nil, "", err
+			return nil, err
 		}
-		total += stored.size
-		copied = append(copied, stored)
+		total += file.size
+		stored = append(stored, file)
 	}
-	return copied, buildDir, nil
+	return stored, nil
 }
 
-// copyArtifact streams one regular file into the build's artifact directory: a
-// temporary 0600 file is written (sha256 computed on the same bytes), fsynced and
-// renamed into place, so a reader never sees a partial file under its final
-// name. The source is opened through the workspace Root so a link swapped in
-// after the match cannot escape it. remaining is the byte budget left for this
-// file; a file that grew after the match (a background process from the build
-// still writing) fails the build instead of overshooting the cap.
-func copyArtifact(workRoot *os.Root, candidate artifactCandidate, buildID, buildDir string, remaining int64) (storedArtifact, error) {
+// storeArtifact streams one regular file into the artifact backend. The source is
+// opened through the workspace Root so a link swapped in after the match cannot
+// escape it, and the reader is hashed while the backend consumes it. The declared
+// size comes from the match: a file whose size changed since then fails the
+// build instead of producing a database row that disagrees with the object.
+func (s *Service) storeArtifact(ctx context.Context, workRoot *os.Root, candidate artifactCandidate, position int, buildID string) (storedArtifact, error) {
 	source, err := workRoot.Open(filepath.FromSlash(candidate.rel))
 	if err != nil {
 		return storedArtifact{}, fmt.Errorf("open artifact %q: %w", candidate.rel, err)
@@ -363,56 +376,24 @@ func copyArtifact(workRoot *os.Root, candidate artifactCandidate, buildID, build
 	if !info.Mode().IsRegular() {
 		return storedArtifact{}, fmt.Errorf("artifact %q is no longer a regular file", candidate.rel)
 	}
-	temp, err := os.CreateTemp(buildDir, artifactTempPrefix)
-	if err != nil {
-		return storedArtifact{}, fmt.Errorf("create artifact file: %w", err)
-	}
-	tempName := temp.Name()
-	removeTemp := func() {
-		_ = temp.Close()
-		_ = os.Remove(tempName)
-	}
-	if err = temp.Chmod(0o600); err != nil {
-		removeTemp()
-		return storedArtifact{}, fmt.Errorf("secure artifact file: %w", err)
-	}
+	storageKey := path.Join(buildID, artifactObjectName(position, candidate.rel))
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(temp, hasher), io.LimitReader(source, remaining+1))
-	if err != nil {
-		removeTemp()
-		return storedArtifact{}, fmt.Errorf("copy artifact %q: %w", candidate.rel, err)
+	reader := &hashingReader{r: source, h: hasher}
+	if err = s.artifactStore.Put(ctx, storageKey, reader, candidate.size); err != nil {
+		return storedArtifact{}, fmt.Errorf("store artifact %q: %w", candidate.rel, err)
 	}
-	if written > remaining {
-		removeTemp()
-		return storedArtifact{}, fmt.Errorf("artifact %q exceeds the total size limit", candidate.rel)
-	}
-	if err = temp.Sync(); err != nil {
-		removeTemp()
-		return storedArtifact{}, fmt.Errorf("sync artifact %q: %w", candidate.rel, err)
-	}
-	if err = temp.Close(); err != nil {
-		_ = os.Remove(tempName)
-		return storedArtifact{}, fmt.Errorf("close artifact %q: %w", candidate.rel, err)
-	}
-	digest := hex.EncodeToString(hasher.Sum(nil))
-	base := sanitizeArtifactBase(path.Base(candidate.rel))
-	fileName, err := uniqueArtifactTarget(buildDir, digest[:12], base)
-	if err != nil {
-		_ = os.Remove(tempName)
-		return storedArtifact{}, err
-	}
-	target := filepath.Join(buildDir, fileName)
-	if err = os.Rename(tempName, target); err != nil {
-		_ = os.Remove(tempName)
-		return storedArtifact{}, fmt.Errorf("store artifact: %w", err)
+	if reader.n != candidate.size {
+		// Defense in depth: the store promises to consume exactly size bytes, and
+		// a row must never describe bytes that were not stored.
+		s.deleteStoredArtifact(storageKey)
+		return storedArtifact{}, fmt.Errorf("artifact %q changed size while it was read", candidate.rel)
 	}
 	return storedArtifact{
-		name:         displayArtifactName(candidate.rel),
-		path:         candidate.rel,
-		size:         written,
-		sha256:       digest,
-		storageKey:   path.Join(buildID, fileName),
-		absolutePath: target,
+		name:       displayArtifactName(candidate.rel),
+		path:       candidate.rel,
+		size:       reader.n,
+		sha256:     hex.EncodeToString(hasher.Sum(nil)),
+		storageKey: storageKey,
 	}, nil
 }
 
@@ -457,38 +438,28 @@ func sanitizeArtifactBase(name string) string {
 	return result
 }
 
-// uniqueArtifactTarget derives the storage file name for one artifact. The
-// documented form is <sha256[:12]>-<sanitized base>; a collision (same prefix
-// and base from different paths, or a re-run into an existing directory) gets a
-// numeric infix instead of overwriting an existing file.
-func uniqueArtifactTarget(buildDir, digestPrefix, base string) (string, error) {
-	for attempt := 1; attempt <= 1000; attempt++ {
-		name := digestPrefix + "-" + base
-		if attempt > 1 {
-			name = fmt.Sprintf("%s-%d-%s", digestPrefix, attempt, base)
-		}
-		_, err := os.Lstat(filepath.Join(buildDir, name))
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			return name, nil
-		case err != nil:
-			return "", fmt.Errorf("inspect artifact target: %w", err)
-		}
+// discardStoredArtifacts deletes the objects of a failed collection or a
+// discarded finalize. Errors are ignored: the build is already failing and there
+// is no second place to report them; an object without a DB row is never served
+// and the local backend removes its now-empty build directory while the S3
+// backend leaves an orphan the documented bucket lifecycle/GC can reap.
+func (s *Service) discardStoredArtifacts(files []storedArtifact) {
+	for _, file := range files {
+		s.deleteStoredArtifact(file.storageKey)
 	}
-	return "", errors.New("too many artifact storage name collisions")
 }
 
-// removeStoredArtifacts deletes the files of a failed collection and then the
-// now-empty build directory. Errors are ignored: the build is already failing and
-// there is no second place to report them; a leftover file has no DB row and is
-// never served.
-func removeStoredArtifacts(buildDir string, files []storedArtifact) {
-	for _, file := range files {
-		_ = os.Remove(file.absolutePath)
+// deleteStoredArtifact removes one object with a fresh short-lived context, so a
+// cleanup is not skipped just because the build context was cancelled. The
+// returned error is deliberately not surfaced: cleanup runs on paths that already
+// have a failure to report, and a leftover object has no database row.
+func (s *Service) deleteStoredArtifact(storageKey string) error {
+	if s.artifactStore == nil || storageKey == "" {
+		return nil
 	}
-	if buildDir != "" {
-		_ = os.Remove(buildDir)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.artifactStore.Delete(ctx, storageKey)
 }
 
 // finalizeSucceeded commits the terminal succeeded state and every artifact row
@@ -497,84 +468,92 @@ func removeStoredArtifacts(buildDir string, files []storedArtifact) {
 // transaction so a cancel/interrupt that raced the collection can never observe
 // "succeeded with artifacts". When the CAS does not match (the build was already
 // cancelled or interrupted) nothing is inserted; when the transaction fails the
-// rollback also undoes the status change. In both cases the copied files are
-// removed, so a build that is not succeeded never keeps artifact files or rows;
+// rollback also undoes the status change. In both cases the stored objects are
+// removed, so a build that is not succeeded never keeps artifact objects or rows;
 // the caller keeps only the logging/terminal-state semantics it already had.
-func (s *Service) finalizeSucceeded(buildID, artifactDir string, files []storedArtifact) (bool, error) {
+func (s *Service) finalizeSucceeded(buildID string, files []storedArtifact) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		return false, err
 	}
 	defer tx.Rollback()
 	result, err := tx.ExecContext(ctx, `UPDATE builds SET status=$2, finished_at=$3 WHERE id=$1 AND status=$4`,
 		buildID, StatusSucceeded, time.Now().Unix(), StatusRunning)
 	if err != nil {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		return false, err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		return false, err
 	}
 	if affected == 0 {
 		// The build already reached a terminal state (cancel, shutdown
 		// interrupt or the lease recovery): its status is authoritative, so the
-		// collected files must not become servable artifacts.
-		removeStoredArtifacts(artifactDir, files)
+		// collected objects must not become servable artifacts.
+		s.discardStoredArtifacts(files)
 		return false, nil
 	}
 	now := time.Now().Unix()
 	for _, file := range files {
 		id, err := newID()
 		if err != nil {
-			removeStoredArtifacts(artifactDir, files)
+			s.discardStoredArtifacts(files)
 			return false, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO build_artifacts(id,build_id,name,path,size,sha256,storage_key,created_at)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8)`, id, buildID, file.name, file.path, file.size, file.sha256, file.storageKey, now); err != nil {
-			removeStoredArtifacts(artifactDir, files)
+			s.discardStoredArtifacts(files)
 			return false, err
 		}
 	}
 	if err = tx.Commit(); err != nil {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		return false, err
 	}
 	return true, nil
 }
 
 // collectBuildArtifacts is the worker's post-success step: it resolves the
-// project's configured globs and copies the matched files. A project without
+// project's configured globs and stores the matched files. A project without
 // globs or a deployment without storage collects nothing; a project with globs
 // but no storage writes one system hint and keeps the build successful (the
-// project configuration may predate the switch being turned off). The returned
-// system lines let the caller report the outcome without exposing file paths.
-func (s *Service) collectBuildArtifacts(build *Build, root string, writer *logWriter) ([]storedArtifact, string, error) {
+// project configuration may predate the switch being turned off). The context is
+// the build's run context, so a cancel/shutdown aborts a slow upload instead of
+// finalizing a build the operator already stopped.
+func (s *Service) collectBuildArtifacts(ctx context.Context, build *Build, root string, writer *logWriter) ([]storedArtifact, error) {
 	patterns, err := s.artifactPathsForBuild(build.ProjectID)
 	if err != nil {
-		return nil, "", fmt.Errorf("load project artifact paths: %w", err)
+		return nil, fmt.Errorf("load project artifact paths: %w", err)
 	}
 	if len(patterns) == 0 {
-		return nil, "", nil
+		return nil, nil
 	}
 	if !s.artifactsEnabled() {
 		writer.systemf("artifact paths are configured but artifact storage is disabled on this server (AEGIS_ARTIFACT_DIR is unset)")
-		return nil, "", nil
+		return nil, nil
 	}
-	files, buildDir, err := s.collectArtifacts(root, s.artifactRoot, build.ID, patterns)
+	files, err := s.collectArtifacts(ctx, root, build.ID, patterns)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if len(files) == 0 {
 		writer.systemf("no artifacts matched the configured artifact paths")
-		return nil, "", nil
+		return nil, nil
 	}
-	return files, buildDir, nil
+	return files, nil
 }
+
+// artifactEndpointPattern matches one absolute http(s) URL in a storage-backend
+// error. SDK transport failures include the full request URL (endpoint, bucket
+// and object key), and build logs are readable by every project viewer, so the
+// log boundary replaces the URL with a fixed placeholder instead of exposing the
+// deployment's object-storage topology.
+var artifactEndpointPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
 // artifactCollectionFailureText renders a collection failure for the build log
 // without host absolute paths. Build logs are readable by everyone who can see
@@ -583,7 +562,9 @@ func (s *Service) collectBuildArtifacts(build *Build, root string, writer *logWr
 // artifact path and the operating-system reason stay available for
 // troubleshooting. The substitution happens at the log boundary on purpose: any
 // future error wrapping that mentions a path is covered without changing the
-// low-level error values other callers (and tests) inspect.
+// low-level error values other callers (and tests) inspect. S3 SDK errors are
+// covered too: their transport errors embed the request URL
+// (endpoint/bucket/object key), which is replaced by "<artifact endpoint>".
 func artifactCollectionFailureText(err error, artifactRoot, workDir string) string {
 	message := err.Error()
 	for _, item := range []struct{ root, placeholder string }{
@@ -601,5 +582,5 @@ func artifactCollectionFailureText(err error, artifactRoot, workDir string) stri
 			message = strings.ReplaceAll(message, absolute, item.placeholder)
 		}
 	}
-	return message
+	return artifactEndpointPattern.ReplaceAllString(message, "<artifact endpoint>")
 }
