@@ -185,6 +185,14 @@ type Config struct {
 	// slug is still missing, so a misconfigured deployment never starts with an
 	// unreachable default tenant.
 	DefaultTenantSlug string
+	// TenantBaseDomain is the optional DNS base domain for tenant subdomain
+	// routing (AEGIS_TENANT_BASE_DOMAIN, for example example.com). Empty (the
+	// default) keeps subdomain routing disabled: the public configuration probe
+	// reports null and the browser never prefills a workspace from the host
+	// name. A configured value is normalized to lowercase and validated as a
+	// plain DNS domain (no scheme, port or path, at most 253 bytes). The value
+	// is public by design: it is returned by GET /api/v1/public-config.
+	TenantBaseDomain string
 }
 
 // OIDCConfig is the OIDC single sign-on configuration (P5 batch D). Issuer is
@@ -422,6 +430,13 @@ func Load() (Config, error) {
 	c.DefaultTenantSlug = env("AEGIS_DEFAULT_TENANT_SLUG", tenants.DefaultSlug)
 	if !tenants.ValidSlug(c.DefaultTenantSlug) {
 		return c, errors.New("AEGIS_DEFAULT_TENANT_SLUG must be 1-32 lowercase ASCII letters, digits and inner hyphens, and must not start or end with a hyphen")
+	}
+	// Tenant subdomain routing is opt-in through the public base domain. It is
+	// not a secret (it is distributed to browsers through /api/v1/public-config),
+	// but an unusable value must fail startup instead of silently leaving every
+	// tenant host unresolved.
+	if loadErr := loadTenantBaseDomain(&c); loadErr != nil {
+		return c, loadErr
 	}
 	if _, _, err := net.SplitHostPort(c.Address); err != nil {
 		return c, fmt.Errorf("AEGIS_HTTP_ADDR: %w", err)
@@ -854,6 +869,65 @@ func duration(key, fallback string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s must be a duration of at least one second", key)
 	}
 	return d, nil
+}
+
+// maxTenantBaseDomainLength is the DNS name length limit (RFC 1035).
+const maxTenantBaseDomainLength = 253
+
+// loadTenantBaseDomain parses the optional tenant subdomain base domain. An
+// unset or empty value disables subdomain routing (the public probe reports
+// null); a configured value is trimmed, lowercased and validated so a typo
+// fails startup instead of silently leaving every tenant host unresolved. The
+// normalized value is public by design (GET /api/v1/public-config), so no
+// deployment-specific secret may be encoded in it.
+func loadTenantBaseDomain(c *Config) error {
+	raw := strings.TrimSpace(os.Getenv("AEGIS_TENANT_BASE_DOMAIN"))
+	if raw == "" {
+		c.TenantBaseDomain = ""
+		return nil
+	}
+	domain, err := normalizeTenantBaseDomain(raw)
+	if err != nil {
+		return err
+	}
+	c.TenantBaseDomain = domain
+	return nil
+}
+
+// normalizeTenantBaseDomain lowercases and validates one candidate base domain.
+// A plain DNS domain has at least two labels; each label is 1-63 lowercase
+// ASCII letters, digits and inner hyphens. Schemes, ports, paths, IP addresses
+// and trailing dots are rejected because the browser resolves tenants by the
+// exact ".{baseDomain}" host suffix.
+func normalizeTenantBaseDomain(raw string) (string, error) {
+	invalid := errors.New("AEGIS_TENANT_BASE_DOMAIN must be a plain DNS domain of at most 253 bytes without scheme, port or path, for example example.com")
+	domain := strings.ToLower(strings.TrimSpace(raw))
+	if domain == "" || len(domain) > maxTenantBaseDomainLength || net.ParseIP(domain) != nil {
+		return "", invalid
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return "", invalid
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", invalid
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
+				continue
+			}
+			return "", invalid
+		}
+	}
+	// A DNS top-level label is never all digits; rejecting that shape keeps
+	// numeric candidates (including IP addresses) out even when net.ParseIP
+	// would not recognize them (for example 999.1.2.3).
+	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return "", invalid
+	}
+	return domain, nil
 }
 
 // isLoopbackHost reports whether host is a literal loopback address or the

@@ -73,6 +73,18 @@ info:
     human-readable/tooltip value. No subdomain/path routing, tenant switch UI,
     platform console or tenant-level quota exists in this phase.
 
+    Tenant subdomain routing (batch 7) is opt-in through
+    AEGIS_TENANT_BASE_DOMAIN. GET /api/v1/public-config is a session-less probe
+    the login page calls before any account exists; it returns only
+    {tenantBaseDomain} (null when the variable is unset) and never exposes a
+    tenant list, origin or any other deployment setting. When a base domain is
+    configured, the browser derives a single workspace slug from the leftmost
+    label of {slug}.{baseDomain} and prefills it read-only in the login form
+    (www and deeper host names never prefill). Switching workspaces is an
+    explicit logout followed by a fresh login at /login?tenant={slug}&switch=1:
+    the server never switches a session between tenants, so the old refresh
+    cookie is revoked before the login page renders.
+
     GET /metrics is only offered on the optional separate metrics listener
     (AEGIS_METRICS_ADDR, disabled by default), never on this API listener, and it
     is deliberately unauthenticated so a scraper needs no session; bind it to
@@ -560,6 +572,39 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/public-config:
+    get:
+      tags: [Auth]
+      operationId: publicConfig
+      summary: Report the optional public tenant base domain before login
+      description: |
+        Session-less probe consumed by the browser at startup (including before
+        login) to resolve tenant subdomain routing. It exposes exactly one
+        field: AEGIS_TENANT_BASE_DOMAIN when configured (a normalized lowercase
+        DNS domain at least two labels long), otherwise null. Tenant lists,
+        authentication feature flags, origins and every other deployment
+        setting are never returned, and the response is not cached
+        (Cache-Control no-store, like every API response). GET only, so no
+        Origin header applies and the probe does not count against the login
+        limit. A browser deriving a workspace only accepts the single leftmost
+        label of {slug}.{tenantBaseDomain}; the bare base domain, www and
+        nested host names prefill nothing.
+      security: []
+      responses:
+        '200':
+          description: Public tenant subdomain configuration
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/RequestID' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/PublicConfig' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/auth/me:
     get:
@@ -4096,6 +4141,22 @@ components:
         label:
           type: string
           description: Login-page directory entry label when enabled; empty when disabled (URL, base DN, bind DN, filter and attributes are never exposed)
+    PublicConfig:
+      type: object
+      additionalProperties: false
+      required: [tenantBaseDomain]
+      properties:
+        tenantBaseDomain:
+          type: string
+          nullable: true
+          maxLength: 253
+          pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+          description: |
+            Normalized AEGIS_TENANT_BASE_DOMAIN (lowercase DNS domain, at least
+            two labels, no scheme/port/path) used by the browser to derive a
+            workspace slug from the host name; null when the variable is unset
+            and subdomain prefill is disabled. No other deployment setting is
+            exposed.
     LDAPLoginInput:
       type: object
       additionalProperties: false
