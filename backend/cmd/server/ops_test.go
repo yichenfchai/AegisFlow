@@ -159,6 +159,9 @@ func startServer(t *testing.T, bin, databaseURL, redisURL, jwtSecret, origin str
 		"AEGIS_BOOTSTRAP_PASSWORD=Ops-admin-password-2026",
 		"AEGIS_COOKIE_SECURE=false",
 		"AEGIS_ALLOWED_ORIGINS="+origin,
+		// The server has no sandbox default; the acceptance process exercises
+		// the developer path explicitly.
+		"AEGIS_BUILD_SANDBOX=none",
 		"GIN_MODE=release",
 	)
 	cmd.SysProcAttr = procAttr()
@@ -325,6 +328,11 @@ func envWith(overrides map[string]string) []string {
 	}
 	for key, value := range overrides {
 		env = append(env, key+"="+value)
+	}
+	// The server has no sandbox default, so the wiring tests opt into the
+	// developer path unless they are testing another mode.
+	if _, ok := overrides["AEGIS_BUILD_SANDBOX"]; !ok {
+		env = append(env, "AEGIS_BUILD_SANDBOX=none")
 	}
 	return env
 }
