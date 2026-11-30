@@ -12,20 +12,32 @@ import (
 
 // fakeRepoCredentials is the test double of RepoCredentialProvider: builds tests
 // can inject credentials or failures without a credential-store database row.
-// repoURL is the URL binding the real store persists with the credential.
+// repoURL is the URL binding the real store persists with the credential; an
+// empty kind is the legacy/HTTPS-token default (the worker treats it like
+// https_token), while SSH tests set kind=ssh_key plus privateKey/knownHosts.
 type fakeRepoCredentials struct {
-	username string
-	token    string
-	repoURL  string
-	ok       bool
-	err      error
+	kind       string
+	username   string
+	token      string
+	privateKey string
+	knownHosts string
+	repoURL    string
+	ok         bool
+	err        error
 }
 
 func (f fakeRepoCredentials) ForBuild(context.Context, string) (RepoCredential, bool, error) {
 	if f.err != nil {
 		return RepoCredential{}, false, f.err
 	}
-	return RepoCredential{Username: f.username, Token: f.token, RepoURL: f.repoURL}, f.ok, nil
+	return RepoCredential{
+		Kind:       f.kind,
+		Username:   f.username,
+		Token:      f.token,
+		PrivateKey: f.privateKey,
+		KnownHosts: f.knownHosts,
+		RepoURL:    f.repoURL,
+	}, f.ok, nil
 }
 
 func envValue(t *testing.T, env []string, key string) string {
@@ -114,10 +126,11 @@ func TestRedactLiteralValuesFailClosed(t *testing.T) {
 	}
 }
 
-// TestRepositoryCredentialOnlyAppliesToHTTPSRepositories pins the worker rule:
-// the stored credential is used only when the snapshot repo URL is http(s), so
-// SSH and local clones keep their pre-H1 behavior.
-func TestRepositoryCredentialOnlyAppliesToHTTPSRepositories(t *testing.T) {
+// TestRepositoryCredentialTransportSelection pins the worker rule: no credential
+// is loaded for file:/// local paths, an https_token is used only for an
+// http(s) build URL and an ssh_key only for an SSH build URL. A stored kind that
+// does not match the build transport fails closed instead of injecting anything.
+func TestRepositoryCredentialTransportSelection(t *testing.T) {
 	const repoURL = "https://git.example.com/team/app.git"
 	provider := fakeRepoCredentials{username: "bot", token: "token-value", repoURL: repoURL, ok: true}
 	service := &Service{repoCredentials: provider}
@@ -126,7 +139,7 @@ func TestRepositoryCredentialOnlyAppliesToHTTPSRepositories(t *testing.T) {
 	if err != nil || credential == nil || credential.Token != "token-value" || credential.Username != "bot" || credential.RepoURL != repoURL {
 		t.Fatalf("https credential = %+v err=%v", credential, err)
 	}
-	for _, repoURL := range []string{"git@github.com:example/app.git", "file:///srv/repos/app", "/srv/repos/app", ""} {
+	for _, repoURL := range []string{"file:///srv/repos/app", "/srv/repos/app", ""} {
 		credential, err = service.repositoryCredential(context.Background(), &Build{ProjectID: build.ProjectID, RepoURL: repoURL})
 		if err != nil || credential != nil {
 			t.Fatalf("%q credential = %+v err=%v, want none", repoURL, credential, err)
@@ -142,6 +155,40 @@ func TestRepositoryCredentialOnlyAppliesToHTTPSRepositories(t *testing.T) {
 	credential, err = service.repositoryCredential(context.Background(), build)
 	if err != nil || credential == nil || credential.Username != defaultCredentialUsername {
 		t.Fatalf("default username credential = %+v err=%v", credential, err)
+	}
+
+	// An SSH deploy-key credential applies to SSH transports only.
+	for _, sshURL := range []string{"git@github.com:example/app.git", "ssh://git@git.example.com:2222/team/app.git"} {
+		sshProvider := fakeRepoCredentials{kind: "ssh_key", privateKey: "PRIVATE-KEY-TEXT", knownHosts: "git.example.com ssh-ed25519 AAAA", repoURL: sshURL, ok: true}
+		credential, err = (&Service{repoCredentials: sshProvider}).repositoryCredential(context.Background(), &Build{ProjectID: build.ProjectID, RepoURL: sshURL})
+		if err != nil || credential == nil || credential.Kind != "ssh_key" || credential.PrivateKey != "PRIVATE-KEY-TEXT" || credential.KnownHosts == "" {
+			t.Fatalf("ssh credential for %q = %+v err=%v", sshURL, credential, err)
+		}
+	}
+	// Kind/transport mismatches fail closed with the documented generic error.
+	for name, combo := range map[string]struct {
+		provider fakeRepoCredentials
+		buildURL string
+	}{
+		"ssh key for https":       {fakeRepoCredentials{kind: "ssh_key", privateKey: "k", knownHosts: "h", repoURL: repoURL, ok: true}, repoURL},
+		"https token for scp":     {fakeRepoCredentials{kind: "https_token", token: "t", repoURL: "git@github.com:example/app.git", ok: true}, "git@github.com:example/app.git"},
+		"https token for ssh url": {fakeRepoCredentials{kind: "https_token", token: "t", repoURL: "ssh://git@git.example.com/app.git", ok: true}, "ssh://git@git.example.com/app.git"},
+		"unknown kind":            {fakeRepoCredentials{kind: "basic_auth", token: "t", repoURL: repoURL, ok: true}, repoURL},
+	} {
+		t.Run(name, func(t *testing.T) {
+			credential, err := (&Service{repoCredentials: combo.provider}).repositoryCredential(context.Background(), &Build{ProjectID: build.ProjectID, RepoURL: combo.buildURL})
+			if credential != nil || !errors.Is(err, ErrRepoCredentialTransportMismatch) {
+				t.Fatalf("credential = %+v err=%v, want the transport mismatch", credential, err)
+			}
+			if strings.Contains(err.Error(), "PRIVATE-KEY-TEXT") || strings.Contains(err.Error(), "token-value") {
+				t.Fatalf("transport mismatch error leaked credential material: %v", err)
+			}
+		})
+	}
+	// An empty stored SSH payload also fails closed (no half-credential clone).
+	emptyProvider := fakeRepoCredentials{kind: "ssh_key", knownHosts: "git.example.com ssh-ed25519 AAAA", repoURL: "git@github.com:example/app.git", ok: true}
+	if _, err = (&Service{repoCredentials: emptyProvider}).repositoryCredential(context.Background(), &Build{ProjectID: build.ProjectID, RepoURL: "git@github.com:example/app.git"}); err == nil {
+		t.Fatal("empty ssh credential did not fail")
 	}
 }
 

@@ -40,7 +40,14 @@ func (p repoauthProvider) ForBuild(ctx context.Context, projectID string) (RepoC
 	if err != nil {
 		return RepoCredential{}, false, err
 	}
-	return RepoCredential{Username: credential.Username, Token: credential.Token, RepoURL: credential.RepoURL}, true, nil
+	return RepoCredential{
+		Kind:       credential.Kind,
+		Username:   credential.Username,
+		Token:      credential.Token,
+		PrivateKey: credential.PrivateKey,
+		KnownHosts: credential.KnownHosts,
+		RepoURL:    credential.RepoURL,
+	}, true, nil
 }
 
 // smartHTTPServer serves one directory of bare repositories through
@@ -187,7 +194,7 @@ func TestBuildClonesPrivateRepositoryOverSmartHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.KindHTTPSToken, username, token); err != nil {
+	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.SetInput{Kind: repoauth.KindHTTPSToken, Username: username, Token: token}); err != nil {
 		t.Fatal(err)
 	}
 	startWorker(t, service)
@@ -241,7 +248,7 @@ func TestBuildCloneWithWrongCredentialFailsWithoutLeakingToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.KindHTTPSToken, username, wrongToken); err != nil {
+	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.SetInput{Kind: repoauth.KindHTTPSToken, Username: username, Token: wrongToken}); err != nil {
 		t.Fatal(err)
 	}
 	startWorker(t, service)
@@ -315,7 +322,7 @@ func TestBuildFailsClosedWhenCredentialBoundToDifferentRepositoryURL(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.KindHTTPSToken, username, token); err != nil {
+	if _, err = credentials.Set(ctx, testActor, project.ID, repoauth.SetInput{Kind: repoauth.KindHTTPSToken, Username: username, Token: token}); err != nil {
 		t.Fatal(err)
 	}
 	// A global member who is not a maintainer of the public project may still
@@ -376,7 +383,7 @@ func TestBuildFailsWhenStoredCredentialCannotBeDecrypted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = sealer.Set(ctx, testActor, project.ID, repoauth.KindHTTPSToken, "deploy-bot", token); err != nil {
+	if _, err = sealer.Set(ctx, testActor, project.ID, repoauth.SetInput{Kind: repoauth.KindHTTPSToken, Username: "deploy-bot", Token: token}); err != nil {
 		t.Fatal(err)
 	}
 	startWorker(t, service)

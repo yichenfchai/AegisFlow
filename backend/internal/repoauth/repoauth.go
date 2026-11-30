@@ -1,31 +1,46 @@
-// Package repoauth owns the private repository credential of a project (batch
-// H1): an HTTPS token, stored encrypted at rest and resolved in plaintext only
-// by the build worker for the duration of one clone.
+// Package repoauth owns the private repository credential of a project: an
+// HTTPS token (batch H1) or an SSH deploy key (enhancement batch 4), stored
+// encrypted at rest and resolved in plaintext only by the build worker for the
+// duration of one clone.
 //
-// Scope: kind https_token only — an optional username plus a token/password
-// (GitHub PAT, GitLab token, private registry password, ...). SSH private keys
-// are deliberately not implemented: Set answers ErrValidation with a clear
-// message and the documentation lists SSH as a later boundary. A project whose
-// repoUrl is not http(s) (file:///, git@, local paths) cannot carry a
-// credential and Set answers ErrValidation; plain http is accepted only for a
-// loopback host (localhost, 127.0.0.0/8, ::1) because the token travels as a
-// cleartext Basic header otherwise.
+// Supported kinds:
+//   - https_token: an optional username plus a token/password (GitHub PAT,
+//     GitLab token, private registry password, ...). It can only be bound to an
+//     http(s) project repoUrl — https everywhere, plain http only for a loopback
+//     host (localhost, 127.0.0.0/8, ::1) because the token travels as a
+//     cleartext Basic header otherwise.
+//   - ssh_key: an unencrypted OpenSSH/PEM private key (a deploy key) plus the
+//     known_hosts file that pins the SSH server host key. It can only be bound
+//     to an SSH project repoUrl (ssh://... or the scp-like git@host:path form).
+//     Passphrase-protected keys are rejected with a clear 400: an interactive
+//     prompt cannot be answered by an unattended build worker, so the operator
+//     must provide a dedicated unencrypted deploy key.
+//
+// A project whose repoUrl transport does not match the requested kind is a
+// validation error (the API reports it as a kind mismatch): SSH key material is
+// never stored against an http(s) repository and a token is never stored
+// against an SSH one.
 //
 // Security properties:
-//   - the token is never stored in plaintext; ciphertext is AES-256-GCM with the
-//     shared secretbox layout [12-byte nonce][ciphertext+tag] and AAD
-//     aegisflow:repo_credential:<project_id>, so a blob cannot be swapped to
-//     another project;
+//   - no credential material is ever stored in plaintext; ciphertext is
+//     AES-256-GCM with the shared secretbox layout [12-byte nonce][ciphertext+tag]
+//     and AAD aegisflow:repo_credential:<project_id>, so a blob cannot be
+//     swapped to another project. An https_token row seals the raw token (the
+//     pre-existing layout, so v21 rows stay readable); an ssh_key row seals a
+//     JSON document {"private_key":...,"known_hosts":...};
 //   - every row stores the project repo_url it was saved for (schema v25).
 //     ForBuild returns that snapshot and the build worker refuses to inject the
-//     token when it differs from the build's repo_url (or is empty), so a later
-//     project repoUrl edit can never redirect an existing token to another
-//     host;
-//   - there is no read path that returns the token: GetMetadata exposes only
+//     credential when it differs from the build's repo_url (or is empty), so a
+//     later project repoUrl edit can never redirect an existing credential to
+//     another host;
+//   - there is no read path that returns key material: GetMetadata exposes only
 //     configured/kind/username/updater/timestamp, and ForBuild is the internal
 //     worker path;
 //   - the audit detail records only project id, kind and username — never the
-//     token, its ciphertext or the base64 header derived from it;
+//     token, the private key, known_hosts content, its ciphertext or any header
+//     derived from it;
+//   - errors never embed private-key or known_hosts content, not even the
+//     parser's raw error text;
 //   - without AEGIS_SECRET_KEY, Set and Clear answer ErrNotConfigured (503)
 //     instead of silently degrading.
 //
@@ -38,14 +53,20 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
@@ -53,9 +74,13 @@ import (
 )
 
 const (
-	// KindHTTPSToken is the only supported credential kind: username (optional)
-	// plus token/password sent as HTTP Basic authentication over http(s).
+	// KindHTTPSToken is the username (optional) plus token/password kind, sent
+	// as HTTP Basic authentication over http(s).
 	KindHTTPSToken = "https_token"
+	// KindSSHKey is the SSH deploy-key kind: an unencrypted private key plus the
+	// known_hosts file that pins the server host key, injected into git through
+	// GIT_SSH_COMMAND on the build host.
+	KindSSHKey = "ssh_key"
 	// ObjectType is the audit object type of every repository credential action.
 	ObjectType = "project"
 	// ActionSet is audited inside the Set transaction.
@@ -64,22 +89,50 @@ const (
 	ActionClear = "project.repo_credential.clear"
 	// ClearReasonRepoURLChanged is the audit detail reason used by
 	// InvalidateForURLChange when a project repoUrl edit removes the credential:
-	// the stored token is bound to the old URL and must be saved again.
+	// the stored credential is bound to the old URL and must be saved again.
 	ClearReasonRepoURLChanged = "repo_url_changed"
 
-	// maxUsernameBytes bounds the optional username. An empty username means the
-	// worker injects the fixed x-access-token placeholder.
+	// maxUsernameBytes bounds the optional Basic-auth username. An empty
+	// username means the worker injects the fixed x-access-token placeholder.
 	maxUsernameBytes = 256
 	// maxTokenBytes bounds the token; the value is never echoed in an error.
 	maxTokenBytes = 4096
+	// maxPrivateKeyBytes bounds the accepted private-key text. Real deploy keys
+	// are a few KiB; the cap keeps a hostile request from growing the row.
+	maxPrivateKeyBytes = 32 << 10
+	// maxKnownHostsBytes bounds the accepted known_hosts text.
+	maxKnownHostsBytes = 32 << 10
 	// credentialAADPrefix binds a ciphertext to the project it belongs to.
 	credentialAADPrefix = "aegisflow:repo_credential:"
+
+	// sshCredentialPayloadVersion is embedded in the sealed ssh_key JSON for
+	// forward-compatible parsing; the current worker understands version 1 only.
+	sshCredentialPayloadVersion = 1
 )
 
 var (
-	// ErrValidation covers a malformed project id, unsupported kind, invalid
-	// username/token and a project repoUrl that cannot carry a credential.
+	// ErrValidation covers a malformed project id, unsupported kind, an invalid
+	// username/token/private key/known_hosts and a project repoUrl that cannot
+	// carry the requested credential kind.
 	ErrValidation = errors.New("validation failed")
+	// ErrEncryptedPrivateKey is the validation error for a passphrase-protected
+	// private key. The message tells the operator to use an unencrypted deploy
+	// key; it is a distinct code because an interactive passphrase cannot be
+	// supplied by an unattended worker.
+	ErrEncryptedPrivateKey = fmt.Errorf("%w: the SSH private key is passphrase-protected; deploy keys must be unencrypted (create the key without a passphrase)", ErrValidation)
+	// ErrInvalidPrivateKey is the validation error for key material that is not
+	// an unencrypted OpenSSH/PEM private key. It never embeds parser output.
+	ErrInvalidPrivateKey = fmt.Errorf("%w: privateKey must be a valid unencrypted OpenSSH or PEM private key", ErrValidation)
+	// ErrInvalidKnownHosts is the validation error for an empty known_hosts file
+	// or content with no parsable host-key line. The x/crypto parser skips lines
+	// it cannot parse, so a file that still contains at least one valid line is
+	// accepted (OpenSSH behaves the same way); only all-invalid content is
+	// rejected. It never embeds the file content or parser output.
+	ErrInvalidKnownHosts = fmt.Errorf("%w: knownHosts must be a known_hosts file with at least one parsable host key line (unparsable lines are ignored; content with no valid host-key line is rejected)", ErrValidation)
+	// ErrRepoKindMismatch is the validation error when the project repoUrl
+	// transport does not match the requested credential kind (an https_token for
+	// an SSH repository or an ssh_key for an http(s) one).
+	ErrRepoKindMismatch = fmt.Errorf("%w: the project repoUrl transport does not match the credential kind (https_token needs http(s), ssh_key needs ssh:// or git@host:path)", ErrValidation)
 	// ErrNotFound means the project is missing or invisible (404, never 403).
 	ErrNotFound = errors.New("not found")
 	// ErrForbidden means the caller can see the project but may not change its
@@ -95,26 +148,45 @@ var (
 	// closed instead of guessing.
 	ErrUnsupportedKind = errors.New("unsupported repository credential kind")
 	// ErrDecrypt is the generic open failure ForBuild reports. It never contains
-	// the ciphertext, the token or key material.
+	// the ciphertext, the token, the private key, known_hosts or parser output.
 	ErrDecrypt = errors.New("repository credential cannot be decrypted")
 )
 
-// Credential is the plaintext credential handed to the build worker. Token is
-// live memory only: it must never be logged, audited or written to the database
-// in plaintext. RepoURL is the project repo_url the credential was saved for;
-// the worker must only inject the token for a build whose repo_url snapshot is
-// the same value (trimmed), so an existing token can never be redirected to a
-// different repository host.
+// SetInput is the write-only credential payload of one project. Exactly one
+// shape is accepted per kind: https_token reads Username+Token and requires
+// PrivateKey/KnownHosts to be empty; ssh_key reads PrivateKey+KnownHosts and
+// requires Username/Token to be empty. The fields are never logged, audited or
+// returned; the service seals them before they reach the database.
+type SetInput struct {
+	Kind       string
+	Username   string
+	Token      string
+	PrivateKey string
+	KnownHosts string
+}
+
+// Credential is the plaintext credential handed to the build worker. Token,
+// PrivateKey and KnownHosts are live memory only: they must never be logged,
+// audited or written to the database in plaintext. RepoURL is the project
+// repo_url the credential was saved for; the worker must only inject the
+// credential for a build whose repo_url snapshot is the same value (trimmed), so
+// an existing credential can never be redirected to a different repository host.
+// Kind tells the worker which transport (and which injection mechanism) the
+// credential belongs to.
 type Credential struct {
-	Kind     string
-	Username string
-	Token    string
-	RepoURL  string
+	Kind       string
+	Username   string
+	Token      string
+	PrivateKey string
+	KnownHosts string
+	RepoURL    string
 }
 
 // Metadata is the public view of one project's credential. It deliberately has
-// no token or ciphertext field. UpdatedBy is the actor id snapshot (server side)
-// while UpdatedByUsername is the display value resolved from auth_users.
+// no token, private key, known_hosts or ciphertext field. UpdatedBy is the actor
+// id snapshot (server side) while UpdatedByUsername is the display value
+// resolved from auth_users. Username is HTTPS-token only and omitted for an SSH
+// credential.
 type Metadata struct {
 	Configured        bool   `json:"configured"`
 	Kind              string `json:"kind,omitempty"`
@@ -148,17 +220,23 @@ func New(db *sql.DB, registry *projects.Service, opts Options) *Service {
 // aad binds a ciphertext to the project it belongs to.
 func aad(projectID string) []byte { return []byte(credentialAADPrefix + projectID) }
 
-// validateKind accepts only the documented HTTPS-token kind. SSH is called out
-// explicitly so an operator gets a clear boundary message instead of a generic
-// enum error.
+// sshCredentialPayload is the sealed JSON document of an ssh_key row. The
+// version field keeps a future migration able to distinguish payload layouts;
+// the worker only accepts the current version.
+type sshCredentialPayload struct {
+	Version    int    `json:"version"`
+	PrivateKey string `json:"private_key"`
+	KnownHosts string `json:"known_hosts"`
+}
+
+// validateKind accepts the two documented credential kinds.
 func validateKind(kind string) error {
-	if kind == KindHTTPSToken {
+	switch kind {
+	case KindHTTPSToken, KindSSHKey:
 		return nil
+	default:
+		return fmt.Errorf("%w: kind must be https_token or ssh_key", ErrValidation)
 	}
-	if strings.Contains(strings.ToLower(kind), "ssh") {
-		return fmt.Errorf("%w: SSH private-key credentials are not supported; only https_token (optional username + token/password) can be stored", ErrValidation)
-	}
-	return fmt.Errorf("%w: kind must be https_token", ErrValidation)
 }
 
 // validateUsername trims the optional username and bounds it to one display
@@ -186,6 +264,71 @@ func validateToken(token string) error {
 	return nil
 }
 
+// validatePrivateKey checks the ssh_key private key: bounded size, and a real,
+// unencrypted OpenSSH/PEM private key. A passphrase-protected key is reported
+// with its own sentinel so the caller can explain that an unattended worker
+// cannot answer a passphrase prompt. The raw parser error is deliberately not
+// wrapped: it could otherwise echo key material into a log line.
+func validatePrivateKey(privateKey string) error {
+	if !utf8.ValidString(privateKey) || len(privateKey) < 1 || len(privateKey) > maxPrivateKeyBytes {
+		return ErrInvalidPrivateKey
+	}
+	if _, err := ssh.ParsePrivateKey([]byte(privateKey)); err != nil {
+		var passphrase *ssh.PassphraseMissingError
+		if errors.As(err, &passphrase) {
+			return ErrEncryptedPrivateKey
+		}
+		return ErrInvalidPrivateKey
+	}
+	return nil
+}
+
+// validateKnownHosts checks the ssh_key known_hosts payload: bounded size, at
+// least one host-key line, and a format that golang.org/x/crypto/ssh/knownhosts
+// accepts. That parser skips lines it cannot parse and only fails when no valid
+// line remains, so mixed content with at least one parsable host key is
+// accepted (like OpenSSH); the hasHostKey pre-check additionally rejects
+// empty/comment-only files, which the parser itself accepts silently. The
+// package parses the content as a plain list of lines; it does not implement
+// OpenSSH's Include directive, so no external file can be pulled in. The content
+// is written to a private temporary file only for the duration of the parser
+// call and removed afterwards; neither the content nor the parser error ever
+// reaches a log or a response.
+func validateKnownHosts(knownHosts string) error {
+	if !utf8.ValidString(knownHosts) || len(knownHosts) < 1 || len(knownHosts) > maxKnownHostsBytes {
+		return ErrInvalidKnownHosts
+	}
+	hasHostKey := false
+	for _, line := range strings.Split(knownHosts, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		hasHostKey = true
+		break
+	}
+	if !hasHostKey {
+		return ErrInvalidKnownHosts
+	}
+	file, err := os.CreateTemp("", "aegisflow-known-hosts-*")
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	defer os.Remove(path)
+	if _, err = file.WriteString(knownHosts); err != nil {
+		file.Close()
+		return err
+	}
+	if err = file.Close(); err != nil {
+		return err
+	}
+	if _, err = knownhosts.New(path); err != nil {
+		return ErrInvalidKnownHosts
+	}
+	return nil
+}
+
 // loopbackHost reports whether host (the parsed URL hostname) points at the
 // local machine: the name localhost or any address of 127.0.0.0/8 / ::1. The
 // credential transport rule mirrors the deployment-target credential rule: a
@@ -198,18 +341,47 @@ func loopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// validateRepoURL grants credentials only to an https project repository, or to
-// a loopback http one (plain http would carry the Basic token in cleartext over
-// the network). It also refuses URLs that embed their own credentials: the
-// stored credential would be unused, and an inline credential must never become
-// the fallback path.
-func validateRepoURL(repoURL string) error {
+// scpLikeRepoURL matches the scp-like SSH form git understands, e.g.
+// git@github.com:team/app.git. The user part is a standard SSH login name, not
+// an inline credential.
+var scpLikeRepoURL = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\s]+$`)
+
+// sshRepoURL reports whether repoURL uses an SSH transport: an ssh:// URL or an
+// scp-like git@host:path form. The project validator accepts the same two forms
+// (and rejects ssh:// URLs that embed a password as inline credentials).
+func sshRepoURL(repoURL string) bool {
+	if strings.HasPrefix(repoURL, "ssh://") {
+		parsed, err := url.Parse(repoURL)
+		return err == nil && parsed.Hostname() != ""
+	}
+	return scpLikeRepoURL.MatchString(repoURL)
+}
+
+// httpRepoURL reports whether repoURL uses an http(s) transport.
+func httpRepoURL(repoURL string) bool {
+	parsed, err := url.Parse(repoURL)
+	if err != nil {
+		return false
+	}
+	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+
+// validateHTTPRepoURL grants an https_token credential only to an https project
+// repository, or to a loopback http one (plain http would carry the Basic token
+// in cleartext over the network). It also refuses URLs that embed their own
+// credentials: the stored credential would be unused, and an inline credential
+// must never become the fallback path. An SSH repoUrl is reported as a kind
+// mismatch so the UI can point at the SSH key option.
+func validateHTTPRepoURL(repoURL string) error {
 	if repoURL == "" {
 		return fmt.Errorf("%w: project has no repository URL; set an https:// repoUrl (or a loopback http:// one) before adding a credential", ErrValidation)
 	}
 	parsed, err := url.Parse(repoURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("%w: repository credentials require an https:// (or loopback http://) project repoUrl; SSH, file:/// and local paths are not supported", ErrValidation)
+		if sshRepoURL(repoURL) {
+			return ErrRepoKindMismatch
+		}
+		return fmt.Errorf("%w: https_token credentials require an https:// (or loopback http://) project repoUrl; file:/// and local paths are not supported", ErrValidation)
 	}
 	if parsed.User != nil {
 		return fmt.Errorf("%w: project repoUrl must not embed credentials; remove the userinfo part and store the token as a repository credential", ErrValidation)
@@ -218,6 +390,40 @@ func validateRepoURL(repoURL string) error {
 		return fmt.Errorf("%w: repository credentials require https://; plain http:// is only allowed for a loopback host (localhost, 127.0.0.0/8, ::1)", ErrValidation)
 	}
 	return nil
+}
+
+// validateSSHRepoURL grants an ssh_key credential only to an SSH project
+// repository (ssh://... or the scp-like git@host:path form). An SSH URL may
+// carry a login name (git@) — that is part of the transport, not a credential —
+// but never a password; the private key is the only SSH secret. An http(s)
+// repoUrl is reported as a kind mismatch so the UI can point at the token
+// option. file:/// and local paths cannot carry SSH credentials.
+func validateSSHRepoURL(repoURL string) error {
+	if repoURL == "" {
+		return fmt.Errorf("%w: project has no repository URL; set an ssh:// or git@host:path repoUrl before adding an SSH key", ErrValidation)
+	}
+	if strings.HasPrefix(repoURL, "ssh://") {
+		parsed, err := url.Parse(repoURL)
+		if err != nil || parsed.Hostname() == "" {
+			return fmt.Errorf("%w: ssh:// project repoUrl must include a host", ErrValidation)
+		}
+		if parsed.User != nil {
+			if _, hasPassword := parsed.User.Password(); hasPassword {
+				return fmt.Errorf("%w: project repoUrl must not embed a password; the SSH deploy key is the credential", ErrValidation)
+			}
+		}
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("%w: ssh:// project repoUrl must not carry a query or fragment", ErrValidation)
+		}
+		return nil
+	}
+	if scpLikeRepoURL.MatchString(repoURL) {
+		return nil
+	}
+	if httpRepoURL(repoURL) {
+		return ErrRepoKindMismatch
+	}
+	return fmt.Errorf("%w: ssh_key credentials require an ssh:// or git@host:path project repoUrl; file:/// and local paths are not supported", ErrValidation)
 }
 
 func newID() (string, error) {
@@ -240,8 +446,6 @@ func writeAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, action, proje
 		id, actor.TenantID, time.Now().Unix(), actor.ID, actor.Username, action, ObjectType, projectID, detail, actor.RequestID)
 	return err
 }
-
-type rowScanner interface{ Scan(dest ...any) error }
 
 // loadVisibleProject locks one project of the actor's tenant and returns its
 // repoUrl. The shared visibility predicate runs inside the locking read, so a
@@ -287,25 +491,60 @@ func (s *Service) authorizeWrite(ctx context.Context, tx *sql.Tx, actor auth.Act
 	}
 }
 
-// Set validates and stores (upserts) the project's https_token credential. The
-// token is sealed before it reaches the database, and project.repo_credential.set
-// is written in the same transaction; the audit detail contains only the
-// project id, kind and username. The current project repo_url is read under the
-// same transaction and stored on the row (trimmed), binding the token to the
-// repository it was configured for. Only https URLs, or http URLs on a loopback
-// host, can carry a credential.
-func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, username, token string) (*Metadata, error) {
+// validateSetInput validates one credential write before it touches the
+// database: per-kind field shapes, key material syntax and the repoUrl
+// transport rule. It returns the normalized username and the exact bytes to
+// seal. Errors are static sentinels/messages: no field value is echoed.
+func validateSetInput(input SetInput) (username string, plaintext []byte, err error) {
+	if err = validateKind(input.Kind); err != nil {
+		return "", nil, err
+	}
+	switch input.Kind {
+	case KindHTTPSToken:
+		if input.PrivateKey != "" || input.KnownHosts != "" {
+			return "", nil, fmt.Errorf("%w: privateKey and knownHosts are only accepted for kind ssh_key", ErrValidation)
+		}
+		username, err = validateUsername(input.Username)
+		if err != nil {
+			return "", nil, err
+		}
+		if err = validateToken(input.Token); err != nil {
+			return "", nil, err
+		}
+		return username, []byte(input.Token), nil
+	default: // KindSSHKey
+		if input.Username != "" || input.Token != "" {
+			return "", nil, fmt.Errorf("%w: username and token are only accepted for kind https_token", ErrValidation)
+		}
+		if err = validatePrivateKey(input.PrivateKey); err != nil {
+			return "", nil, err
+		}
+		if err = validateKnownHosts(input.KnownHosts); err != nil {
+			return "", nil, err
+		}
+		payload := sshCredentialPayload{Version: sshCredentialPayloadVersion, PrivateKey: input.PrivateKey, KnownHosts: input.KnownHosts}
+		encoded, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return "", nil, marshalErr
+		}
+		return "", encoded, nil
+	}
+}
+
+// Set validates and stores (upserts) the project's credential. The secret bytes
+// are sealed before they reach the database, and project.repo_credential.set is
+// written in the same transaction; the audit detail contains only the project
+// id, kind and username (empty for ssh_key). The current project repo_url is
+// read under the same transaction and stored on the row (trimmed), binding the
+// credential to the repository it was configured for. The repoUrl must match the
+// requested kind: http(s) for https_token (https everywhere, loopback http
+// only), SSH for ssh_key.
+func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID string, input SetInput) (*Metadata, error) {
 	if !auth.ValidID(projectID) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
 	}
-	if err := validateKind(kind); err != nil {
-		return nil, err
-	}
-	username, err := validateUsername(username)
+	username, plaintext, err := validateSetInput(input)
 	if err != nil {
-		return nil, err
-	}
-	if err = validateToken(token); err != nil {
 		return nil, err
 	}
 	// A missing key is a deployment state, not a request error: report it before
@@ -325,20 +564,26 @@ func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, us
 	if err = s.authorizeWrite(ctx, tx, actor, projectID); err != nil {
 		return nil, err
 	}
-	// The token is bound to the URL it is saved for. The value is trimmed so the
-	// stored snapshot and the worker's comparison share the same normal form;
-	// the comparison is otherwise exact (no scheme/host normalization that
+	// The credential is bound to the URL it is saved for. The value is trimmed
+	// so the stored snapshot and the worker's comparison share the same normal
+	// form; the comparison is otherwise exact (no scheme/host normalization that
 	// could be abused to make two different repositories compare equal).
 	repoURL = strings.TrimSpace(repoURL)
-	if err = validateRepoURL(repoURL); err != nil {
+	switch input.Kind {
+	case KindHTTPSToken:
+		err = validateHTTPRepoURL(repoURL)
+	default:
+		err = validateSSHRepoURL(repoURL)
+	}
+	if err != nil {
 		return nil, err
 	}
-	sealed, err := s.box.Seal(aad(projectID), token)
+	sealed, err := s.box.Seal(aad(projectID), string(plaintext))
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now().Unix()
-	// A replace bumps key_version: it counts how many times the stored token was
+	// A replace bumps key_version: it counts how many times the stored secret was
 	// rewritten, mirroring the secret store's rotation counter. repo_url is
 	// refreshed on every write, so re-saving a credential always rebinds it to
 	// the current project URL.
@@ -348,17 +593,17 @@ func (s *Service) Set(ctx context.Context, actor auth.Actor, projectID, kind, us
 	  kind=EXCLUDED.kind, username=EXCLUDED.username, ciphertext=EXCLUDED.ciphertext,
 	  repo_url=EXCLUDED.repo_url, key_version=project_repo_credentials.key_version+1,
 	  updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`,
-		projectID, kind, username, sealed, repoURL, actor.ID, now); err != nil {
+		projectID, input.Kind, username, sealed, repoURL, actor.ID, now); err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("project=%s kind=%s username=%s", projectID, kind, username)
+	detail := fmt.Sprintf("project=%s kind=%s username=%s", projectID, input.Kind, username)
 	if err = writeAudit(ctx, tx, actor, ActionSet, projectID, detail); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &Metadata{Configured: true, Kind: kind, Username: username, UpdatedBy: actor.ID,
+	return &Metadata{Configured: true, Kind: input.Kind, Username: username, UpdatedBy: actor.ID,
 		UpdatedByUsername: actor.Username, UpdatedAt: now}, nil
 }
 
@@ -401,13 +646,13 @@ func (s *Service) Clear(ctx context.Context, actor auth.Actor, projectID string)
 
 // InvalidateForURLChange deletes the project's credential after a project
 // repoUrl edit and records project.repo_credential.clear with
-// reason=repo_url_changed in the same transaction, so the token of the old
+// reason=repo_url_changed in the same transaction, so the credential of the old
 // repository can never be reused for the new URL (the caller is expected to
 // guide the operator to save it again). It is an internal trusted path for the
 // project PATCH handler: the handler has already authorized the project write
 // and read the old URL, so this method deliberately performs no second
 // visibility/permission check. It also works without AEGIS_SECRET_KEY: removing
-// a token is always a security improvement and needs no decryption. The
+// a credential is always a security improvement and needs no decryption. The
 // operation is idempotent: deleting an absent row succeeds and writes no audit
 // row (there is no state change).
 func (s *Service) InvalidateForURLChange(ctx context.Context, actor auth.Actor, projectID string) error {
@@ -437,9 +682,10 @@ func (s *Service) InvalidateForURLChange(ctx context.Context, actor auth.Actor, 
 }
 
 // GetMetadata returns the public credential view of a project the actor may see.
-// It never selects the ciphertext or the token, so there is no response path
-// that could leak them. A project without a stored credential reports
-// Configured=false; an invisible project is ErrNotFound.
+// It never selects the ciphertext or any secret field, so there is no response
+// path that could leak them. A project without a stored credential reports
+// Configured=false; an invisible project is ErrNotFound. Username is empty (and
+// omitted from JSON) for an ssh_key credential.
 func (s *Service) GetMetadata(ctx context.Context, actor auth.Actor, projectID string) (*Metadata, error) {
 	if !auth.ValidID(projectID) {
 		return nil, fmt.Errorf("%w: invalid project id", ErrValidation)
@@ -473,10 +719,11 @@ func (s *Service) GetMetadata(ctx context.Context, actor auth.Actor, projectID s
 // only plaintext read path and deliberately takes no actor: the worker acts for
 // a claimed build whose project id is already trusted. The returned RepoURL is
 // the URL snapshot the credential was saved for; the worker must compare it
-// with the build's repo_url and fail closed (without sending any credential
-// request) when the two differ or the snapshot is empty. ErrNotFound means "no
-// credential configured" (clone without one); any other error means the build
-// must fail instead of silently retrying unauthenticated.
+// with the build's repo_url and also check that Credential.Kind matches the
+// build's repository transport. It must fail closed (without sending any
+// credential) when either check fails. ErrNotFound means "no credential
+// configured" (clone without one); any other error means the build must fail
+// instead of silently retrying unauthenticated.
 func (s *Service) ForBuild(ctx context.Context, projectID string) (Credential, error) {
 	if !auth.ValidID(projectID) {
 		return Credential{}, fmt.Errorf("%w: invalid project id", ErrValidation)
@@ -492,15 +739,29 @@ func (s *Service) ForBuild(ctx context.Context, projectID string) (Credential, e
 	if err != nil {
 		return Credential{}, err
 	}
-	if kind != KindHTTPSToken {
+	if kind != KindHTTPSToken && kind != KindSSHKey {
 		return Credential{}, ErrUnsupportedKind
 	}
-	token, err := s.box.Open(aad(projectID), sealed)
+	plaintext, err := s.box.Open(aad(projectID), sealed)
 	if err != nil {
 		if errors.Is(err, secretbox.ErrNotConfigured) {
 			return Credential{}, ErrNotConfigured
 		}
 		return Credential{}, ErrDecrypt
 	}
-	return Credential{Kind: kind, Username: username, Token: token, RepoURL: repoURL}, nil
+	if kind == KindHTTPSToken {
+		// The empty token cannot be produced by Set; treating it as an open
+		// failure keeps a corrupted row fail-closed instead of cloning with an
+		// empty credential.
+		if plaintext == "" {
+			return Credential{}, ErrDecrypt
+		}
+		return Credential{Kind: kind, Username: username, Token: plaintext, RepoURL: repoURL}, nil
+	}
+	var payload sshCredentialPayload
+	if err := json.Unmarshal([]byte(plaintext), &payload); err != nil || payload.Version != sshCredentialPayloadVersion ||
+		payload.PrivateKey == "" || payload.KnownHosts == "" {
+		return Credential{}, ErrDecrypt
+	}
+	return Credential{Kind: kind, PrivateKey: payload.PrivateKey, KnownHosts: payload.KnownHosts, RepoURL: repoURL}, nil
 }
