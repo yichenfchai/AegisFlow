@@ -123,9 +123,12 @@ var (
 	// ErrInvalidPrivateKey is the validation error for key material that is not
 	// an unencrypted OpenSSH/PEM private key. It never embeds parser output.
 	ErrInvalidPrivateKey = fmt.Errorf("%w: privateKey must be a valid unencrypted OpenSSH or PEM private key", ErrValidation)
-	// ErrInvalidKnownHosts is the validation error for a malformed or empty
-	// known_hosts file. It never embeds the file content or parser output.
-	ErrInvalidKnownHosts = fmt.Errorf("%w: knownHosts must be a known_hosts file with at least one host key line and no invalid lines", ErrValidation)
+	// ErrInvalidKnownHosts is the validation error for an empty known_hosts file
+	// or content with no parsable host-key line. The x/crypto parser skips lines
+	// it cannot parse, so a file that still contains at least one valid line is
+	// accepted (OpenSSH behaves the same way); only all-invalid content is
+	// rejected. It never embeds the file content or parser output.
+	ErrInvalidKnownHosts = fmt.Errorf("%w: knownHosts must be a known_hosts file with at least one parsable host key line (unparsable lines are ignored; content with no valid host-key line is rejected)", ErrValidation)
 	// ErrRepoKindMismatch is the validation error when the project repoUrl
 	// transport does not match the requested credential kind (an https_token for
 	// an SSH repository or an ssh_key for an http(s) one).
@@ -282,11 +285,15 @@ func validatePrivateKey(privateKey string) error {
 
 // validateKnownHosts checks the ssh_key known_hosts payload: bounded size, at
 // least one host-key line, and a format that golang.org/x/crypto/ssh/knownhosts
-// accepts. The package parses the content as a plain list of lines; it does not
-// implement OpenSSH's Include directive, so no external file can be pulled in.
-// The content is written to a private temporary file only for the duration of
-// the parser call and removed afterwards; neither the content nor the parser
-// error ever reaches a log or a response.
+// accepts. That parser skips lines it cannot parse and only fails when no valid
+// line remains, so mixed content with at least one parsable host key is
+// accepted (like OpenSSH); the hasHostKey pre-check additionally rejects
+// empty/comment-only files, which the parser itself accepts silently. The
+// package parses the content as a plain list of lines; it does not implement
+// OpenSSH's Include directive, so no external file can be pulled in. The content
+// is written to a private temporary file only for the duration of the parser
+// call and removed afterwards; neither the content nor the parser error ever
+// reaches a log or a response.
 func validateKnownHosts(knownHosts string) error {
 	if !utf8.ValidString(knownHosts) || len(knownHosts) < 1 || len(knownHosts) > maxKnownHostsBytes {
 		return ErrInvalidKnownHosts

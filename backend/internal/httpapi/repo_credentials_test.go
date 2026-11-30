@@ -523,6 +523,55 @@ func TestRepoCredentialSSHHTTP(t *testing.T) {
 		t.Fatalf("ssh audit detail = %q", detail)
 	}
 
+	// The upsert transport bound must fit two 32 KiB SSH fields: the shared
+	// 16 KiB bound would make the documented per-field 32768-byte caps
+	// unreachable. A payload above 16 KiB, still within both field caps, is
+	// accepted end to end.
+	hostKeyFields := strings.Fields(knownHosts)
+	hostKey := hostKeyFields[1] + " " + hostKeyFields[2]
+	var largeKnownHosts strings.Builder
+	for i := 0; i < 240; i++ {
+		largeKnownHosts.WriteString("git" + strconv.Itoa(i) + ".example.com " + hostKey + "\n")
+	}
+	largeBody := credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": largeKnownHosts.String()})
+	if len(largeBody) <= decodeBodyLimit || largeKnownHosts.Len() > 32768 {
+		t.Fatalf("large SSH payload = body %d bytes / knownHosts %d bytes, want body > %d and knownHosts <= 32768", len(largeBody), largeKnownHosts.Len(), decodeBodyLimit)
+	}
+	if w := request(h, "PUT", path, largeBody, adminToken); w.Code != 200 {
+		t.Fatalf("large SSH payload put: %d %s", w.Code, w.Body.String())
+	}
+	// Mixed content with one unparsable line is accepted: the parser skips it,
+	// matching the documented "at least one parsable host-key line" contract.
+	mixedKnownHosts := knownHosts + "this line is not a host-key entry\n"
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": mixedKnownHosts}), adminToken); w.Code != 200 {
+		t.Fatalf("mixed known_hosts put: %d %s", w.Code, w.Body.String())
+	}
+	// Moving the transport bound must not move the per-field business caps: an
+	// oversized single field still gets its dedicated 400 code, not the generic
+	// invalid_request of the shared decoder.
+	var oversizedKnownHosts strings.Builder
+	for i := 0; i < 400; i++ {
+		oversizedKnownHosts.WriteString("git" + strconv.Itoa(i) + ".example.com " + hostKey + "\n")
+	}
+	if oversizedKnownHosts.Len() <= 32768 {
+		t.Fatalf("oversized known_hosts = %d bytes, want > 32768", oversizedKnownHosts.Len())
+	}
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": privateKey, "knownHosts": oversizedKnownHosts.String()}), adminToken); w.Code != 400 || errorCode(t, w) != "invalid_known_hosts" {
+		t.Fatalf("oversized known_hosts: %d %s", w.Code, w.Body.String())
+	}
+	oversizedKey := privateKey + strings.Repeat("#", 32<<10)
+	if w := request(h, "PUT", path, credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": oversizedKey, "knownHosts": knownHosts}), adminToken); w.Code != 400 || errorCode(t, w) != "invalid_private_key" {
+		t.Fatalf("oversized privateKey: %d %s", w.Code, w.Body.String())
+	}
+	// The raised transport bound is still finite and reports its own label.
+	hugeBody := credentialJSONBody(t, map[string]string{"kind": "ssh_key", "privateKey": strings.Repeat("x", repoCredentialBodyLimit+1024), "knownHosts": knownHosts})
+	if len(hugeBody) <= repoCredentialBodyLimit {
+		t.Fatalf("huge payload = %d bytes, want > %d", len(hugeBody), repoCredentialBodyLimit)
+	}
+	if w := request(h, "PUT", path, hugeBody, adminToken); w.Code != 400 || errorCode(t, w) != "invalid_request" {
+		t.Fatalf("huge payload: %d %s", w.Code, w.Body.String())
+	}
+
 	// SSH-specific 400 codes and the strict JSON contract.
 	encryptedKey := func() string {
 		_, privateKeyValue, err := ed25519.GenerateKey(rand.Reader)

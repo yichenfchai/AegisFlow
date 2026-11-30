@@ -792,7 +792,9 @@ func TestForBuildRejectsCorruptedSSHPayload(t *testing.T) {
 
 // TestSSHKnownHostsAcceptValidEntries pins the accepted known_hosts shapes:
 // hashed host names, a port-qualified host and a host list must all pass the
-// parser. The content never needs to be a real server.
+// parser. The content never needs to be a real server. The x/crypto parser
+// skips unparsable lines, so mixed content with one valid line is accepted;
+// only content without any valid line is rejected.
 func TestSSHKnownHostsAcceptValidEntries(t *testing.T) {
 	privateKey, knownHostsLine := testSSHMaterial(t)
 	fields := strings.Fields(knownHostsLine)
@@ -803,6 +805,10 @@ func TestSSHKnownHostsAcceptValidEntries(t *testing.T) {
 		"host list":    "git.example.com,10.0.0.1 " + publicKey + "\n",
 		"hashed":       knownhosts.HashHostname("git.example.com") + " " + publicKey + "\n",
 		"comment line": "# deploy keys for the release repository\n\ngit.example.com " + publicKey + " # main\n",
+		// The parser skips invalid lines and succeeds as long as one valid line
+		// remains; the documented contract says exactly that.
+		"valid then invalid": "git.example.com " + publicKey + "\nthis line is not a host-key entry\n",
+		"invalid then valid": "this line is not a host-key entry\ngit.example.com " + publicKey + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := validateKnownHosts(knownHosts); err != nil {

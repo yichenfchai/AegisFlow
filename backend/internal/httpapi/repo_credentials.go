@@ -17,6 +17,14 @@ import (
 // secrets_not_configured (the same vocabulary as the independent secret store)
 // while the metadata read keeps working.
 
+// repoCredentialBodyLimit is the transport bound of the repo-credential upsert.
+// The shared 16 KiB default would make the documented per-field 32768-byte caps
+// for privateKey and knownHosts unreachable: one SSH payload may carry 32 KiB of
+// key plus 32 KiB of known_hosts, and JSON quoting/escaping needs a little room
+// above the raw field sizes. The store still enforces its per-field business
+// caps (1-32768 bytes each), so a larger transport bound cannot grow a row.
+const repoCredentialBodyLimit = 96 << 10
+
 // repoCredentialError maps credential-store failures to the shared envelope.
 // The more specific SSH validation failures get their own stable error code so
 // the UI can explain them in Chinese without parsing backend messages; every
@@ -30,7 +38,7 @@ func (s *Server) repoCredentialError(c *gin.Context, err error) {
 	case errors.Is(err, repoauth.ErrInvalidPrivateKey):
 		s.fail(c, 400, "invalid_private_key", "privateKey must be a valid unencrypted OpenSSH or PEM private key of at most 32768 bytes")
 	case errors.Is(err, repoauth.ErrInvalidKnownHosts):
-		s.fail(c, 400, "invalid_known_hosts", "knownHosts must be a known_hosts file with at least one host key line and no invalid lines")
+		s.fail(c, 400, "invalid_known_hosts", "knownHosts must be a known_hosts file with at least one parsable host-key line; unparsable lines are ignored by the parser and content with no valid host-key line is rejected")
 	case errors.Is(err, repoauth.ErrRepoKindMismatch):
 		s.fail(c, 400, "repo_kind_mismatch", "the project repoUrl transport does not match the credential kind")
 	case errors.Is(err, repoauth.ErrValidation):
@@ -78,7 +86,7 @@ func (s *Server) putRepoCredential(c *gin.Context) {
 		PrivateKey string `json:"privateKey"`
 		KnownHosts string `json:"knownHosts"`
 	}
-	if !s.decode(c, &input) {
+	if !s.decodeWithLimit(c, &input, repoCredentialBodyLimit, "96 KiB") {
 		return
 	}
 	metadata, err := s.repoCredentials.Set(c.Request.Context(), actorFrom(c), c.Param("id"), repoauth.SetInput{

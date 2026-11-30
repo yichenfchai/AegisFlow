@@ -4939,7 +4939,7 @@ components:
         username: { type: string, maxLength: 256, description: 'HTTPS-token only. Optional Basic-auth username (at most 256 UTF-8 bytes on one line, no control characters); empty means x-access-token' }
         token: { type: string, writeOnly: true, minLength: 1, maxLength: 4096, description: 'HTTPS-token only: required write-only token/password, 1-4096 UTF-8 bytes without control characters; sealed with AES-256-GCM before storage and never returned, logged or audited' }
         privateKey: { type: string, writeOnly: true, minLength: 1, maxLength: 32768, description: 'ssh_key only: unencrypted OpenSSH/PEM private key (1-32768 UTF-8 bytes). Passphrase-protected keys are rejected with encrypted_private_key; malformed keys with invalid_private_key. Sealed with AES-256-GCM and never returned, logged or audited' }
-        knownHosts: { type: string, writeOnly: true, minLength: 1, maxLength: 32768, description: 'ssh_key only: known_hosts content pinning the server host key (1-32768 UTF-8 bytes, at least one parsable host-key line, malformed lines rejected with invalid_known_hosts). Written as a 0600 temporary file and used only for the clone; never returned or logged' }
+        knownHosts: { type: string, writeOnly: true, minLength: 1, maxLength: 32768, description: 'ssh_key only: known_hosts content pinning the server host key (1-32768 UTF-8 bytes, at least one parsable host-key line; lines the parser cannot parse are ignored, and content with no valid host-key line is rejected with invalid_known_hosts). Written as a 0600 temporary file and used only for the clone; never returned or logged' }
     PolicyInput:
       type: object
       additionalProperties: false
