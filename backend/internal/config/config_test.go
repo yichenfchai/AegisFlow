@@ -36,7 +36,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_STORAGE", "AEGIS_ARTIFACT_S3_ENDPOINT", "AEGIS_ARTIFACT_S3_BUCKET", "AEGIS_ARTIFACT_S3_ACCESS_KEY", "AEGIS_ARTIFACT_S3_SECRET_KEY", "AEGIS_ARTIFACT_S3_REGION", "AEGIS_ARTIFACT_S3_PATH_STYLE", "AEGIS_ARTIFACT_S3_PREFIX", "AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_STORAGE", "AEGIS_ARTIFACT_S3_ENDPOINT", "AEGIS_ARTIFACT_S3_BUCKET", "AEGIS_ARTIFACT_S3_ACCESS_KEY", "AEGIS_ARTIFACT_S3_SECRET_KEY", "AEGIS_ARTIFACT_S3_REGION", "AEGIS_ARTIFACT_S3_PATH_STYLE", "AEGIS_ARTIFACT_S3_PREFIX", "AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT", "AEGIS_SAML_ENABLED", "AEGIS_SAML_IDP_METADATA_URL", "AEGIS_SAML_IDP_METADATA_FILE", "AEGIS_SAML_ENTITY_ID", "AEGIS_SAML_ACS_PATH", "AEGIS_SAML_TENANT_SLUG", "AEGIS_SAML_EMAIL_ATTRIBUTE", "AEGIS_SAML_SP_CERT_FILE", "AEGIS_SAML_SP_KEY_FILE"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -1759,4 +1759,192 @@ func TestArtifactDownloadConfig(t *testing.T) {
 			t.Fatalf("TTL %q accepted", value)
 		}
 	}
+}
+
+// TestSAMLConfig pins the AEGIS_SAML_* contract (enhancement batch 8): the
+// switch is the master control, enabled deployments require exactly one IdP
+// metadata source, a public origin and a tenant slug, and every unsafe value
+// fails startup with an error that never echoes a secret or file content.
+func TestSAMLConfig(t *testing.T) {
+	// enableSAML starts from a clean environment and enables the feature with
+	// the minimal valid configuration; each case overrides what it exercises.
+	enableSAML := func(t *testing.T) {
+		t.Helper()
+		setup(t)
+		t.Setenv("AEGIS_SAML_ENABLED", "true")
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://aegis.example.com")
+		t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "https://idp.example.com/app/metadata")
+		t.Setenv("AEGIS_SAML_TENANT_SLUG", "acme")
+	}
+	t.Run("unset disables the feature", func(t *testing.T) {
+		setup(t)
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.SAML.Enabled || c.SAML.ACSPath != "" || c.SAML.EntityID != "" {
+			t.Fatalf("disabled SAML config = %+v", c.SAML)
+		}
+	})
+	t.Run("enabled defaults", func(t *testing.T) {
+		enableSAML(t)
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := SAMLConfig{
+			Enabled:        true,
+			IDPMetadataURL: "https://idp.example.com/app/metadata",
+			EntityID:       "https://aegis.example.com/saml/metadata",
+			ACSPath:        "/saml/acs",
+			TenantSlug:     "acme",
+			EmailAttribute: "email",
+		}
+		if c.SAML != want {
+			t.Fatalf("SAML config = %+v, want %+v", c.SAML, want)
+		}
+	})
+	t.Run("metadata file and explicit options", func(t *testing.T) {
+		enableSAML(t)
+		t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "")
+		t.Setenv("AEGIS_SAML_IDP_METADATA_FILE", "/etc/aegis/idp-metadata.xml")
+		t.Setenv("AEGIS_SAML_ENTITY_ID", "urn:aegisflow:sp")
+		t.Setenv("AEGIS_SAML_ACS_PATH", "/auth/saml/consume")
+		t.Setenv("AEGIS_SAML_EMAIL_ATTRIBUTE", "mail")
+		t.Setenv("AEGIS_SAML_SP_CERT_FILE", "/etc/aegis/sp.crt")
+		t.Setenv("AEGIS_SAML_SP_KEY_FILE", "/etc/aegis/sp.key")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.SAML.IDPMetadataFile != "/etc/aegis/idp-metadata.xml" || c.SAML.IDPMetadataURL != "" ||
+			c.SAML.EntityID != "urn:aegisflow:sp" || c.SAML.ACSPath != "/auth/saml/consume" ||
+			c.SAML.EmailAttribute != "mail" ||
+			c.SAML.SPCertFile != "/etc/aegis/sp.crt" || c.SAML.SPKeyFile != "/etc/aegis/sp.key" {
+			t.Fatalf("explicit SAML config = %+v", c.SAML)
+		}
+	})
+	t.Run("public origin with path prefix keeps its prefix", func(t *testing.T) {
+		enableSAML(t)
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://proxy.example.com/aegis/")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.PublicBaseURL != "https://proxy.example.com/aegis" || c.SAML.EntityID != "https://proxy.example.com/aegis/saml/metadata" {
+			t.Fatalf("base %q entity %q", c.PublicBaseURL, c.SAML.EntityID)
+		}
+	})
+	// Any SAML variable without the master switch fails closed instead of
+	// silently starting a server whose operator believes SSO is enabled.
+	for _, key := range []string{
+		"AEGIS_SAML_IDP_METADATA_URL", "AEGIS_SAML_IDP_METADATA_FILE", "AEGIS_SAML_ENTITY_ID",
+		"AEGIS_SAML_ACS_PATH", "AEGIS_SAML_TENANT_SLUG", "AEGIS_SAML_EMAIL_ATTRIBUTE",
+		"AEGIS_SAML_SP_CERT_FILE", "AEGIS_SAML_SP_KEY_FILE",
+	} {
+		t.Run("partial configuration "+key, func(t *testing.T) {
+			setup(t)
+			t.Setenv(key, "x")
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s accepted without AEGIS_SAML_ENABLED=true", key)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		set  func(*testing.T)
+	}{
+		{"missing metadata source", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "")
+		}},
+		{"metadata url and file together", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_FILE", "/etc/aegis/idp.xml")
+		}},
+		{"missing public base URL", func(t *testing.T) {
+			t.Setenv("AEGIS_PUBLIC_BASE_URL", "")
+		}},
+		{"plain http base URL", func(t *testing.T) {
+			t.Setenv("AEGIS_PUBLIC_BASE_URL", "http://aegis.example.com")
+		}},
+		{"base URL with userinfo", func(t *testing.T) {
+			t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://user:pass@aegis.example.com")
+		}},
+		{"metadata plain http non-loopback", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "http://idp.example.com/metadata")
+		}},
+		{"metadata userinfo", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "https://user:pass@idp.example.com/metadata")
+		}},
+		{"metadata query", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "https://idp.example.com/metadata?token=1")
+		}},
+		{"metadata fragment", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "https://idp.example.com/metadata#frag")
+		}},
+		{"metadata ftp", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "ftp://idp.example.com/metadata")
+		}},
+		{"missing tenant slug", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_TENANT_SLUG", "")
+		}},
+		{"invalid tenant slug", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_TENANT_SLUG", "Acme Corp")
+		}},
+		{"relative ACS path", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "saml/acs")
+		}},
+		{"root ACS path", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "/")
+		}},
+		{"ACS path with query", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "/saml/acs?x=1")
+		}},
+		{"ACS path collides with metadata", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "/saml/metadata")
+		}},
+		{"ACS path under the API prefix", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "/api/v1/saml/acs")
+		}},
+		{"ACS path on a reserved health probe", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ACS_PATH", "/healthz")
+		}},
+		{"invalid entity ID", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_ENTITY_ID", "not a uri")
+		}},
+		{"certificate without key", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_SP_CERT_FILE", "/etc/aegis/sp.crt")
+		}},
+		{"key without certificate", func(t *testing.T) {
+			t.Setenv("AEGIS_SAML_SP_KEY_FILE", "/etc/aegis/sp.key")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enableSAML(t)
+			tc.set(t)
+			if _, err := Load(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+	t.Run("loopback http endpoints are accepted for local tests", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_SAML_ENABLED", "true")
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", "http://127.0.0.1:8080")
+		t.Setenv("AEGIS_SAML_IDP_METADATA_URL", "http://localhost:9099/metadata")
+		t.Setenv("AEGIS_SAML_TENANT_SLUG", "default")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c.SAML.Enabled || c.SAML.EntityID != "http://127.0.0.1:8080/saml/metadata" {
+			t.Fatalf("loopback SAML config = %+v", c.SAML)
+		}
+	})
+	t.Run("invalid switch value", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_SAML_ENABLED", "yes")
+		if _, err := Load(); err == nil {
+			t.Fatal("non-boolean switch accepted")
+		}
+	})
 }

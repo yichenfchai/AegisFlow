@@ -76,7 +76,8 @@ info:
     Tenant subdomain routing (batch 7) is opt-in through
     AEGIS_TENANT_BASE_DOMAIN. GET /api/v1/public-config is a session-less probe
     the login page calls before any account exists; it returns only
-    {tenantBaseDomain} (null when the variable is unset) and never exposes a
+    {tenantBaseDomain} (null when the variable is unset) and {samlEnabled}
+    (the SAML switch described below), and never exposes a
     tenant list, origin or any other deployment setting. When a base domain is
     configured, the browser derives a single workspace slug from the leftmost
     label of {slug}.{baseDomain} and prefills it read-only in the login form
@@ -89,6 +90,22 @@ info:
     (AEGIS_METRICS_ADDR, disabled by default), never on this API listener, and it
     is deliberately unauthenticated so a scraper needs no session; bind it to
     loopback or protect it at the proxy. See the /metrics path for its payload.
+
+    Enhancement batch 8 adds deployment-level SAML 2.0 single sign-on (single
+    IdP, SP-initiated only). It is configured entirely through AEGIS_SAML_* environment
+    variables (AEGIS_SAML_ENABLED is the master switch; the IdP metadata comes from
+    AEGIS_SAML_IDP_METADATA_URL or AEGIS_SAML_IDP_METADATA_FILE, and
+    AEGIS_SAML_TENANT_SLUG selects the workspace SAML users map into). The SP
+    endpoints are top-level /saml/metadata, /saml/login and /saml/acs (outside the
+    /api/v1 contract; /saml/acs path configurable via AEGIS_SAML_ACS_PATH) and are
+    only registered while the feature is enabled; an unconfigured deployment
+    answers the regular 404. The signed assertion email is mapped to an existing
+    account of the configured tenant: there is no auto-provisioning, no admin
+    elevation, no IdP-initiated login, no single logout and no multiple IdPs. The
+    session it creates is the same Bearer access token + HttpOnly refresh cookie
+    as a password login, audited as auth.login with method=saml. The browser
+    learns whether the feature exists from the session-less probe
+    GET /api/v1/public-config.
 servers:
   - url: /
     description: Same-origin proxy; use relative /api/v1 URLs in the browser
@@ -577,23 +594,25 @@ paths:
     get:
       tags: [Auth]
       operationId: publicConfig
-      summary: Report the optional public tenant base domain before login
+      summary: Report the public tenant base domain and SAML switch before login
       description: |
         Session-less probe consumed by the browser at startup (including before
-        login) to resolve tenant subdomain routing. It exposes exactly one
-        field: AEGIS_TENANT_BASE_DOMAIN when configured (a normalized lowercase
-        DNS domain at least two labels long), otherwise null. Tenant lists,
-        authentication feature flags, origins and every other deployment
-        setting are never returned, and the response is not cached
-        (Cache-Control no-store, like every API response). GET only, so no
-        Origin header applies and the probe does not count against the login
-        limit. A browser deriving a workspace only accepts the single leftmost
-        label of {slug}.{tenantBaseDomain}; the bare base domain, www and
-        nested host names prefill nothing.
+        login) to resolve tenant subdomain routing and to discover the SAML
+        login entry. It returns exactly two fields: AEGIS_TENANT_BASE_DOMAIN
+        when configured (a normalized lowercase DNS domain at least two labels
+        long), otherwise null; and samlEnabled, true only when
+        AEGIS_SAML_ENABLED=true and the IdP metadata/SP service provider loaded
+        at startup. Tenant lists, IdP URLs, authentication feature details,
+        origins and every other deployment setting are never returned, and the
+        response is not cached (Cache-Control no-store, like every API
+        response). GET only, so no Origin header applies and the probe does not
+        count against the login limit. A browser deriving a workspace only
+        accepts the single leftmost label of {slug}.{tenantBaseDomain}; the
+        bare base domain, www and nested host names prefill nothing.
       security: []
       responses:
         '200':
-          description: Public tenant subdomain configuration
+          description: Public deployment configuration
           headers:
             X-Request-ID: { $ref: '#/components/headers/RequestID' }
           content:
@@ -4130,21 +4149,10 @@ components:
         label:
           type: string
           description: Login-page button label when enabled; empty when disabled (issuer and client id are never exposed)
-    LDAPConfig:
-      type: object
-      additionalProperties: false
-      required: [enabled, label]
-      properties:
-        enabled:
-          type: boolean
-          description: True only when AEGIS_LDAP_URL is configured
-        label:
-          type: string
-          description: Login-page directory entry label when enabled; empty when disabled (URL, base DN, bind DN, filter and attributes are never exposed)
     PublicConfig:
       type: object
       additionalProperties: false
-      required: [tenantBaseDomain]
+      required: [tenantBaseDomain, samlEnabled]
       properties:
         tenantBaseDomain:
           type: string
@@ -4157,6 +4165,20 @@ components:
             workspace slug from the host name; null when the variable is unset
             and subdomain prefill is disabled. No other deployment setting is
             exposed.
+        samlEnabled:
+          type: boolean
+          description: True only when AEGIS_SAML_ENABLED=true and the SAML service provider (IdP metadata, SP certificate) loaded at startup; false keeps the password-only login page
+    LDAPConfig:
+      type: object
+      additionalProperties: false
+      required: [enabled, label]
+      properties:
+        enabled:
+          type: boolean
+          description: True only when AEGIS_LDAP_URL is configured
+        label:
+          type: string
+          description: Login-page directory entry label when enabled; empty when disabled (URL, base DN, bind DN, filter and attributes are never exposed)
     LDAPLoginInput:
       type: object
       additionalProperties: false

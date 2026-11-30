@@ -30,6 +30,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/ratelimit"
 	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/reviews"
+	"github.com/yichenfchai/AegisFlow/backend/internal/saml"
 	"github.com/yichenfchai/AegisFlow/backend/internal/scans"
 	"github.com/yichenfchai/AegisFlow/backend/internal/secrets"
 	"github.com/yichenfchai/AegisFlow/backend/internal/securityevents"
@@ -348,6 +349,45 @@ func run(logger *slog.Logger) error {
 		}
 		logger.Info("OIDC single sign-on enabled", "issuer", cfg.OIDC.Issuer, "autoProvision", cfg.OIDC.AutoProvision)
 	}
+	// SAML 2.0 single sign-on (enhancement batch 8) is opt-in and fail-closed:
+	// when AEGIS_SAML_ENABLED=true the IdP metadata is fetched/read and the SP
+	// certificate pair is loaded (or generated) before the listener opens, so a
+	// broken metadata source refuses startup instead of failing every login.
+	// Without the switch the service stays nil and the feature has no effect.
+	var samlService *saml.Service
+	if cfg.SAML.Enabled {
+		samlService, err = saml.New(ctx, service, saml.Options{
+			MetadataURL:    cfg.SAML.IDPMetadataURL,
+			MetadataFile:   cfg.SAML.IDPMetadataFile,
+			PublicBaseURL:  cfg.PublicBaseURL,
+			EntityID:       cfg.SAML.EntityID,
+			ACSPath:        cfg.SAML.ACSPath,
+			TenantSlug:     cfg.SAML.TenantSlug,
+			EmailAttribute: cfg.SAML.EmailAttribute,
+			SPCertFile:     cfg.SAML.SPCertFile,
+			SPKeyFile:      cfg.SAML.SPKeyFile,
+			TLSConfig:      cfg.TLS.ClientConfig,
+			Logger:         logger,
+		})
+		if err != nil {
+			return fmt.Errorf("SAML single sign-on: %w", err)
+		}
+		if samlService.EphemeralSPCertificate() {
+			// The SP metadata changes on every restart: an IdP that pins the SP
+			// certificate must be updated, and pending IdP configurations that
+			// imported the metadata become stale. A stable pair is strongly
+			// recommended for production.
+			logger.Warn("SAML SP certificate is generated at startup; the SP metadata changes on every restart, configure AEGIS_SAML_SP_CERT_FILE and AEGIS_SAML_SP_KEY_FILE for a stable deployment")
+		}
+		// The IdP metadata URL/file content and the SP private key are never
+		// logged; only the public entity ID, the ACS path and the tenant are.
+		logger.Info("SAML single sign-on enabled",
+			"entityId", cfg.SAML.EntityID,
+			"acsPath", cfg.SAML.ACSPath,
+			"tenant", cfg.SAML.TenantSlug,
+			"metadataFromFile", cfg.SAML.IDPMetadataFile != "",
+			"ephemeralSPCertificate", samlService.EphemeralSPCertificate())
+	}
 	// Deployment-target secrets are sealed with AEGIS_SECRET_KEY; when it is
 	// unset the registry still serves targets without credentials. The same
 	// service owns the deploy-task store, the approval queue and the worker.
@@ -390,7 +430,7 @@ func run(logger *slog.Logger) error {
 	// alone would wait out its 10s drain whenever an SSE client is connected.
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, TenantBaseDomain: cfg.TenantBaseDomain, Metrics: monitoring, ShutdownContext: signalCtx, Build: httpapi.BuildInfo{Version: version, Commit: commit, Date: date}})
+	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, SAML: samlService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, TenantBaseDomain: cfg.TenantBaseDomain, Metrics: monitoring, ShutdownContext: signalCtx, Build: httpapi.BuildInfo{Version: version, Commit: commit, Date: date}})
 	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	if monitoring != nil {
 		mux := http.NewServeMux()

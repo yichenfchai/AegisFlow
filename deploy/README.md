@@ -40,7 +40,7 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 
 可选能力：让每个工作空间使用独立 host（`https://acme.example.com`），登录页据此**预填**工作空间标识。它只影响浏览器端的登录预填与提示，**不改变鉴权、租户隔离、Cookie 与 Origin 约定**：服务端仍不按 Host 解析租户，登录请求照常携带 `tenantSlug`，跨租户会话不存在。未配置 `AEGIS_TENANT_BASE_DOMAIN` 时功能完全关闭，行为与升级前一致。
 
-- **配置**：`AEGIS_TENANT_BASE_DOMAIN`（可选）必须是**普通 DNS 域名**——至少两段、小写化、每段 1–63 个 ASCII 字母/数字/中间短横线、总长 ≤253 字节，且不得包含 scheme、端口、路径、查询串、末尾点或 IP 地址（非法值启动失败，日志与错误不回显其他配置）。设置后 `GET /api/v1/public-config` 返回 `{"tenantBaseDomain":"example.com"}`，未设置返回 `null`；该端点无会话、只暴露这一个字段、响应 `Cache-Control: no-store`，不泄露租户列表或其他部署配置。
+- **配置**：`AEGIS_TENANT_BASE_DOMAIN`（可选）必须是**普通 DNS 域名**——至少两段、小写化、每段 1–63 个 ASCII 字母/数字/中间短横线、总长 ≤253 字节，且不得包含 scheme、端口、路径、查询串、末尾点或 IP 地址（非法值启动失败，日志与错误不回显其他配置）。设置后 `GET /api/v1/public-config` 的 `tenantBaseDomain` 为归一化域名（例如 `"example.com"`），未设置返回 `null`；同一响应还包含增强批次 8 的 `samlEnabled` 布尔字段（未启用 SAML 时为 `false`，见下文「SAML 2.0 单点登录接入」）。该端点无会话、只暴露这两个公开字段、响应 `Cache-Control: no-store`，不泄露租户列表或其他部署配置。
 - **浏览器语义**：只有 `https://<slug>.example.com` 的**最左单标签**会被当作工作空间，且必须是合法租户 slug（1–32 个小写字母/数字/中间短横线）。`example.com`（base 本身）、`www.example.com`、`a.b.example.com`（多级子域）、带端口/非法字符的 host 一律**不预填**，宁可让用户手填也不猜测。子域来源的工作空间输入框为**只读**并提示「当前工作空间由访问子域确定」；用户要换工作空间必须走用户菜单「切换工作空间」——确认后先调用既有登出撤销会话，再回到登录页并预填当前工作空间，由用户重新登录（不自动登录、不保留旧会话）。`?tenant=<slug>`（含切换入口）优先于子域且可编辑。
 - **DNS 与证书**：为 `example.com` 与 `*.example.com` 配置 A/AAAA（或 CNAME）记录指向入口；TLS 使用同时覆盖 `example.com` 与 `*.example.com` 的证书（通配符只匹配一级，与浏览器侧「只认最左单标签」一致）。只签 base 域名会让所有租户 host TLS 失败；通配证书的私钥与 `AEGIS_JWT_SECRET` 一样属于需要备份的机密。样例见 [nginx-tenant-subdomain.example.conf](nginx-tenant-subdomain.example.conf)（通配 `server_name`、wildcard 证书占位、SSE/健康检查/SPA fallback 与既有 TLS 样例一致）。
 - **Cookie 与工作空间隔离**：refresh Cookie 仍是 host-only（无 `Domain` 属性、`Path=/api/v1/auth`、`SameSite=Strict`），因此一个工作空间 host 的会话**不会**自动带到另一个租户 host；用户在每个 host 需要单独登录。这正是「切换工作空间 = 登出 + 重新登录」的语义基础，不要为了「无感切换」给 Cookie 加 `Domain=.example.com`（那会让所有租户 host 共享同一 Cookie，扩大凭证面）。
@@ -77,6 +77,38 @@ Docker 未安装时，可单独启动 PostgreSQL/Redis，按 backend/.env.exampl
 - **组→角色映射（批次 G1，默认关闭）**：生产建议按「目录组负责授权、本地账号负责人与身份关联」规划：目录侧准备专用组（例如 `cn=aegis-admins,ou=groups,dc=example,dc=com` 与 `cn=aegis-viewers,...`），**不要**把范围过大的内置组（如 AD `Domain Users`）配成 viewer/admin；组 DN 写在 `AEGIS_LDAP_ADMIN_GROUPS`/`AEGIS_LDAP_VIEWER_GROUPS`（多组用分号 `;` 分隔，或用逗号且每个 DN 加双引号），`AEGIS_LDAP_SYNC_ROLES=true` 开启。`AEGIS_LDAP_GROUP_ATTRIBUTE` 默认 `memberOf`（AD/OpenLDAP 常见），其他目录按实际属性名配置；服务账号必须能读取用户条目上的该属性。映射只在**已存在的本地账号**上生效（首次自动开通当次恒为 member）；降级租户内最后一个启用中管理员会被最后管理员保护跳过（登录成功，`user.role_change` 失败结果审计留痕）。嵌套组不递归展开、AD 主组/`memberUid` 反向组不会自动出现，上线前用真实目录账号验证；组结果每次登录实时读取、无缓存，超大目录受单次 100 项上限。上线后监控 `user.role_change` 审计（含 `method=ldap`）确认权限变化符合预期；关闭 `AEGIS_LDAP_SYNC_ROLES`（或清空两个组列表）即可立即回到「本地角色决定」的阶段 G 行为。
 - **多租户**：同一份目录配置服务所有租户，账号按租户内用户名/邮箱关联，组→角色映射也只在账号所属租户内生效；如需不同租户使用不同目录 BaseDN/服务账号/组映射，需要后续批次支持（当前不支持）。
 - **目录侧检查清单**：`AEGIS_LDAP_USER_FILTER` 恰好一个 `{username}` 且与目录属性匹配；`AEGIS_LDAP_BASE_DN` 下能搜到目标用户且 `username/email/displayName` 属性名正确；开启组映射时确认用户条目上 `AEGIS_LDAP_GROUP_ATTRIBUTE`（默认 `memberOf`）返回的是期望组的完整 DN（大小写/空格不影响匹配，但不做 CN 子串匹配）；目录不允许匿名搜索时必须配置服务账号；口令策略、账号锁定与目录审计由目录侧负责，AegisFlow 只记录本地登录成功/自动开通/角色同步审计。
+
+## SAML 2.0 单点登录接入
+
+增强批次 8 提供部署级 **SAML 2.0 Service Provider（SP）**：从单一 IdP 发起 SP-initiated 登录，按断言邮箱把用户映射到 `AEGIS_SAML_TENANT_SLUG` 工作空间内**已存在**的账号。**无自动建号、无 IdP 发起登录、无 SLO、无多 IdP**；不启用时不需要任何 IdP 侧准备（不注册 `/saml/*` 路由、登录页不变、`GET /api/v1/public-config` 的 `samlEnabled=false`）。配置项完整语义见 [后端文档](../backend/README.md)「SAML 2.0 单点登录」与 [backend/.env.example](../backend/.env.example)。
+
+- **前置条件**：服务必须以 **HTTPS** 公网地址暴露（`AEGIS_PUBLIC_BASE_URL` 非 loopback 时必须 https），且 `AEGIS_SAML_ENABLED=true` 时 `AEGIS_PUBLIC_BASE_URL` 必填；反向代理要保留 302（`/saml/login` → IdP）与 POST（IdP → `<publicBaseURL><ACS_PATH>`）语义，不能把 POST 改写成 GET、不能吞掉 `Set-Cookie`；若使用路径前缀（如 `https://host/aegis`），代理需把 `/aegis/saml/*` 转发到后端顶层 `/saml/*`（失败跳转固定为根路径 `/login`，子路径部署时需由入口代理重写/转发）。生产 `AEGIS_COOKIE_SECURE=true`。所有副本的 IdP metadata / SP 证书配置必须一致（metadata 启动时读取，运行期不刷新）。主机与 IdP 之间需 NTP 同步：库默认允许 180s 时钟偏移、断言签发后 90s 内必须送达，超过即 `assertion_invalid`。
+- **多副本与临时证书**：未配置 SP 证书时生成的临时自签名证书**只适合单副本部署**——请求跟踪 Cookie 是用 SP 私钥签名的 JWT、IdP 加密断言也使用该证书，请求落到另一副本会 `state_expired` 或无法解密。**多副本必须为所有副本配置同一对固定 `AEGIS_SAML_SP_CERT_FILE`/`AEGIS_SAML_SP_KEY_FILE`**（同一份 PEM 由密钥管理下发/只读挂载），或由入口保证粘性路由；库的重放缓存是进程内的（每副本独立），跨副本的重复断言由一次性跟踪 Cookie + InResponseTo 拒绝。
+- **最小配置**：
+
+  ```bash
+  AEGIS_SAML_ENABLED=true
+  AEGIS_PUBLIC_BASE_URL=https://aegis.example.com
+  AEGIS_SAML_IDP_METADATA_URL=https://idp.example.com/app/.../metadata
+  AEGIS_SAML_TENANT_SLUG=acme
+  # 生产建议配置固定 SP 证书（PEM，成对；容器内路径需只读挂载）
+  AEGIS_SAML_SP_CERT_FILE=/etc/aegisflow/saml-sp.crt
+  AEGIS_SAML_SP_KEY_FILE=/etc/aegisflow/saml-sp.key
+  ```
+
+  未提供 SP 证书时进程启动生成临时自签名证书并 WARN：**metadata 每次重启都会变化**，导入过 SP metadata 的 IdP 需要重新导入/更新，且重启前的加密断言材料失效；**临时证书只适合单副本**（见上一条“多副本与临时证书”），生产必须配置固定证书并在多副本间使用同一对。IdP metadata 可来自 URL（https；启动时 10s 超时、1 MiB 上限、最多 5 跳，**每一跳复用同一 https/loopback 策略**）或本地文件（运行前由配置管理下发，容器只读挂载）。两者只能配置一个。
+- **向 IdP 注册 SP**：IdP 侧需要的两个值可直接从部署环境推出，或打开 `https://aegis.example.com/saml/metadata` 导入 SP metadata：
+  - **Entity ID（Audience）**：`https://aegis.example.com/saml/metadata`（可用 `AEGIS_SAML_ENTITY_ID` 覆盖）。
+  - **ACS URL（Single Sign-On URL / Reply URL）**：`https://aegis.example.com/saml/acs`（可用 `AEGIS_SAML_ACS_PATH` 覆盖路径）。
+  - **NameID**：IdP 可用 emailAddress 格式或任意持久标识；账号匹配依赖**属性**（默认 `email`），NameID 仅在属性缺失且自身是合法邮箱时作为回退。
+  - **属性**：IdP 需要在 SAML 断言里下发的账号邮箱属性名必须等于 `AEGIS_SAML_EMAIL_ATTRIBUTE`（默认 `email`），且值是用户本地账号已关联的邮箱（大小写不敏感）。SAML **不会**在登录时改角色：角色始终取既有本地账号记录。
+- **常见 IdP 接入步骤示例**（界面名称随厂商版本可能变化，以实际控制台为准）：
+  - **Okta**：Applications → Create App Integration → SAML 2.0 → 填写 Single sign-on URL=`https://aegis.example.com/saml/acs`、Audience URI=`https://aegis.example.com/saml/metadata`、Name ID format 选 Email/持久标识；Attribute Statements 增加 `email` → `user.email`（或把 `AEGIS_SAML_EMAIL_ATTRIBUTE` 改成 Okta 的 `user.email` 属性名）；保存后用 **View SAML setup instructions** 里的 **Identity Provider metadata** URL 或 XML 文件配置 `AEGIS_SAML_IDP_METADATA_URL`/`_FILE`；在 Okta 给用户/组分配该应用。
+  - **Azure AD（Entra ID）**：Enterprise applications → New application → Create your own application（非库应用）→ Single sign-on → SAML → Basic SAML Configuration：Identifier (Entity ID)=`https://aegis.example.com/saml/metadata`，Reply URL (ACS URL)=`https://aegis.example.com/saml/acs`；Attributes & Claims 增加 `email` = `user.mail`（或 `user.userprincipalname`，并把 `AEGIS_SAML_EMAIL_ATTRIBUTE` 配成对应 claim 名）；下载 **Federation Metadata XML** 作为 `AEGIS_SAML_IDP_METADATA_FILE`，或使用 **App Federation Metadata Url** 作为 `AEGIS_SAML_IDP_METADATA_URL`；通过 Users and groups 分配用户。
+  - **Keycloak**：Clients → Create client（Client type SAML）→ 在 Settings 填 Client ID=`https://aegis.example.com/saml/metadata`、Valid redirect URIs=`https://aegis.example.com/saml/acs`；Client scopes 中给该 client 增加 mapper（SAML Attribute，Name=`email`，Value 取 `user.email`）；保存后从 Realm Settings → Endpoints → **SAML 2.0 Identity Provider Metadata** 取得 metadata URL 配置 `AEGIS_SAML_IDP_METADATA_URL`；给用户分配角色/组成员以允许登录。
+- **metadata 与证书轮换**：IdP metadata 与 SP 证书/私钥都只在**启动时读取一次**：IdP 侧轮换签名证书后，更新 `AEGIS_SAML_IDP_METADATA_URL` 指向的新文档（或替换 metadata 文件）并**滚动重启**所有副本；SP 证书轮换同理（先让 IdP 同时信任新旧 SP 证书/metadata，再滚动替换）。IdP metadata 的 `validUntil` 到期不会在运行期自动刷新或强制拒绝（库默认不检查过期 metadata），运维需在到期前按计划重启；SP 自身 metadata **不写 `validUntil`**（启动时渲染一次并长期提供，避免运行 48 小时后被 IdP 判为过期）。SP metadata 与 `/saml/*` 是 XML/跳转/表单端点，**不登记在 `backend/openapi.yaml` 契约中**，其路由例外由 `internal/httpapi/openapi_test.go` 的显式白名单 + SAML-enabled engine 双向断言固定。临时 SP 证书没有轮换问题，但每次重启都会变化，不适合生产、也不适合多副本。
+- **反向代理与安全**：只在 HTTPS 入口暴露 `/saml/*`；入口代理不要缓存 `/saml/metadata`、`/saml/login`、ACS 响应（后端已 `Cache-Control: no-store`，仍建议代理不缓存）。ACS 是 IdP 从**其自身 Origin 发起的跨站 POST**：后端只对配置的 ACS 路径豁免全局 `Sec-Fetch-Site: cross-site`/Origin 白名单（断言验签是唯一授权），因此**不要**在代理层额外强制 Origin 白名单而拦住 ACS，也不要让 WAF 把 SAML POST 误判拦截。`/saml/login` 与 `/saml/acs` 与密码登录共用 Redis 登录限流（`AEGIS_LOGIN_RATE_LIMIT`），IdP 集中大量用户登录时可适当评估限流值（按客户端 IP）。限流拒绝或 Redis 依赖不可用时这两个端点返回 JSON 429/503（fail-closed，与密码登录一致），**不会** 302 到登录页；只有签名/租户/账号类失败才 302 `/login?saml_error=<固定码>`。
+- **故障排查**：`/saml/*` 404 → `AEGIS_SAML_ENABLED` 未开启或启动时未成功构建 SP（启动日志有 `SAML single sign-on enabled`/错误原因）；`state_expired` → 浏览器未带请求跟踪 Cookie（跨站 Cookie 被阻止、经过多跳代理、超过 10 分钟、重复提交、**多副本使用临时 SP 证书导致请求落到另一副本**）或直接在浏览器打开 ACS；`assertion_invalid` → 签名/audience/ACS/时间/InResponseTo 校验失败（IdP 配置的 Entity ID/ACS URL、IdP 证书轮换、时钟偏移）；`email_missing` → 断言没有配置的属性也没有邮箱 NameID；`user_not_found` → 该邮箱在目标租户没有本地账号（SAML 不会建号）；`user_disabled` → 账号或租户被禁用/挂起；`tenant_invalid` → `AEGIS_SAML_TENANT_SLUG` 不存在或已 suspended（`cmd/tenant list` 检查）。失败审计为 `auth.login` + `result=failure` + `method=saml code=<code>`，可据 `requestId` 关联结构化日志中的**固定失败类别**（如 `signature_invalid`、`expired`、`request_id_mismatch`、`unclassified`；日志不含断言/邮箱）。
 
 ## 平台管理员开通与平台控制台安全建议
 

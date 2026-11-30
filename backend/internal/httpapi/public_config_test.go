@@ -20,9 +20,11 @@ func publicConfigServer(t *testing.T, baseDomain string) http.Handler {
 }
 
 // TestPublicConfigContract pins the session-less public-config probe: it works
-// without any session or Origin header, always answers 200 with exactly one
-// data field (tenantBaseDomain, null when unconfigured), is never cached and
-// leaks no other deployment configuration.
+// without any session or Origin header, always answers 200 with exactly two
+// data fields (tenantBaseDomain, null when unconfigured, and samlEnabled,
+// false while SAML is not wired), is never cached and leaks no other
+// deployment configuration. The SAML-enabled variant is covered end to end by
+// saml_test.go with a real service provider.
 func TestPublicConfigContract(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -54,8 +56,8 @@ func TestPublicConfigContract(t *testing.T) {
 			if payload.RequestID == "" {
 				t.Fatal("response carries no requestId")
 			}
-			if len(payload.Data) != 1 {
-				t.Fatalf("public config exposes %d fields, want exactly tenantBaseDomain: %s", len(payload.Data), recorder.Body.String())
+			if len(payload.Data) != 2 {
+				t.Fatalf("public config exposes %d fields, want exactly tenantBaseDomain and samlEnabled: %s", len(payload.Data), recorder.Body.String())
 			}
 			raw, ok := payload.Data["tenantBaseDomain"]
 			if !ok {
@@ -72,6 +74,12 @@ func TestPublicConfigContract(t *testing.T) {
 				t.Fatalf("tenantBaseDomain = null, want %q", *tc.want)
 			case tc.want != nil && *got != *tc.want:
 				t.Fatalf("tenantBaseDomain = %q, want %q", *got, *tc.want)
+			}
+			// SAML is not wired in this engine: the probe must still report the
+			// field explicitly instead of omitting it, so the login page can rely
+			// on a stable shape.
+			if rawSAML, ok := payload.Data["samlEnabled"]; !ok || string(rawSAML) != "false" {
+				t.Fatalf("samlEnabled = %s (present=%v), want false: %s", rawSAML, ok, recorder.Body.String())
 			}
 		})
 	}

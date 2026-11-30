@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,7 +194,69 @@ type Config struct {
 	// plain DNS domain (no scheme, port or path, at most 253 bytes). The value
 	// is public by design: it is returned by GET /api/v1/public-config.
 	TenantBaseDomain string
+	// SAML is the optional SAML 2.0 service-provider configuration (enhancement
+	// batch 8). The zero value disables the feature completely: no /saml/*
+	// route is registered and the login page keeps its previous behavior.
+	SAML SAMLConfig
 }
+
+// SAMLConfig is the SAML 2.0 service-provider configuration (enhancement batch
+// 8). The deployment acts as a single-IdP SP: users are mapped by email to
+// existing accounts of one tenant (AEGIS_SAML_TENANT_SLUG); there is no account
+// auto-provisioning, no IdP-initiated login and no single logout.
+//
+// Enabled is the master switch (AEGIS_SAML_ENABLED, default false). When it is
+// false every other AEGIS_SAML_* variable fails startup instead of being
+// silently ignored; when it is true the IdP metadata source, the public origin,
+// the tenant slug and the SP certificate pair are validated by Load and the
+// metadata/certificate material is loaded once by cmd/server before the
+// listener opens (a failure refuses to start).
+type SAMLConfig struct {
+	// Enabled is the AEGIS_SAML_ENABLED switch.
+	Enabled bool
+	// IDPMetadataURL and IDPMetadataFile are the two mutually exclusive
+	// sources of the IdP metadata document. The URL must be http(s) (plain
+	// http only for a loopback IdP) without userinfo, query or fragment; the
+	// document is fetched once at startup with a bounded timeout and redirects
+	// are only followed to http(s) locations. The file path is read once at
+	// startup. Exactly one is required when SAML is enabled.
+	IDPMetadataURL  string
+	IDPMetadataFile string
+	// EntityID is the SP entity ID (AEGIS_SAML_ENTITY_ID). It defaults to
+	// "<publicBaseURL>/saml/metadata".
+	EntityID string
+	// ACSPath is the top-level assertion-consumer path (AEGIS_SAML_ACS_PATH,
+	// default /saml/acs). It must start with "/" and cannot collide with the
+	// fixed metadata or login paths.
+	ACSPath string
+	// TenantSlug is the workspace SAML users map into
+	// (AEGIS_SAML_TENANT_SLUG). Startup validates only the slug format; the
+	// tenant row is resolved on every login so a renamed/suspended tenant
+	// fails closed without a restart.
+	TenantSlug string
+	// EmailAttribute names the signed assertion attribute that carries the
+	// account email (AEGIS_SAML_EMAIL_ATTRIBUTE, default email). When the
+	// attribute is absent the NameID is used if it is a valid email address.
+	EmailAttribute string
+	// SPCertFile and SPKeyFile optionally provide the SP signing/encryption
+	// certificate and private key (PEM). Both are set or both are empty; an
+	// empty pair makes the process generate a temporary self-signed pair at
+	// startup, which changes the SP metadata on every restart.
+	SPCertFile string
+	SPKeyFile  string
+}
+
+// SAMLMetadataPath is the fixed SP metadata path (GET /saml/metadata).
+const SAMLMetadataPath = "/saml/metadata"
+
+// SAMLLoginPath is the fixed SP login path (GET /saml/login).
+const SAMLLoginPath = "/saml/login"
+
+// DefaultSAMLACSPath is the documented default of AEGIS_SAML_ACS_PATH.
+const DefaultSAMLACSPath = "/saml/acs"
+
+// DefaultSAMLEmailAttribute is the documented default attribute name.
+const DefaultSAMLEmailAttribute = "email"
 
 // OIDCConfig is the OIDC single sign-on configuration (P5 batch D). Issuer is
 // the master switch: an empty issuer disables the feature entirely, and every
@@ -793,6 +856,13 @@ func Load() (Config, error) {
 	// configured root is created and probed at startup so a bad mount fails here
 	// instead of silently degrading every build's cache.
 	if err = loadBuildCache(&c); err != nil {
+		return c, err
+	}
+	// SAML 2.0 single sign-on (enhancement batch 8) is opt-in through its own
+	// switch. It is parsed after the artifact-download block because both reuse
+	// the already validated AEGIS_PUBLIC_BASE_URL. The IdP metadata and the SP
+	// certificate pair are loaded by cmd/server before the listener opens.
+	if err = loadSAML(&c); err != nil {
 		return c, err
 	}
 	return c, nil
@@ -1660,4 +1730,198 @@ func validOIDCScope(scope string) bool {
 		}
 	}
 	return true
+}
+
+// samlKeys lists every AEGIS_SAML_* variable other than the master switch, in
+// the order errors name them. A variable present without AEGIS_SAML_ENABLED=true
+// fails startup instead of being silently ignored.
+var samlKeys = []string{
+	"AEGIS_SAML_IDP_METADATA_URL",
+	"AEGIS_SAML_IDP_METADATA_FILE",
+	"AEGIS_SAML_ENTITY_ID",
+	"AEGIS_SAML_ACS_PATH",
+	"AEGIS_SAML_TENANT_SLUG",
+	"AEGIS_SAML_EMAIL_ATTRIBUTE",
+	"AEGIS_SAML_SP_CERT_FILE",
+	"AEGIS_SAML_SP_KEY_FILE",
+}
+
+// loadSAML parses and validates the optional SAML 2.0 service-provider
+// settings. Like OIDC/LDAP it is fail-closed: an unset switch disables the
+// feature entirely and any other SAML variable then fails startup. It performs
+// only syntax/URL-shape checks and never touches the network or the database:
+// the IdP metadata and the SP certificate pair are loaded by cmd/server before
+// the HTTP listener opens, and the configured tenant is resolved on every login
+// (a startup-time tenant lookup would make the configuration depend on a
+// migrated database just to validate an environment variable).
+func loadSAML(c *Config) error {
+	enabled, err := parseBool("AEGIS_SAML_ENABLED", false)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		for _, key := range samlKeys {
+			if os.Getenv(key) != "" {
+				return fmt.Errorf("%s requires AEGIS_SAML_ENABLED=true; SAML single sign-on is disabled when the switch is unset", key)
+			}
+		}
+		return nil
+	}
+	c.SAML.Enabled = true
+	rawURL := strings.TrimSpace(os.Getenv("AEGIS_SAML_IDP_METADATA_URL"))
+	rawFile := strings.TrimSpace(os.Getenv("AEGIS_SAML_IDP_METADATA_FILE"))
+	switch {
+	case rawURL == "" && rawFile == "":
+		return errors.New("SAML single sign-on requires AEGIS_SAML_IDP_METADATA_URL or AEGIS_SAML_IDP_METADATA_FILE")
+	case rawURL != "" && rawFile != "":
+		return errors.New("AEGIS_SAML_IDP_METADATA_URL and AEGIS_SAML_IDP_METADATA_FILE are mutually exclusive")
+	}
+	if rawURL != "" {
+		metadataURL, err := validateSAMLMetadataURL(rawURL)
+		if err != nil {
+			return err
+		}
+		c.SAML.IDPMetadataURL = metadataURL
+	}
+	if rawFile != "" {
+		if err := validateSAMLFilePath("AEGIS_SAML_IDP_METADATA_FILE", rawFile); err != nil {
+			return err
+		}
+		c.SAML.IDPMetadataFile = rawFile
+	}
+	// The public origin is required to build the SP entityID, metadata URL and
+	// ACS URL. A plain-HTTP origin would carry signed assertions unencrypted, so
+	// only a loopback development origin may use it.
+	if c.PublicBaseURL == "" {
+		return errors.New("AEGIS_PUBLIC_BASE_URL is required when AEGIS_SAML_ENABLED=true")
+	}
+	base, err := url.Parse(c.PublicBaseURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return errors.New("AEGIS_PUBLIC_BASE_URL must be an absolute http(s) URL when SAML is enabled")
+	}
+	if base.Scheme == "http" && !isLoopbackHost(base.Hostname()) {
+		return errors.New("AEGIS_PUBLIC_BASE_URL must use https when AEGIS_SAML_ENABLED=true unless the host is loopback")
+	}
+	entityID := strings.TrimSpace(os.Getenv("AEGIS_SAML_ENTITY_ID"))
+	if entityID == "" {
+		entityID = c.PublicBaseURL + SAMLMetadataPath
+	}
+	if err := validateSAMLEntityID(entityID); err != nil {
+		return err
+	}
+	c.SAML.EntityID = entityID
+	acsPath := strings.TrimSpace(os.Getenv("AEGIS_SAML_ACS_PATH"))
+	if acsPath == "" {
+		acsPath = DefaultSAMLACSPath
+	}
+	if err := validateSAMLPath(acsPath); err != nil {
+		return err
+	}
+	if acsPath == SAMLMetadataPath || acsPath == SAMLLoginPath {
+		return errors.New("AEGIS_SAML_ACS_PATH must differ from the fixed " + SAMLMetadataPath + " and " + SAMLLoginPath + " paths")
+	}
+	// The ACS is mounted on the top-level router next to the fixed health probes.
+	// A path under /api would duplicate an existing POST route (Gin panics at
+	// startup on a duplicate method+path) and the probes are reserved by the
+	// deployment; refuse both at configuration time so a typo is a clear startup
+	// error instead of a router panic.
+	if acsPath == "/api" || strings.HasPrefix(acsPath, "/api/") || acsPath == "/healthz" || acsPath == "/readyz" {
+		return errors.New("AEGIS_SAML_ACS_PATH must not use the reserved /api, /healthz or /readyz paths")
+	}
+	c.SAML.ACSPath = acsPath
+	tenantSlug := strings.TrimSpace(os.Getenv("AEGIS_SAML_TENANT_SLUG"))
+	if tenantSlug == "" {
+		return errors.New("AEGIS_SAML_TENANT_SLUG is required when AEGIS_SAML_ENABLED=true")
+	}
+	if !tenants.ValidSlug(tenantSlug) {
+		return errors.New("AEGIS_SAML_TENANT_SLUG must be 1-32 lowercase ASCII letters, digits and inner hyphens")
+	}
+	c.SAML.TenantSlug = tenantSlug
+	emailAttribute := strings.TrimSpace(env("AEGIS_SAML_EMAIL_ATTRIBUTE", DefaultSAMLEmailAttribute))
+	if !validSAMLText(emailAttribute, 1, 128) {
+		return errors.New("AEGIS_SAML_EMAIL_ATTRIBUTE must be a non-empty single line of at most 128 bytes")
+	}
+	c.SAML.EmailAttribute = emailAttribute
+	certFile := strings.TrimSpace(os.Getenv("AEGIS_SAML_SP_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("AEGIS_SAML_SP_KEY_FILE"))
+	if (certFile == "") != (keyFile == "") {
+		return errors.New("AEGIS_SAML_SP_CERT_FILE and AEGIS_SAML_SP_KEY_FILE must be configured together")
+	}
+	if certFile != "" {
+		if err := validateSAMLFilePath("AEGIS_SAML_SP_CERT_FILE", certFile); err != nil {
+			return err
+		}
+		if err := validateSAMLFilePath("AEGIS_SAML_SP_KEY_FILE", keyFile); err != nil {
+			return err
+		}
+		c.SAML.SPCertFile = certFile
+		c.SAML.SPKeyFile = keyFile
+	}
+	return nil
+}
+
+// validateSAMLMetadataURL accepts an absolute http(s) metadata URL without
+// userinfo, query or fragment. Plain HTTP is allowed only for a loopback IdP so
+// local test providers work without weakening a production configuration: an
+// attacker who can rewrite the metadata document can substitute their own
+// signing certificate and forge assertions.
+func validateSAMLMetadataURL(raw string) (string, error) {
+	if len(raw) > 2048 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 || strings.ContainsAny(raw, " \t") {
+		return "", errors.New("AEGIS_SAML_IDP_METADATA_URL must be a single-line absolute URL of at most 2048 bytes without whitespace")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+		return "", errors.New("AEGIS_SAML_IDP_METADATA_URL must be an absolute http(s) URL without userinfo, query or fragment")
+	}
+	switch parsed.Scheme {
+	case "https":
+	case "http":
+		if !isLoopbackHost(parsed.Hostname()) {
+			return "", errors.New("AEGIS_SAML_IDP_METADATA_URL must use https unless the host is loopback")
+		}
+	default:
+		return "", errors.New("AEGIS_SAML_IDP_METADATA_URL must be an http(s) URL")
+	}
+	return raw, nil
+}
+
+// validateSAMLEntityID accepts the SP entity ID: a single-line absolute URI
+// (https://... or a urn: identifier). It is echoed into metadata and signature
+// references, so whitespace and control characters are rejected.
+func validateSAMLEntityID(raw string) error {
+	if len(raw) > 1024 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 || strings.ContainsAny(raw, " \t") {
+		return errors.New("AEGIS_SAML_ENTITY_ID must be a single-line absolute URI of at most 1024 bytes")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" {
+		return errors.New("AEGIS_SAML_ENTITY_ID must be an absolute URI, for example https://aegis.example.com/saml/metadata")
+	}
+	return nil
+}
+
+// validateSAMLPath accepts a top-level absolute request path (the configured
+// ACS path). It must not contain a query, fragment, backslash, dot segment or
+// control character, and it cannot be the bare root.
+func validateSAMLPath(raw string) error {
+	if len(raw) > 256 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 || strings.ContainsAny(raw, " \t?#\\") {
+		return errors.New("AEGIS_SAML_ACS_PATH must be a single-line path of at most 256 bytes without whitespace, query, fragment or backslash")
+	}
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || raw == "/" || path.Clean(raw) != raw {
+		return errors.New("AEGIS_SAML_ACS_PATH must be an absolute, clean path such as /saml/acs")
+	}
+	return nil
+}
+
+// validateSAMLFilePath bounds one optional SAML file path. The file itself is
+// opened by cmd/server at startup; the path is never echoed in an error.
+func validateSAMLFilePath(key, raw string) error {
+	if len(raw) > 4096 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%s must be a file path of at most 4096 UTF-8 bytes without control characters", key)
+	}
+	return nil
+}
+
+// validSAMLText accepts a non-empty UTF-8 single line inside the byte bounds.
+func validSAMLText(value string, min, max int) bool {
+	return utf8.ValidString(value) && len(value) >= min && len(value) <= max && strings.IndexFunc(value, unicode.IsControl) < 0
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"sort"
@@ -13,7 +15,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/goccy/go-yaml"
+
+	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/repoauth"
+	"github.com/yichenfchai/AegisFlow/backend/internal/saml"
+	"github.com/yichenfchai/AegisFlow/backend/internal/tenants"
 )
 
 // openAPIMethods are the path-item keys that declare an operation. Anything
@@ -47,7 +53,8 @@ var publicOperations = map[string]bool{
 	"GET /api/v1/auth/ldap/config":   true,
 	"POST /api/v1/auth/ldap/login":   true,
 	// The public configuration probe is a session-less GET the browser calls
-	// before login; it returns only the tenant subdomain base domain.
+	// before login; it returns only the tenant subdomain base domain and the
+	// SAML enablement switch, never any other deployment setting.
 	"GET /api/v1/public-config":                        true,
 	"POST /api/v1/reviews/{reviewId}/external-results": true,
 	"POST /api/v1/projects/{projectId}/scans":          true,
@@ -69,11 +76,143 @@ const metricsOperation = "GET /metrics"
 // contractEngine builds the real Gin engine through the production constructor
 // that server_test.go's testServer also wraps. Only the route table is inspected,
 // so the business services (and therefore PostgreSQL/Redis) are not needed here:
-// this contract check must stay runnable without external services.
+// this contract check must stay runnable without external services. SAML is
+// deliberately left unconfigured; TestSAMLRoutesAreExplicitContractException
+// covers the SAML-only routes separately.
 func contractEngine(t *testing.T) *gin.Engine {
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	return New(nil, logger, func(context.Context) error { return nil }, []string{"http://localhost:5173"})
+}
+
+// samlOperations is the explicit exception set for the SAML 2.0 endpoints. They
+// are deliberately outside backend/openapi.yaml: the contract describes the JSON
+// /api/v1 API (and enforces bearerAuth security), while these top-level routes
+// serve SAML XML metadata, a 302 to the IdP and the assertion-consumer form POST.
+// Naming the set here keeps the exception explicit: enabling SAML must add
+// exactly these routes, disabling it must remove them, and any future SAML route
+// that is not listed fails TestSAMLRoutesAreExplicitContractException.
+var samlOperations = map[string]bool{
+	"GET /saml/metadata": true,
+	"GET /saml/login":    true,
+	"POST /saml/acs":     true,
+}
+
+// contractSAMLAccounts satisfies saml.Accounts without a database: the contract
+// test only builds the engine and inspects/serves its routes.
+type contractSAMLAccounts struct{}
+
+func (contractSAMLAccounts) FindUserByEmail(context.Context, string, string) (*auth.User, error) {
+	return nil, auth.ErrNotFound
+}
+
+func (contractSAMLAccounts) TenantBySlug(context.Context, string) (*tenants.Tenant, error) {
+	return nil, tenants.ErrNotFound
+}
+
+func (contractSAMLAccounts) LoginSAML(context.Context, auth.User, string) (*auth.Tokens, error) {
+	return nil, auth.ErrUnauthorized
+}
+
+func (contractSAMLAccounts) RecordSAMLLoginFailure(context.Context, string, string, string, *auth.User) error {
+	return nil
+}
+
+// samlEnabledContractEngine builds the production engine with a real SAML
+// service provider (the in-process fake IdP only supplies metadata) so the
+// contract test can assert what the feature switch does to the route table
+// without PostgreSQL or Redis.
+func samlEnabledContractEngine(t *testing.T) *gin.Engine {
+	t.Helper()
+	idp := newFakeSAMLIdP(t)
+	service, err := saml.New(context.Background(), contractSAMLAccounts{}, saml.Options{
+		MetadataURL:    idp.metadataURL(),
+		PublicBaseURL:  "https://aegis.example.com",
+		ACSPath:        "/saml/acs",
+		TenantSlug:     tenants.DefaultSlug,
+		EmailAttribute: "email",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return New(nil, logger, func(context.Context) error { return nil }, []string{"http://localhost:5173"}, Options{
+		Limiter: newOIDCTestLimiter(),
+		SAML:    service,
+	})
+}
+
+// routeOperations returns "METHOD /path" for every route the engine registers.
+func routeOperations(engine *gin.Engine) map[string]bool {
+	operations := make(map[string]bool)
+	for _, route := range engine.Routes() {
+		operations[route.Method+" "+route.Path] = true
+	}
+	return operations
+}
+
+// TestSAMLRoutesAreExplicitContractException pins the SAML route surface. The
+// three endpoints are intentionally not in openapi.yaml, so without this test
+// the bidirectional contract check would have zero coverage of /saml/* (the
+// contract engine does not enable SAML). The assertions are bidirectional:
+// enabling the feature may only add the listed routes, disabling it must remove
+// them, the JSON contract routes must not change, and the enabled handlers must
+// really serve metadata / the ACS flow (not a placeholder).
+func TestSAMLRoutesAreExplicitContractException(t *testing.T) {
+	disabledEngine := contractEngine(t)
+	enabledEngine := samlEnabledContractEngine(t)
+	disabled := routeOperations(disabledEngine)
+	enabled := routeOperations(enabledEngine)
+
+	for operation := range samlOperations {
+		if !enabled[operation] {
+			t.Errorf("SAML is enabled but its route is not registered: %s", operation)
+		}
+		if disabled[operation] {
+			t.Errorf("SAML route is registered while the feature is disabled: %s", operation)
+		}
+	}
+	for operation := range enabled {
+		if disabled[operation] || samlOperations[operation] {
+			continue
+		}
+		t.Errorf("route registered only with SAML enabled but missing from the explicit SAML exception set: %s", operation)
+	}
+	for operation := range disabled {
+		if !enabled[operation] {
+			t.Errorf("contract route disappeared when SAML was enabled: %s", operation)
+		}
+	}
+
+	// An unconfigured deployment answers the regular 404 for every SAML path, so
+	// it does not advertise the feature or leak an authenticated error.
+	for _, probe := range []struct{ method, path string }{
+		{http.MethodGet, "/saml/metadata"},
+		{http.MethodGet, "/saml/login"},
+		{http.MethodPost, "/saml/acs"},
+	} {
+		recorder := httptest.NewRecorder()
+		disabledEngine.ServeHTTP(recorder, httptest.NewRequest(probe.method, probe.path, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Errorf("%s %s with SAML disabled = %d, want 404", probe.method, probe.path, recorder.Code)
+		}
+	}
+
+	// With the feature enabled the metadata endpoint serves the real SP document.
+	metadata := httptest.NewRecorder()
+	enabledEngine.ServeHTTP(metadata, httptest.NewRequest(http.MethodGet, "/saml/metadata", nil))
+	if metadata.Code != http.StatusOK ||
+		!strings.HasPrefix(metadata.Header().Get("Content-Type"), "application/samlmetadata+xml") ||
+		!strings.Contains(metadata.Body.String(), "EntityDescriptor") {
+		t.Errorf("SAML metadata = %d content-type=%q", metadata.Code, metadata.Header().Get("Content-Type"))
+	}
+	// The ACS route reaches the real handler: without the request-tracking cookie
+	// the fixed state_expired code is returned as a 302 to the login page.
+	acs := httptest.NewRecorder()
+	enabledEngine.ServeHTTP(acs, httptest.NewRequest(http.MethodPost, "/saml/acs", strings.NewReader("")))
+	if acs.Code != http.StatusFound || !strings.HasPrefix(acs.Header().Get("Location"), "/login?saml_error=") {
+		t.Errorf("SAML ACS without a tracked request = %d location=%q", acs.Code, acs.Header().Get("Location"))
+	}
 }
 
 func TestOpenAPIContractReferencesAndRoutes(t *testing.T) {
