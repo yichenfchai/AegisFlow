@@ -1,0 +1,73 @@
+# Prometheus configuration for the AegisFlow API.
+#
+# AegisFlow exposes Prometheus text metrics on a SEPARATE listener
+# (AEGIS_METRICS_ADDR, disabled by default). That listener has no user
+# authentication -- a scraper cannot hold a session -- so keep it on a private
+# network or protected scrape path; never publish it on a public interface.
+# In the compose sample, set AEGIS_METRICS_ADDR=0.0.0.0:9090 on the api services
+# and let Prometheus scrape api1:9090/api2:9090 over the internal network.
+#
+# This file is an example to adapt to the real deployment: replace the static
+# targets with the deployment's service discovery (Kubernetes endpoints,
+# Consul, cloud SD, ...) and mount it at /etc/prometheus/prometheus.yml.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: aegisflow
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# Alert delivery is deployment-specific: mount a real Alertmanager (or a
+# compatible receiver) and uncomment this block once it exists. Without it the
+# rules still evaluate and are visible in Prometheus /alerts, but nothing is
+# notified.
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: ['alertmanager:9093']
+
+scrape_configs:
+  # One target per API replica's metrics listener. The job name is referenced by
+  # every rule in alerts.yml; keep it stable.
+  - job_name: aegisflow-api
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets:
+          - api1:9090
+          - api2:9090
+    # The instance label defaults to the target; add an explicit one only when
+    # the target addresses are ephemeral (for example in Kubernetes):
+    # relabel_configs:
+    #   - source_labels: [__meta_kubernetes_pod_name]
+    #     target_label: instance
+
+  # Prometheus self-scrape: makes "is Prometheus itself healthy" visible in the
+  # same datasource as the AegisFlow metrics.
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # ---------------------------------------------------------------------------
+  # Optional third-party exporters (documented placeholders, commented out)
+  # ---------------------------------------------------------------------------
+  # DB connection-pool saturation and disk capacity cannot be observed from the
+  # AegisFlow metrics listener: the service exposes HTTP counters/histograms and
+  # build-status gauges only (no runtime database/sql pool stats, no filesystem
+  # stats). To alert on those, run the exporters below and enable the optional
+  # rule block at the bottom of alerts.yml.
+  #
+  # - job_name: postgres
+  #   static_configs:
+  #     - targets: ['postgres-exporter:9187']
+  #
+  # - job_name: redis
+  #   static_configs:
+  #     - targets: ['redis-exporter:9121']
+  #
+  # - job_name: node
+  #   static_configs:
+  #     - targets: ['node-exporter:9100']

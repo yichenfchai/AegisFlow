@@ -9,19 +9,35 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/server ./cmd/server
+# Release identity reported by GET /version and the -version flag. The defaults
+# describe an unversioned local build (version 0.0.0-dev, unknown commit/date).
+# Build an image from a released tree with:
+#   docker build --build-arg VERSION="$(cat VERSION)" \
+#     --build-arg COMMIT="$(git rev-parse HEAD)" \
+#     --build-arg DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -t aegisflow-api:1.0.0 ./backend
+# The release workflow publishes prebuilt binaries and the web bundle; the
+# container image is built by the operator from the same tagged tree.
+ARG VERSION=0.0.0-dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
+    -o /out/server ./cmd/server
 
 # Runtime image for the API (SPA static files are served by the ingress proxy).
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 # ca-certificates: outbound HTTPS (deployment targets, approval webhooks, git clone)
 # git:             AEGIS_BUILD_CLONE clones credential-free https repositories
+# openssh-client:  AEGIS_BUILD_CLONE uses the documented `ssh` client for project
+#                  ssh_key (deploy key) credentials via GIT_SSH_COMMAND; the clone
+#                  runs in this API container, not in the build sandbox container.
 # docker-cli:      AEGIS_BUILD_SANDBOX=container talks to the host Docker daemon
 #                  through a mounted /var/run/docker.sock; see the comments below.
 # Build-artifact storage root (batch H3) and build-cache root (batch 2):
 # pre-created owned by the service account so a named volume mounted here
 # inherits writable ownership on first use; AEGIS_ARTIFACT_DIR /
 # AEGIS_BUILD_CACHE_DIR only need to point at them.
-RUN apk add --no-cache ca-certificates git docker-cli \
+RUN apk add --no-cache ca-certificates git openssh-client docker-cli \
     && addgroup -S aegis \
     && adduser -S -G aegis aegis \
     && mkdir -p /var/lib/aegisflow/artifacts /var/lib/aegisflow/build-cache \

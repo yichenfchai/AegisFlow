@@ -121,7 +121,7 @@ tags:
   - name: Audit
     description: Persistent authentication and account-management audit trail
   - name: Health
-    description: Process liveness and database readiness
+    description: Process liveness, readiness and build identity
 paths:
   /healthz:
     get:
@@ -179,6 +179,52 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /version:
+    get:
+      tags: [Health]
+      operationId: buildVersion
+      summary: Build identity of the running binary (public, no authentication)
+      description: |
+        Release metadata injected at build time via
+        `-ldflags "-X main.version=... -X main.commit=... -X main.date=..."`.
+        The route is deliberately outside /api/v1 and requires no Bearer token,
+        session or Origin header, so a deployment smoke check can identify the
+        running binary before any user exists. It exposes only the three build
+        fields: no environment values, host paths or credentials. An unreleased
+        `go build`/`go run` reports version `0.0.0-dev` with commit/date
+        `unknown` instead of claiming a release.
+      responses:
+        '200':
+          description: Build identity of the running process
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/RequestID' }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [version, commit, date]
+                    properties:
+                      version:
+                        type: string
+                        description: SemVer release version; 0.0.0-dev for an unreleased local build
+                        example: '1.0.0'
+                      commit:
+                        type: string
+                        description: Git commit SHA the binary was built from; unknown for an unreleased local build
+                        example: '0123456789abcdef0123456789abcdef01234567'
+                      date:
+                        type: string
+                        description: UTC RFC3339 build timestamp; unknown for an unreleased local build
+                        example: '2026-11-30T08:00:00Z'
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
   /metrics:
     get:
@@ -2602,12 +2648,13 @@ paths:
       description: |
         Every role that can see the project may read whether it has a stored
         repository credential; an invisible project answers 404. The response
-        never contains the token or the ciphertext — only configured, kind,
-        username, the updater username and the update timestamp. A project
-        without a stored credential reports configured=false. The row is bound
-        to the project repoUrl it was saved for, so a project repoUrl change
-        clears it and a mismatched build fails closed. Reading metadata
-        does not require AEGIS_SECRET_KEY.
+        never contains the token, the SSH private key, known_hosts or the
+        ciphertext — only configured, kind, username (HTTPS-token only), the
+        updater username and the update timestamp. A project without a stored
+        credential reports configured=false. The row is bound to the project
+        repoUrl it was saved for, so a project repoUrl change clears it and a
+        mismatched build fails closed. Reading metadata does not require
+        AEGIS_SECRET_KEY.
       security:
         - bearerAuth: []
       parameters:
@@ -2636,34 +2683,54 @@ paths:
       operationId: putProjectRepoCredential
       summary: Store a project's private-repository credential (admin or project maintainer)
       description: |
-        Upserts the single HTTPS-token credential of a project: an optional
-        username (empty means the build worker uses x-access-token) plus a
-        token/password, validated as 1-4096 UTF-8 bytes without control
-        characters and sealed with AES-256-GCM before it reaches the database
-        (the same AEGIS_SECRET_KEY as deployment-target credentials and the
-        secret store; ciphertext layout [12-byte nonce][ciphertext+tag], AAD
-        `aegisflow:repo_credential:<projectId>`). The token is write-only: it is
-        never returned, logged, audited or placed on a clone command line — the
-        build worker injects it as a one-shot git `http.extraHeader` environment
-        variable. The project repoUrl must be an https:// URL without inline
-        credentials; plain http:// is accepted only for a loopback host
-        (localhost, 127.0.0.0/8, ::1) because the Basic token would otherwise
-        travel in cleartext. SSH, file:/// and local-path repositories cannot
-        carry a credential (400), and SSH private keys are deliberately not
-        supported (400). The stored credential is bound to the project repoUrl
-        it is saved for (schema v25): every PUT stores the current URL, a PATCH
-        that leaves repoUrl unchanged keeps the credential, and a project
-        repoUrl change deletes it automatically (audited as
-        project.repo_credential.clear with reason=repo_url_changed) so the token
-        must be saved again for the new repository. A build whose repo_url
-        snapshot differs from the stored binding fails closed without sending
-        the token. Visibility is checked first (invisible project = 404); the
-        caller must then be a global admin or a project maintainer (any other
-        role that can see the project = 403). The upsert and its
-        project.repo_credential.set audit row commit in the same transaction;
-        the detail records only the project id, kind and username. Without
-        AEGIS_SECRET_KEY the request answers 503 secrets_not_configured and
-        nothing is written.
+        Upserts the single credential of a project. Two kinds are supported and
+        exactly one payload shape must match the kind:
+
+        - `https_token`: an optional username (empty means the build worker
+          uses x-access-token) plus a token/password, validated as 1-4096 UTF-8
+          bytes without control characters. The project repoUrl must be an
+          https:// URL without inline credentials; plain http:// is accepted
+          only for a loopback host (localhost, 127.0.0.0/8, ::1) because the
+          Basic token would otherwise travel in cleartext. The build worker
+          injects it as a one-shot git `http.extraHeader` environment variable.
+        - `ssh_key`: `privateKey` and `knownHosts` (1-32768 bytes each). The key
+          must be an unencrypted OpenSSH/PEM private key: a passphrase-protected
+          key answers 400 encrypted_private_key (an unattended worker cannot
+          answer a passphrase prompt), malformed key material answers 400
+          invalid_private_key. `knownHosts` must be a known_hosts file with at
+          least one host-key line (the same parser is used at build time);
+          malformed content answers 400 invalid_known_hosts. The project repoUrl
+          must be an SSH URL (`ssh://...` or the scp-like `git@host:path` form)
+          and must not embed a password. The worker writes both files into a
+          private `.aegis-ssh/` directory inside the build workspace (0700/0600)
+          and injects them through `GIT_SSH_COMMAND` with
+          `StrictHostKeyChecking=yes`, `IdentitiesOnly=yes` and `BatchMode=yes`;
+          the directory is removed after the clone, on success and on failure.
+
+        A credential whose kind does not match the project repoUrl transport
+        answers 400 repo_kind_mismatch (an SSH key is never stored for an
+        http(s) repository and a token is never stored for an SSH one). No
+        credential material is ever returned, logged, audited or placed on a
+        clone command line: secrets are sealed with AES-256-GCM before they
+        reach the database (the same AEGIS_SECRET_KEY as deployment-target
+        credentials and the secret store; ciphertext layout
+        [12-byte nonce][ciphertext+tag], AAD
+        `aegisflow:repo_credential:<projectId>`) and the audit detail records
+        only the project id, kind and username. The stored credential is bound
+        to the project repoUrl it is saved for (schema v25): every PUT stores
+        the current URL, a PATCH that leaves repoUrl unchanged keeps the
+        credential, and a project repoUrl change deletes it automatically
+        (audited as project.repo_credential.clear with
+        reason=repo_url_changed) so the credential must be saved again for the
+        new repository (schema v27 widens the kind CHECK to https_token and
+        ssh_key). A build whose repo_url snapshot differs from the stored
+        binding, or whose transport differs from the stored kind, fails closed
+        without sending the credential. Visibility is checked first (invisible
+        project = 404); the caller must then be a global admin or a project
+        maintainer (any other role that can see the project = 403). The upsert
+        and its project.repo_credential.set audit row commit in the same
+        transaction. Without AEGIS_SECRET_KEY the request answers 503
+        secrets_not_configured and nothing is written.
       security:
         - bearerAuth: []
       parameters:
@@ -4273,7 +4340,7 @@ components:
           description: At most 512 bytes
         repoUrl:
           type: string
-          description: http(s):// or git@ git URL, file:/// URL, or an absolute local path; empty allowed. Plain http is accepted for public/local repositories, but only an https URL or a loopback http URL (localhost, 127.0.0.0/8, ::1) can carry a private-repository credential. Changing it clears the stored credential, which is bound to the URL it was saved for
+          description: http(s)://, ssh:// or git@ git URL, file:/// URL, or an absolute local path; empty allowed. Plain http is accepted for public/local repositories, but only an https URL or a loopback http URL (localhost, 127.0.0.0/8, ::1) can carry an https_token credential, and only an SSH URL (ssh:// or git@host:path) can carry an ssh_key credential. Inline credentials are rejected (an SSH login name is not a credential; an ssh:// password is). Changing it clears the stored credential, which is bound to the URL it was saved for
         defaultBranch:
           type: string
           description: Plain git ref name; empty allowed
@@ -4332,7 +4399,7 @@ components:
       properties:
         name: { type: string }
         description: { type: string }
-        repoUrl: { type: string, description: 'Optional repository URL (http(s)://, git@, file:/// or absolute local path). A private-repository credential can only be saved for an https URL or a loopback http URL' }
+        repoUrl: { type: string, description: 'Optional repository URL (http(s)://, ssh://, git@, file:/// or absolute local path). An https_token credential can only be saved for an https URL or a loopback http URL; an ssh_key credential only for an ssh:// or git@host:path URL' }
         defaultBranch: { type: string }
         buildCommand: { type: string, maxLength: 512 }
         visibility: { type: string, enum: [public, private], description: Defaults to public when omitted }
@@ -4947,27 +5014,39 @@ components:
       required: [configured]
       description: |
         Public view of a project's private-repository credential. There is no
-        token or ciphertext field by construction: the token is write-only and
-        is resolved in plaintext only by the build worker. The stored row is
-        bound to the project repoUrl it was saved for: changing repoUrl clears
-        it, and the worker refuses to inject the token for a build whose
-        repo_url snapshot differs from that binding.
+        token, private key, known_hosts or ciphertext field by construction: the
+        secret is write-only and is resolved in plaintext only by the build
+        worker. The stored row is bound to the project repoUrl it was saved for:
+        changing repoUrl clears it, and the worker refuses to inject the
+        credential for a build whose repo_url snapshot differs from that binding
+        or whose repository transport differs from the stored kind.
       properties:
         configured: { type: boolean, description: True when a credential row is stored; false reports the unconfigured state }
-        kind: { type: string, enum: [https_token], description: 'Credential kind; present only when configured. https_token is optional username + token/password sent as HTTP Basic authentication' }
+        kind: { type: string, enum: [https_token, ssh_key], description: 'Credential kind; present only when configured. https_token is optional username + token/password (HTTP Basic); ssh_key is an unencrypted deploy key plus known_hosts (GIT_SSH_COMMAND)' }
         username:
           type: string
-          description: 'Stored Basic-auth username; empty means the build worker uses x-access-token. Optional and anonymized on purpose'
+          description: 'HTTPS-token only: the stored Basic-auth username; empty or absent for an ssh_key credential or when the worker should use x-access-token. Optional and anonymized on purpose'
         updatedByUsername: { type: string, description: 'Username of the last updater resolved for display; absent when unavailable' }
         updatedAt: { type: integer, format: int64, description: 'Unix seconds of the last write; 0/absent when no credential is stored' }
     RepoCredentialInput:
       type: object
       additionalProperties: false
-      required: [kind, token]
+      required: [kind]
+      description: |
+        Strict credential upsert body. Exactly one kind-specific shape is
+        accepted: kind=https_token takes username?+token; kind=ssh_key takes
+        privateKey+knownHosts. Supplying fields of the other kind answers 400
+        validation_failed. Unknown and null fields are rejected as
+        invalid_request. SSH-specific validation failures use the stable 400
+        codes encrypted_private_key, invalid_private_key and invalid_known_hosts;
+        a kind that does not match the project repoUrl transport answers 400
+        repo_kind_mismatch.
       properties:
-        kind: { type: string, enum: [https_token], description: 'Required credential kind. SSH private keys are deliberately not supported and are rejected as 400' }
-        username: { type: string, maxLength: 256, description: 'Optional Basic-auth username (at most 256 UTF-8 bytes on one line, no control characters); empty means x-access-token' }
-        token: { type: string, writeOnly: true, minLength: 1, maxLength: 4096, description: 'Required write-only token/password: 1-4096 UTF-8 bytes without control characters; sealed with AES-256-GCM before storage and never returned, logged or audited' }
+        kind: { type: string, enum: [https_token, ssh_key], description: 'Required credential kind: https_token (HTTP Basic over http(s)) or ssh_key (unencrypted SSH deploy key + known_hosts over ssh:// or git@host:path)' }
+        username: { type: string, maxLength: 256, description: 'HTTPS-token only. Optional Basic-auth username (at most 256 UTF-8 bytes on one line, no control characters); empty means x-access-token' }
+        token: { type: string, writeOnly: true, minLength: 1, maxLength: 4096, description: 'HTTPS-token only: required write-only token/password, 1-4096 UTF-8 bytes without control characters; sealed with AES-256-GCM before storage and never returned, logged or audited' }
+        privateKey: { type: string, writeOnly: true, minLength: 1, maxLength: 32768, description: 'ssh_key only: unencrypted OpenSSH/PEM private key (1-32768 UTF-8 bytes). Passphrase-protected keys are rejected with encrypted_private_key; malformed keys with invalid_private_key. Sealed with AES-256-GCM and never returned, logged or audited' }
+        knownHosts: { type: string, writeOnly: true, minLength: 1, maxLength: 32768, description: 'ssh_key only: known_hosts content pinning the server host key (1-32768 UTF-8 bytes, at least one parsable host-key line; lines the parser cannot parse are ignored, and content with no valid host-key line is rejected with invalid_known_hosts). Written as a 0600 temporary file and used only for the clone; never returned or logged' }
     PolicyInput:
       type: object
       additionalProperties: false

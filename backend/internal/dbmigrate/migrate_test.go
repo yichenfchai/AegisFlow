@@ -1192,3 +1192,101 @@ func TestProjectCachePathMigrationUpgradesExistingDeployment(t *testing.T) {
 		t.Fatalf("project cache paths after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
 	}
 }
+
+// TestRepoCredentialKindMigrationUpgradesExistingDeployment replays the schema up
+// to v26 (the state every deployment of the previous release runs before this
+// batch), seeds an existing https_token credential row and verifies the v21 CHECK
+// rejects an ssh_key row there, then applies v27 and asserts the widened
+// constraint: exactly one named CHECK accepts both kinds, the pre-existing https
+// row is untouched, a new ssh_key row is accepted, and any other kind is still
+// rejected. This is the "existing rows unchanged" upgrade guarantee for the SQL
+// change (the sealed payload format itself is covered by internal/repoauth).
+func TestRepoCredentialKindMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 26; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const httpsProjectID = "credential-kind-project-1"
+	const sshProjectID = "credential-kind-project-2"
+	const invalidProjectID = "credential-kind-project-3"
+	for id, seed := range map[string]struct{ name, repoURL string }{
+		httpsProjectID:   {"credential-kind-https", "https://git.example.com/team/app.git"},
+		sshProjectID:     {"credential-kind-ssh", "git@github.com:example/app.git"},
+		invalidProjectID: {"credential-kind-invalid", "https://git.example.com/team/invalid.git"},
+	} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,repo_url,status,created_at,updated_at)
+			VALUES($1,$2,$3,$4,'active',100,100)`, id, seedTenantID, seed.name, seed.repoURL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sealed := []byte{9, 8, 7, 6, 5}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,username,ciphertext,repo_url,key_version,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'https_token','deploy-bot',$2,'https://git.example.com/team/app.git',4,'u1','u2',100,200)`, httpsProjectID, sealed); err != nil {
+		t.Fatal(err)
+	}
+	// The v21-v26 CHECK only allowed https_token, so the upgrade must be able to
+	// relax it (this also proves the constraint name used by v27 drops the real
+	// constraint instead of adding a second, stricter one).
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'ssh_key',$2,'u1','u1',100,100)`, sshProjectID, sealed); err == nil {
+		t.Fatal("schema v26 accepted an ssh_key credential row")
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply SSH credential kind migration over existing rows: %v", err)
+	}
+
+	// Exactly one named CHECK constraint now guards kind, and it accepts both
+	// documented kinds.
+	var definition string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid='project_repo_credentials'::regclass AND conname='project_repo_credentials_kind_check'`).Scan(&definition); err != nil {
+		t.Fatalf("named kind CHECK constraint missing after v27: %v", err)
+	}
+	if !strings.Contains(definition, "'https_token'") || !strings.Contains(definition, "'ssh_key'") {
+		t.Fatalf("kind CHECK definition %q does not accept both kinds", definition)
+	}
+	var checkCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_constraint
+		WHERE conrelid='project_repo_credentials'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%kind%'`).Scan(&checkCount); err != nil {
+		t.Fatal(err)
+	}
+	if checkCount != 1 {
+		t.Fatalf("check constraints mentioning kind = %d, want the single widened constraint", checkCount)
+	}
+
+	// The existing https row is byte-for-byte unchanged.
+	var (
+		boundURL, username, kind string
+		keyVersion               int
+		cipher                   []byte
+	)
+	if err := db.QueryRowContext(ctx, `SELECT repo_url,username,key_version,ciphertext,kind FROM project_repo_credentials WHERE project_id=$1`, httpsProjectID).
+		Scan(&boundURL, &username, &keyVersion, &cipher, &kind); err != nil {
+		t.Fatalf("existing credential disappeared: %v", err)
+	}
+	if kind != "https_token" || username != "deploy-bot" || keyVersion != 4 || boundURL != "https://git.example.com/team/app.git" || string(cipher) != string(sealed) {
+		t.Fatalf("existing credential after v27 = kind=%q username=%q version=%d url=%q cipher=%v", kind, username, keyVersion, boundURL, cipher)
+	}
+
+	// New ssh_key rows are accepted, and any other kind is still rejected.
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,repo_url,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'ssh_key',$2,'git@github.com:example/app.git','u1','u1',100,100)`, sshProjectID, sealed); err != nil {
+		t.Fatalf("insert ssh_key credential after v27: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_repo_credentials(project_id,kind,ciphertext,created_by,updated_by,created_at,updated_at)
+		VALUES($1,'basic_auth',$2,'u1','u1',100,100)`, invalidProjectID, sealed); err == nil {
+		t.Fatal("invalid credential kind accepted after v27")
+	}
+}

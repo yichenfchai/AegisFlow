@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -143,17 +144,17 @@ func TestArtifactDistributionSecretRotation(t *testing.T) {
 // storage failures to the same errors as the authenticated path.
 func TestOpenPublicArtifactMissingAndInvalid(t *testing.T) {
 	s, root, buildID, artifactID, _ := distributionService(t)
-	artifact, file, err := s.OpenPublicArtifact(context.Background(), buildID, artifactID)
+	artifact, reader, err := s.OpenPublicArtifact(context.Background(), buildID, artifactID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := file.Stat()
+	content, err := io.ReadAll(reader)
+	_ = reader.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = file.Close()
-	if artifact.Size != info.Size() || artifact.Size != int64(len("signed artifact bytes")) {
-		t.Fatalf("artifact size = %d file = %d", artifact.Size, info.Size())
+	if artifact.Size != int64(len(content)) || artifact.Size != int64(len("signed artifact bytes")) {
+		t.Fatalf("artifact size = %d content = %d", artifact.Size, len(content))
 	}
 	if _, _, err = s.OpenPublicArtifact(context.Background(), buildID, "missing-0000000000000001"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown artifact error = %v", err)

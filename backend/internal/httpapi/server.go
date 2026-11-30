@@ -81,8 +81,12 @@ type Server struct {
 	platform *platform.Service
 	// oidc is the OIDC single sign-on relying-party flow; nil means the feature
 	// is not configured and its data routes stay closed (503).
-	oidc         *oidc.Service
-	logger       *slog.Logger
+	oidc   *oidc.Service
+	logger *slog.Logger
+	// build is the compiled release metadata reported by GET /version. It comes
+	// from the entrypoint's -ldflags-injected variables; the zero value is
+	// normalized to a development build.
+	build        BuildInfo
 	ready        func(context.Context) error
 	origins      map[string]bool
 	limiter      ratelimit.Limiter
@@ -171,6 +175,10 @@ type Options struct {
 	// has already succeeded at startup. Nil keeps the routes registered but
 	// closed behind a 503, and the config probe answers enabled=false.
 	OIDC *oidc.Service
+	// Build is the release metadata compiled into the binary by -ldflags. It is
+	// exposed by GET /version; an empty value is reported as a development
+	// build (version 0.0.0-dev, unknown commit/date) instead of an empty object.
+	Build BuildInfo
 	// ReviewWebhookSecret verifies signed inbound external review results
 	// (AEGIS_REVIEW_WEBHOOK_SECRET). Empty keeps the external-results endpoint
 	// closed with 503; the read route stays available to authenticated viewers.
@@ -218,7 +226,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
-		logger:   logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
+		logger:   logger, build: opts.Build.normalize(), ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
 		reviewWebhookSecret: append([]byte(nil), opts.ReviewWebhookSecret...),
 		ingestWebhookSecret: append([]byte(nil), opts.IngestWebhookSecret...),
 		defaultTenantID:     defaultTenantID,
@@ -245,6 +253,10 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		}
 		s.respond(c, 200, gin.H{"status": "ready"})
 	})
+	// Build identity is public and outside /api/v1: it must stay callable by a
+	// deployment smoke check (no session/Origin requirement) and must not widen
+	// the authenticated contract. It exposes only version/commit/date.
+	router.GET("/version", s.version)
 	api := router.Group("/api/v1")
 	// Public deployment probe: a session-less GET the login page calls before
 	// any account exists. It deliberately exposes only the tenant base domain

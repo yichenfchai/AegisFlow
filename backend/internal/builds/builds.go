@@ -156,8 +156,11 @@ type Service struct {
 	// interface (primitives only) keeps this package independent of the
 	// credential store, so tests can inject a fake without PostgreSQL.
 	repoCredentials RepoCredentialProvider
-	// Build-artifact storage (batch H3). artifactRoot empty disables collection
-	// and download entirely; the limits always have the documented defaults.
+	// Build-artifact storage (batch H3, backend switch in batch 5). artifactStore
+	// nil disables collection and download entirely; a local store additionally
+	// keeps artifactRoot for path-free failure messages, while the S3 backend has
+	// no host path at all. The limits always have the documented defaults.
+	artifactStore    artifactStore
 	artifactRoot     string
 	artifactMaxBytes int64
 	artifactMaxFiles int
@@ -179,16 +182,21 @@ type Service struct {
 	cacheLockRetry     time.Duration
 }
 
-// RepoCredential is the plaintext HTTPS-token credential injected into one git
-// clone. It exists only in worker memory: it is never stored, logged, audited or
-// placed on a command line. RepoURL is the repository URL the credential was
-// saved for (schema v25); the worker only injects the token when this value
-// equals the build's repo_url snapshot, so a project repoUrl edit can never
-// redirect an existing token to another host.
+// RepoCredential is the plaintext repository credential injected into one git
+// clone: either an HTTPS token (Kind https_token) or an SSH deploy key plus its
+// known_hosts file (Kind ssh_key). It exists only in worker memory: it is never
+// stored, logged, audited or placed on a command line. RepoURL is the repository
+// URL the credential was saved for (schema v25); the worker only injects the
+// credential when this value equals the build's repo_url snapshot, so a project
+// repoUrl edit can never redirect an existing credential to another host. Kind
+// must match the build repository transport, otherwise the build fails closed.
 type RepoCredential struct {
-	Username string
-	Token    string
-	RepoURL  string
+	Kind       string
+	Username   string
+	Token      string
+	PrivateKey string
+	KnownHosts string
+	RepoURL    string
 }
 
 // ErrRepoCredentialURLMismatch is the generic worker failure for a credential

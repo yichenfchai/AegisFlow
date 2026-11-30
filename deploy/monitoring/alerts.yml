@@ -1,0 +1,236 @@
+# Prometheus alerting rules for AegisFlow.
+#
+# Every ACTIVE rule below evaluates only metrics AegisFlow actually exposes on
+# its metrics listener (see backend/internal/metrics/metrics.go and backend/README.md
+# "运行指标"), plus Prometheus's own `up` series:
+#
+#   aegisflow_http_requests_total{method,route,status}          counter
+#   aegisflow_http_request_duration_seconds{method,route}       histogram (5ms..10s)
+#   aegisflow_builds{status}                                    scrape-time gauge
+#                                                               (queued|running|succeeded|
+#                                                                failed|cancelled|interrupted)
+#
+# Labels never carry raw paths or ids: `route` is the matched Gin template, and
+# unmatched requests collapse into "unmatched".
+#
+# The rules at the bottom (DB pool, Redis, disk) are COMMENTED OUT on purpose:
+# they require postgres_exporter / redis_exporter / node_exporter, which this
+# repository does not deploy. Enabling them without those exporters would
+# reference metrics that do not exist. See deploy/monitoring/README.md.
+groups:
+  - name: aegisflow-availability
+    rules:
+      # One replica's metrics target is unreachable: either the process is down,
+      # the metrics listener is disabled/misconfigured, or the network blocks the
+      # scrape. Two minutes tolerates a restart; a whole-deployment outage fires
+      # one alert per replica, which is intentional.
+      - alert: AegisFlowAPIDown
+        expr: up{job="aegisflow-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AegisFlow API scrape target {{ $labels.instance }} is down"
+          description: >-
+            Prometheus has been unable to scrape /metrics from {{ $labels.instance }}
+            for 2 minutes. Check that the replica is running, that AEGIS_METRICS_ADDR
+            is set on that replica (the listener is disabled when unset), and that the
+            scrape network path is open. Confirm process health with GET /healthz and
+            dependency health with GET /readyz.
+          runbook: "deploy/monitoring/README.md#aegisflowapidown"
+
+      # The ingress / load balancer asks /readyz and gets 5xx: PostgreSQL or Redis
+      # is unavailable (readiness is fail-closed on both). Only meaningful when a
+      # health probe or synthetic check actually calls /readyz; document the
+      # expected probe interval next to the target.
+      - alert: AegisFlowNotReady
+        expr: sum by (instance) (rate(aegisflow_http_requests_total{job="aegisflow-api",route="/readyz",status=~"5.."}[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AegisFlow replica {{ $labels.instance }} answers /readyz with 5xx"
+          description: >-
+            GET /readyz has returned 5xx for 5 minutes on {{ $labels.instance }}.
+            /readyz probes PostgreSQL and Redis with a 2s timeout and returns 503
+            (not_ready) when either is unavailable. Check both dependencies and the
+            replica logs; the ingress should already have removed the replica from
+            rotation.
+          runbook: "deploy/monitoring/README.md#aegisflownotready"
+
+  - name: aegisflow-api-signals
+    rules:
+      # Business API error ratio (5xx / all requests) above 5% for 10 minutes,
+      # ignoring low-traffic noise by requiring at least 0.2 req/s. Health and
+      # version routes are excluded (AegisFlowNotReady covers readiness; /healthz
+      # is liveness-only and /version is a build-identity check).
+      - alert: AegisFlowHighAPI5xxRate
+        expr: |-
+          (
+            sum by (job) (rate(aegisflow_http_requests_total{job="aegisflow-api",route=~"/api/v1/.*",status=~"5.."}[5m]))
+            /
+            sum by (job) (rate(aegisflow_http_requests_total{job="aegisflow-api",route=~"/api/v1/.*"}[5m]))
+          ) > 0.05
+          and
+          sum by (job) (rate(aegisflow_http_requests_total{job="aegisflow-api",route=~"/api/v1/.*"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AegisFlow /api/v1 5xx ratio above 5% for 10m"
+          description: >-
+            More than 5% of /api/v1 requests have returned 5xx for 10 minutes
+            (traffic floor 0.2 req/s). Inspect the dashboard's status-class and
+            per-route panels, the replica JSON logs (X-Request-ID), and dependency
+            health (/readyz). A common cause is PostgreSQL/Redis pressure rather
+            than a route bug: compare with AegisFlowNotReady and the build queue
+            panels.
+          runbook: "deploy/monitoring/README.md#aegisflowhighapi5xxrate"
+
+      # Aggregate p95 over all /api/v1 routes (summed across routes: an
+      # approximation, use the dashboard's per-route panel to find the culprit).
+      - alert: AegisFlowHighLatencyP95
+        expr: |-
+          histogram_quantile(
+            0.95,
+            sum by (le) (
+              rate(aegisflow_http_request_duration_seconds_bucket{job="aegisflow-api",route=~"/api/v1/.*"}[5m])
+            )
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisFlow /api/v1 p95 latency above 2s for 10m"
+          description: >-
+            The summed /api/v1 latency histogram reports p95 > 2s for 10 minutes.
+            This is an aggregate across routes; use the dashboard "p95 latency by
+            route" panel to identify the slow route. Check PostgreSQL slow queries
+            (the audit/build log count queries scan full tables), Redis latency and
+            connection-pool pressure. The alert fires on the service itself, so it
+            also covers slow upstream dependencies (deploy probes, LDAP, OIDC).
+          runbook: "deploy/monitoring/README.md#aegisflowhighlatencyp95"
+
+      # Scrape-time build gauges are missing even though the listener is up: the
+      # StatusCounts query failed (PostgreSQL error) and cmd/server logged
+      # "metrics build gauges unavailable". The HTTP counters keep working, so
+      # `up` alone would not reveal this.
+      - alert: AegisFlowBuildMetricsMissing
+        expr: absent(aegisflow_builds{job="aegisflow-api"})
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisFlow build-status gauges are missing from /metrics"
+          description: >-
+            aegisflow_builds has been absent for 10 minutes while the target is
+            scraped: the scrape-time StatusCounts query is failing (usually a
+            PostgreSQL problem). Search the replica logs for "metrics build gauges
+            unavailable". HTTP request metrics are unaffected by this failure, but
+            build queue alerting is blind until it is fixed.
+          runbook: "deploy/monitoring/README.md#aegisflowbuildmetricsmissing"
+
+  - name: aegisflow-builds
+    rules:
+      # Queued builds with no running build for 15 minutes: the build worker
+      # lease is not being held by any healthy replica, or every worker is stuck.
+      # The lease itself is not exposed as a metric; this queue condition is the
+      # observable symptom.
+      - alert: AegisFlowBuildQueueStalled
+        expr: |-
+          sum(aegisflow_builds{job="aegisflow-api",status="queued"}) > 0
+          and
+          sum(aegisflow_builds{job="aegisflow-api",status="running"}) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisFlow build queue is stalled (queued > 0, running == 0)"
+          description: >-
+            Queued builds have existed for 15 minutes with no build running on any
+            replica. The build worker lease is a PostgreSQL session lock: only one
+            replica executes builds and the others stand by. Look for "build worker
+            lease acquired" in the replica logs (missing everywhere means no
+            candidate holds the lease), a replica crash loop, exhausted build
+            workspace/artifact disk, or a stuck workspace watcher. Retry/cancel a
+            queued build or restart a standby replica to trigger takeover.
+          runbook: "deploy/monitoring/README.md#aegisflowbuildqueuestalled"
+
+      - alert: AegisFlowBuildQueueBacklog
+        expr: sum(aegisflow_builds{job="aegisflow-api",status="queued"}) > 25
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AegisFlow build backlog is above 25 queued builds for 30m"
+          description: >-
+            The deployment-wide queued build count has stayed above 25 for 30
+            minutes. If builds are progressing slowly, raise AEGIS_BUILD_WORKERS
+            (per replica, inside the lease holder) only after checking the
+            connection budget (workers + 8 connections per replica) and host
+            CPU/memory/disk; if builds are not progressing at all, the
+            AegisFlowBuildQueueStalled rule should fire too. See deploy/README.md
+            "构建容量与并发调优".
+          runbook: "deploy/monitoring/README.md#aegisflowbuildqueuebacklog"
+
+  # ===========================================================================
+  # OPTIONAL exporter-dependent rules -- COMMENTED OUT ON PURPOSE
+  # ===========================================================================
+  # AegisFlow does not expose database/sql pool stats, filesystem stats or Redis
+  # metrics, so these rules would reference metrics that do not exist unless the
+  # matching exporter is deployed and scraped (see the commented scrape jobs in
+  # prometheus.yml). Enable them only together with the exporter, and verify with
+  # Prometheus's expression browser that each metric exists.
+  #
+  # - name: aegisflow-optional-exporters
+  #   rules:
+  #     # postgres_exporter: server-side connection saturation (the app's own
+  #     # pool usage per replica is not exposed; compare with replica count *
+  #     # AEGIS_DB_MAX_OPEN and keep 20-30% headroom for migrations/backups).
+  #     - alert: AegisFlowPostgresConnectionsHigh
+  #       expr: sum(pg_stat_activity_count{datname="aegisflow"}) / max(pg_settings_max_connections) > 0.85
+  #       for: 10m
+  #       labels:
+  #         severity: warning
+  #       annotations:
+  #         summary: "PostgreSQL connection usage above 85% for 10m"
+  #         description: "Total backends are close to max_connections; the API will start failing to acquire connections."
+  #         runbook: "deploy/monitoring/README.md#aegisflowpostgresconnectionshigh"
+  #
+  #     # redis_exporter: the shared login limiter / session cache is down.
+  #     - alert: AegisFlowRedisDown
+  #       expr: redis_up == 0
+  #       for: 2m
+  #       labels:
+  #         severity: critical
+  #       annotations:
+  #         summary: "Redis exporter cannot reach Redis"
+  #         description: "Redis backs the shared login rate limit; outages make logins fail closed. /readyz returns 503."
+  #         runbook: "deploy/monitoring/README.md#aegisflowredisdown"
+  #
+  #     # node_exporter: artifact/build-cache volume headroom. Point the mountpoint
+  #     # label at the filesystem that hosts AEGIS_ARTIFACT_DIR and
+  #     # AEGIS_BUILD_CACHE_DIR.
+  #     - alert: AegisFlowArtifactDiskLow
+  #       expr: >-
+  #         (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay",mountpoint="/var/lib/aegisflow"}
+  #          / node_filesystem_size_bytes{fstype!~"tmpfs|overlay",mountpoint="/var/lib/aegisflow"}) < 0.15
+  #       for: 15m
+  #       labels:
+  #         severity: warning
+  #       annotations:
+  #         summary: "Artifact/build-cache filesystem free space below 15%"
+  #         description: "Artifact collection and build cache saves need free space; running out fails builds. Prune with cmd/artifact-gc or expand the volume."
+  #         runbook: "deploy/monitoring/README.md#aegisflowartifactdisklow"
+  #
+  #     # Per-directory size needs the node_exporter textfile collector with a
+  #     # custom gauge (for example aegisflow_artifact_dir_bytes from a cron job
+  #     # running `du -sb`); AegisFlow does not expose it. Add the metric first,
+  #     # then a rule like:
+  #     # - alert: AegisFlowArtifactDirLarge
+  #     #   expr: aegisflow_artifact_dir_bytes > 500 * 1024^3
+  #     #   for: 1h
+  #     #   labels: { severity: warning }
+  #     #   annotations:
+  #     #     summary: "Artifact directory is larger than the expected retention budget"
+  #     #     runbook: "deploy/monitoring/README.md#aegisflowartifactdisklarge"

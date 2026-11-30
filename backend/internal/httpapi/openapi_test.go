@@ -34,9 +34,9 @@ var openAPIMethods = map[string]bool{
 // scan results, defense events) prove authorization with their X-AegisFlow HMAC
 // signature headers instead of a user session, and the signed artifact download
 // endpoint proves authorization with the HMAC-signed query token. Everything
-// else under /api/v1 must document a security requirement. /healthz and /readyz
-// are outside the /api/v1 prefix, but they are listed so the public exception set
-// is explicit rather than implied.
+// else under /api/v1 must document a security requirement. /healthz, /readyz
+// and /version are outside the /api/v1 prefix, but they are listed so the public
+// exception set is explicit rather than implied.
 var publicOperations = map[string]bool{
 	"POST /api/v1/auth/login":        true,
 	"POST /api/v1/auth/refresh":      true,
@@ -58,6 +58,7 @@ var publicOperations = map[string]bool{
 	"GET /api/v1/artifacts/download": true,
 	"GET /healthz":                   true,
 	"GET /readyz":                    true,
+	"GET /version":                   true,
 }
 
 // metricsOperation is documented but not registered on the API engine: /metrics

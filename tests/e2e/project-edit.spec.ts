@@ -154,3 +154,86 @@ test('私有仓库凭据：保存 https token 后不回显，普通成员只读�
   await page.reload()
   await expect(page.getByText(/^未配置：/)).toBeVisible()
 })
+
+// 一次性测试用 SSH 私钥（无口令，仅用于 E2E 的格式校验；不对应任何真实服务器或
+// 仓库访问权）。增强批次 4：私有仓库凭据支持 SSH deploy key + known_hosts。
+const E2E_SSH_PRIVATE_KEY = [
+  '-----BEGIN OPENSSH PRIVATE KEY-----',
+  'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW',
+  'QyNTUxOQAAACAye2mBY7UVBJhzqqBs1PkVayP9VJp5fqEyXGCAmiELQgAAAJho0I7naNCO',
+  '5wAAAAtzc2gtZWQyNTUxOQAAACAye2mBY7UVBJhzqqBs1PkVayP9VJp5fqEyXGCAmiELQg',
+  'AAAEDbfG5vRE5wv4IF1xWdSFCeWydmlh+1K5D66IUuZ8YA8jJ7aYFjtRUEmHOqoGzU+RVr',
+  'I/1Umnl+oTJcYICaIQtCAAAAEmFlZ2lzZmxvdy1lMmUtdGVzdAECAw==',
+  '-----END OPENSSH PRIVATE KEY-----',
+].join('\n')
+const E2E_SSH_KEY_BODY = 'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW'
+const E2E_SSH_KNOWN_HOSTS =
+  'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJ7aYFjtRUEmHOqoGzU+RVrI/1Umnl+oTJcYICaIQtC\n'
+
+// 增强批次 4：SSH 私钥（deploy key）+ known_hosts 凭据保存后不回显；刷新与接口
+// 元数据只显示 kind=ssh_key，DOM/接口都不出现私钥内容；清除后恢复未配置。
+test('私有仓库凭据（SSH 私钥）：保存 deploy key 后不回显，刷新显示 kind=ssh_key', async ({ page }) => {
+  await login(page)
+  const suffix = Date.now()
+  const name = `e2e-repo-ssh-${suffix}`
+  const projectID = await createProjectAndGetId(page, {
+    name,
+    repoUrl: 'git@github.com:example/private.git',
+  })
+
+  await gotoProjectEdit(page, projectID)
+  await expect(page.getByRole('heading', { name: '私有仓库凭据' })).toBeVisible()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+
+  // 选择 SSH 私钥类型：字段切换为私钥 + known_hosts。
+  await page.getByLabel('凭据类型').selectOption('ssh_key')
+  await expect(page.getByLabel('SSH 私钥')).toBeVisible()
+  await page.getByLabel('SSH 私钥').fill(E2E_SSH_PRIVATE_KEY)
+  await page.getByLabel('known_hosts').fill(E2E_SSH_KNOWN_HOSTS)
+  await page.getByRole('button', { name: '保存凭据' }).click()
+
+  // 保存成功：显示已配置与 SSH kind，输入框被清空，DOM 不含私钥/known_hosts。
+  await expect(page.getByText(/私钥与 known_hosts 加密存储且永不回显/)).toBeVisible()
+  const configuredStatus = page.getByRole('status').filter({ hasText: /^已配置：/ })
+  await expect(configuredStatus).toBeVisible()
+  await expect(configuredStatus).toContainText('SSH 私钥（Deploy Key）')
+  await expect(page.getByLabel('SSH 私钥')).toHaveValue('')
+  await expect(page.getByLabel('known_hosts')).toHaveValue('')
+  const pageContent = await page.content()
+  // 通用占位符（placeholder）可以包含 "BEGIN OPENSSH PRIVATE KEY" 提示文本；这里
+  // 断言的是真实密钥正文与公钥内容没有进入 DOM。
+  expect(pageContent).not.toContain(E2E_SSH_KEY_BODY)
+  expect(pageContent).not.toContain('AAAAC3NzaC1lZDI1NTE5AAAAIDJ7aYFjtRUEmHOqoGzU')
+
+  // 接口元数据只有公开字段，没有任何私钥/known_hosts/ciphertext。
+  const metadata = await page.evaluate(async (id) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    return apiRequest<Record<string, unknown>>(`/projects/${encodeURIComponent(id)}/repo-credential`)
+  }, projectID)
+  expect(metadata.configured).toBe(true)
+  expect(metadata.kind).toBe('ssh_key')
+  expect(metadata).not.toHaveProperty('username')
+  expect(metadata).not.toHaveProperty('privateKey')
+  expect(metadata).not.toHaveProperty('knownHosts')
+  expect(metadata).not.toHaveProperty('token')
+  expect(metadata).not.toHaveProperty('ciphertext')
+  const metadataJSON = JSON.stringify(metadata)
+  expect(metadataJSON).not.toContain('OPENSSH PRIVATE KEY')
+  expect(metadataJSON).not.toContain(E2E_SSH_KEY_BODY)
+  expect(metadataJSON).not.toContain('AAAAC3NzaC1lZDI1NTE5AAAAIDJ7aYFjtRUEmHOqoGzU')
+
+  // 刷新后仍然显示已配置且不回显密钥材料。
+  await page.reload()
+  await expect(page.getByRole('status').filter({ hasText: /^已配置：/ })).toContainText('SSH 私钥（Deploy Key）')
+  const reloadedContent = await page.content()
+  expect(reloadedContent).not.toContain(E2E_SSH_KEY_BODY)
+  expect(reloadedContent).not.toContain('AAAAC3NzaC1lZDI1NTE5AAAAIDJ7aYFjtRUEmHOqoGzU')
+
+  // 清除后恢复未配置。
+  await page.getByRole('button', { name: '清除凭据' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.getByRole('button', { name: '确认清除' }).click()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+  await page.reload()
+  await expect(page.getByText(/^未配置：/)).toBeVisible()
+})

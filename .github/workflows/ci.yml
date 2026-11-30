@@ -271,9 +271,252 @@ jobs:
       - name: Build the backend image
         run: docker build -t aegisflow-api:ci ./backend
       # Fails on any unresolved ${VAR:?...} or malformed service definition;
-      # also proves the required variables are the ones documented.
+      # also proves the required variables are the ones documented. The optional
+      # monitoring profile is rendered separately so a broken Prometheus/Grafana
+      # service or mount fails here instead of during an incident.
       - name: Validate compose interpolation
-        run: docker compose config -q
+        run: |
+          docker compose config -q
+          docker compose --profile monitoring config -q
+      # Structural checks for the monitoring assets that no other gate covers:
+      # YAML syntax plus the keys the deployment docs and rules depend on. PyYAML
+      # ships with the ubuntu-latest runner image (same as python3); this adds no
+      # action, service or package dependency. The metric-name filter keeps the
+      # active alert rules and dashboard queries limited to the metrics
+      # AegisFlow really exposes (see backend/internal/metrics/metrics.go), and
+      # each runbook link must resolve to a real heading anchor in the README so
+      # an alert cannot ship a dead runbook link.
+      - name: Validate monitoring assets
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          import yaml
+
+          root = pathlib.Path('.')
+          failures = []
+          jobs = {}
+          allowed_metrics = {
+              'aegisflow_http_requests_total',
+              'aegisflow_http_request_duration_seconds',
+              'aegisflow_builds',
+          }
+          metric_re = re.compile(r'\baegisflow_[a-z0-9_]+')
+
+          def fail(message):
+              failures.append(message)
+
+          def check_metrics(where, expr):
+              for token in metric_re.findall(expr):
+                  base = token
+                  for suffix in ('_bucket', '_sum', '_count'):
+                      base = base.removesuffix(suffix)
+                  if base not in allowed_metrics:
+                      fail(f'{where}: unknown metric family {base!r} ({token!r})')
+              if any(prefix in expr for prefix in ('pg_', 'redis_', 'node_')):
+                  fail(f'{where}: active rules/dashboards must not use exporter-only metrics')
+
+          def read_yaml(rel):
+              try:
+                  return yaml.safe_load((root / rel).read_text(encoding='utf-8'))
+              except Exception as exc:  # noqa: BLE001 - report and keep checking
+                  fail(f'{rel}: invalid YAML: {exc}')
+                  return None
+
+          # --- Prometheus scrape config ----------------------------------------
+          prometheus = read_yaml('deploy/monitoring/prometheus.yml')
+          if prometheus:
+              if not isinstance(prometheus.get('global'), dict) or not prometheus['global'].get('scrape_interval'):
+                  fail('prometheus.yml: global.scrape_interval is required')
+              rule_files = prometheus.get('rule_files') or []
+              if not any(str(path).endswith('alerts.yml') for path in rule_files):
+                  fail('prometheus.yml: rule_files must mount alerts.yml')
+              for index, job in enumerate(prometheus.get('scrape_configs') or []):
+                  name = job.get('job_name')
+                  if not name:
+                      fail(f'prometheus.yml: scrape_configs[{index}] has no job_name')
+                      continue
+                  jobs[name] = job
+              api = jobs.get('aegisflow-api')
+              if not api:
+                  fail('prometheus.yml: missing aegisflow-api scrape job')
+              else:
+                  if api.get('metrics_path') != '/metrics':
+                      fail('prometheus.yml: aegisflow-api job must scrape /metrics')
+                  targets = [target for static in api.get('static_configs') or [] for target in static.get('targets') or []]
+                  if not targets:
+                      fail('prometheus.yml: aegisflow-api job has no static targets')
+              print(f'prometheus.yml: {len(jobs)} scrape jobs, rule_files={rule_files}')
+
+          # --- Alert rules ------------------------------------------------------
+          alerts = read_yaml('deploy/monitoring/alerts.yml')
+          rule_count = 0
+          # GitHub-style heading anchors of the runbook README: lowercase,
+          # punctuation dropped, spaces turned into hyphens (Chinese text is
+          # preserved). Every runbook link must resolve to one of them.
+          try:
+              monitoring_readme = (root / 'deploy/monitoring/README.md').read_text(encoding='utf-8')
+          except OSError as exc:  # noqa: BLE001 - report and keep checking
+              fail(f'deploy/monitoring/README.md: {exc}')
+              monitoring_readme = ''
+          heading_slugs = set()
+          for line in monitoring_readme.splitlines():
+              line = line.strip()
+              if not line.startswith('#'):
+                  continue
+              text = line.lstrip('#')
+              if text == line or not text.startswith(' '):
+                  continue
+              heading_slugs.add(re.sub(r'[^\w\- ]', '', text.strip().lower()).replace(' ', '-'))
+          if alerts:
+              groups = alerts.get('groups') or []
+              if not groups:
+                  fail('alerts.yml: groups must not be empty')
+              for group in groups:
+                  name = group.get('name')
+                  if not name:
+                      fail('alerts.yml: every group needs a name')
+                  rules = group.get('rules') or []
+                  if not rules:
+                      fail(f'alerts.yml: group {name!r} has no rules')
+                  for rule in rules:
+                      alert = rule.get('alert')
+                      if not alert:
+                          fail(f'alerts.yml: group {name!r} has a rule without alert name')
+                          continue
+                      expr = str(rule.get('expr') or '').strip()
+                      if not expr:
+                          fail(f'alerts.yml: {alert} has no expr')
+                          continue
+                      check_metrics(f'alerts.yml/{alert}', expr)
+                      if 'job="aegisflow-api"' not in expr:
+                          fail(f'alerts.yml: {alert} does not select the aegisflow-api job')
+                      elif 'aegisflow-api' not in jobs:
+                          fail(f'alerts.yml: {alert} references a job absent from prometheus.yml')
+                      if not str(rule.get('for') or '').strip():
+                          fail(f'alerts.yml: {alert} has no for')
+                      labels = rule.get('labels') or {}
+                      if labels.get('severity') not in ('critical', 'warning', 'info'):
+                          fail(f'alerts.yml: {alert} severity must be critical/warning/info')
+                      annotations = rule.get('annotations') or {}
+                      for field in ('summary', 'runbook'):
+                          if not str(annotations.get(field) or '').strip():
+                              fail(f'alerts.yml: {alert} has no annotations.{field}')
+                      runbook = str(annotations.get('runbook') or '')
+                      if not runbook.startswith('deploy/monitoring/README.md#'):
+                          fail(f'alerts.yml: {alert} runbook must point at deploy/monitoring/README.md#anchor')
+                      else:
+                          anchor = runbook.split('#', 1)[1]
+                          if anchor not in heading_slugs:
+                              fail(f'alerts.yml: {alert} runbook anchor #{anchor} is missing from deploy/monitoring/README.md headings')
+                      rule_count += 1
+              print(f'alerts.yml: {len(groups)} groups, {rule_count} active rules')
+
+          # --- Grafana dashboard ------------------------------------------------
+          try:
+              dashboard = json.loads((root / 'deploy/monitoring/grafana-dashboard.json').read_text(encoding='utf-8'))
+          except Exception as exc:  # noqa: BLE001
+              fail(f'grafana-dashboard.json: invalid JSON: {exc}')
+              dashboard = None
+          if dashboard:
+              if dashboard.get('uid') != 'aegisflow-overview':
+                  fail('grafana-dashboard.json: uid must be the stable aegisflow-overview')
+              if not dashboard.get('title'):
+                  fail('grafana-dashboard.json: title is required')
+              if not isinstance(dashboard.get('schemaVersion'), int) or dashboard['schemaVersion'] < 36:
+                  fail('grafana-dashboard.json: schemaVersion must be >= 36')
+              variables = (dashboard.get('templating') or {}).get('list') or []
+              if not any(var.get('name') == 'DS_PROMETHEUS' and var.get('type') == 'datasource' and var.get('query') == 'prometheus' for var in variables):
+                  fail('grafana-dashboard.json: DS_PROMETHEUS datasource variable is missing')
+              panels = dashboard.get('panels') or []
+              if not panels:
+                  fail('grafana-dashboard.json: panels must not be empty')
+              panel_queries = 0
+              for panel in panels:
+                  title = panel.get('title')
+                  if not title or not panel.get('type') or not panel.get('gridPos'):
+                      fail('grafana-dashboard.json: every panel needs type/title/gridPos')
+                  if panel.get('type') == 'text':
+                      if not str((panel.get('options') or {}).get('content') or '').strip():
+                          fail(f'grafana-dashboard.json: text panel {title!r} has no content')
+                      continue
+                  if (panel.get('datasource') or {}).get('uid') != '${DS_PROMETHEUS}':
+                      fail('grafana-dashboard.json: panel ' + repr(title) + ' does not use the DS_PROMETHEUS variable')
+                  targets = panel.get('targets') or []
+                  if not targets:
+                      fail(f'grafana-dashboard.json: panel {title!r} has no targets')
+                  for target in targets:
+                      expr = str(target.get('expr') or '').strip()
+                      if not expr:
+                          fail(f'grafana-dashboard.json: panel {title!r} has a target without expr')
+                          continue
+                      check_metrics(f'grafana-dashboard.json/{title}', expr)
+                      panel_queries += 1
+              print(f'grafana-dashboard.json: {len(panels)} panels, {panel_queries} metric queries')
+
+          # --- Grafana provisioning --------------------------------------------
+          datasources = read_yaml('deploy/monitoring/grafana-provisioning/datasources.yml')
+          if datasources and not any(str(ds.get('url', '')).startswith('http://prometheus:') for ds in datasources.get('datasources') or []):
+              fail('grafana-provisioning/datasources.yml: Prometheus datasource URL is missing')
+          providers = read_yaml('deploy/monitoring/grafana-provisioning/dashboards.yml')
+          if providers and not any((provider.get('options') or {}).get('path') == '/var/lib/grafana/dashboards' for provider in providers.get('providers') or []):
+              fail('grafana-provisioning/dashboards.yml: provider path must be /var/lib/grafana/dashboards')
+
+          # --- Compose monitoring profile --------------------------------------
+          compose = read_yaml('compose.yaml')
+          if compose:
+              services = compose.get('services') or {}
+              for name in ('prometheus', 'grafana'):
+                  service = services.get(name)
+                  if not service:
+                      fail(f'compose.yaml: missing {name!r} monitoring service')
+                      continue
+                  if service.get('profiles') != ['monitoring']:
+                      fail(f'compose.yaml: {name} must be gated behind the monitoring profile')
+                  image = str(service.get('image') or '')
+                  if not re.fullmatch(r'[^:@]+:[^@]+@sha256:[0-9a-f]{64}', image):
+                      fail(f'compose.yaml: {name} image must be tag@sha256 digest pinned: {image!r}')
+                  ports = [str(port) for port in service.get('ports') or []]
+                  if not any(port.startswith('127.0.0.1:') for port in ports):
+                      fail(f'compose.yaml: {name} must bind its host port to 127.0.0.1')
+              for name in ('postgres', 'redis', 'api1', 'api2', 'gateway'):
+                  if name not in services:
+                      fail(f'compose.yaml: default service {name!r} disappeared')
+                  elif 'profiles' in services[name]:
+                      fail(f'compose.yaml: default service {name!r} must not carry a profile')
+              if 'AEGIS_METRICS_ADDR' not in (services.get('api1') or {}).get('environment', {}):
+                  fail('compose.yaml: api environment must carry AEGIS_METRICS_ADDR')
+              volumes = compose.get('volumes') or {}
+              for name in ('prometheus-data', 'grafana-data'):
+                  if name not in volumes:
+                      fail(f'compose.yaml: missing named volume {name!r}')
+              print('compose.yaml: monitoring profile pinned and opt-in')
+
+          if failures:
+              print('\nmonitoring asset validation failed:', file=sys.stderr)
+              for message in failures:
+                  print(f'  - {message}', file=sys.stderr)
+              sys.exit(1)
+          print('monitoring asset validation passed')
+          PY
+      # The release workflow only runs on a real tag, so validate the notes
+      # script here: it must extract the VERSION changelog section and reject a
+      # malformed tag. This catches VERSION/CHANGELOG drift in review instead of
+      # at first release time (release.yml runs the same script after checking
+      # out the tag commit).
+      - name: Validate the release notes script
+        run: |
+          set -eu
+          bash -n scripts/release/notes.sh
+          release_tag="v$(tr -d '[:space:]' < VERSION)"
+          bash scripts/release/notes.sh "$release_tag" > /dev/null
+          if bash scripts/release/notes.sh "${release_tag#v}" > /dev/null 2>&1; then
+            echo 'error: notes.sh accepted a tag without the v prefix' >&2
+            exit 1
+          fi
       # The gateway config is bind-mounted by compose; check it with the same
       # nginx image the stack uses. nginx resolves upstream hostnames while
       # loading the config, so the isolated container needs api1/api2 in
