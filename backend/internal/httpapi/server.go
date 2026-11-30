@@ -86,8 +86,12 @@ type Server struct {
 	// saml is the SAML 2.0 single sign-on service provider; nil means the
 	// feature is not configured, so no /saml/* route is registered and the
 	// public configuration probe reports samlEnabled=false.
-	saml         *saml.Service
-	logger       *slog.Logger
+	saml   *saml.Service
+	logger *slog.Logger
+	// build is the compiled release metadata reported by GET /version. It comes
+	// from the entrypoint's -ldflags-injected variables; the zero value is
+	// normalized to a development build.
+	build        BuildInfo
 	ready        func(context.Context) error
 	origins      map[string]bool
 	limiter      ratelimit.Limiter
@@ -105,6 +109,11 @@ type Server struct {
 	// those always take the tenant from the authenticated actor.
 	defaultTenantID string
 	metrics         *metrics.Registry
+	// tenantBaseDomain is the optional public DNS base domain used for tenant
+	// subdomain routing (AEGIS_TENANT_BASE_DOMAIN). Empty (the default) keeps
+	// the public configuration probe reporting null. The value is public by
+	// design; no other deployment setting is exposed next to it.
+	tenantBaseDomain string
 	// shutdownCtx is never nil: New substitutes context.Background() when the
 	// embedder does not pass one, so streaming selects can always wait on it.
 	shutdownCtx context.Context
@@ -176,6 +185,10 @@ type Options struct {
 	// the regular 404) and the public configuration probe reports
 	// samlEnabled=false.
 	SAML *saml.Service
+	// Build is the release metadata compiled into the binary by -ldflags. It is
+	// exposed by GET /version; an empty value is reported as a development
+	// build (version 0.0.0-dev, unknown commit/date) instead of an empty object.
+	Build BuildInfo
 	// ReviewWebhookSecret verifies signed inbound external review results
 	// (AEGIS_REVIEW_WEBHOOK_SECRET). Empty keeps the external-results endpoint
 	// closed with 503; the read route stays available to authenticated viewers.
@@ -192,6 +205,12 @@ type Options struct {
 	// Metrics, when set, records request counters and latency histograms keyed
 	// by the matched route template. Nil disables recording.
 	Metrics *metrics.Registry
+	// TenantBaseDomain is the optional DNS base domain used by the browser to
+	// derive a workspace from the host name (AEGIS_TENANT_BASE_DOMAIN, for
+	// example example.com). Empty (the default) disables subdomain prefill:
+	// GET /api/v1/public-config then reports tenantBaseDomain: null. The value
+	// is normalized by the config layer before it reaches this package.
+	TenantBaseDomain string
 	// ShutdownContext ends long-lived streams like build-event SSE when the
 	// process starts draining. Nil keeps the previous behavior (streams only
 	// end with the client or the server-side lifetime cap), which is what
@@ -218,10 +237,11 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
 		saml:     opts.SAML,
-		logger:   logger, ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
+		logger:   logger, build: opts.Build.normalize(), ready: ready, origins: map[string]bool{}, limiter: opts.Limiter, cookieSecure: opts.CookieSecure,
 		reviewWebhookSecret: append([]byte(nil), opts.ReviewWebhookSecret...),
 		ingestWebhookSecret: append([]byte(nil), opts.IngestWebhookSecret...),
 		defaultTenantID:     defaultTenantID,
+		tenantBaseDomain:    opts.TenantBaseDomain,
 		metrics:             opts.Metrics, shutdownCtx: shutdownCtx}
 	for _, o := range origins {
 		s.origins[o] = true
@@ -244,11 +264,16 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		}
 		s.respond(c, 200, gin.H{"status": "ready"})
 	})
+	// Build identity is public and outside /api/v1: it must stay callable by a
+	// deployment smoke check (no session/Origin requirement) and must not widen
+	// the authenticated contract. It exposes only version/commit/date.
+	router.GET("/version", s.version)
 	api := router.Group("/api/v1")
 	// The session-less deployment probe the browser reads before login. It
-	// reports only the optional tenant base domain and whether SAML single
-	// sign-on is configured; it never exposes a tenant list, Origin allowlist or
-	// any other deployment setting.
+	// reports only the optional tenant base domain (used for subdomain routing,
+	// null when unconfigured) and whether SAML single sign-on is configured; it
+	// never exposes a tenant list, Origin allowlist or any other deployment
+	// setting.
 	api.GET("/public-config", s.publicConfig)
 	authRoutes := api.Group("/auth")
 	authRoutes.POST("/login", s.login)

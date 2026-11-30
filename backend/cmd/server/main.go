@@ -36,8 +36,26 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/securityevents"
 )
 
+// Build metadata is injected by the release pipeline (see RELEASING.md):
+//
+//	go build -trimpath -ldflags "-X main.version=1.2.3 -X main.commit=<sha> -X main.date=<RFC3339>"
+//
+// The defaults describe an unversioned development build, so a plain
+// `go build`/`go run` never claims a released version. GET /version and the
+// -version flag report exactly these three values (never secrets).
+var (
+	version = "0.0.0-dev"
+	commit  = "unknown"
+	date    = "unknown"
+)
+
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Printf("aegisflow-server %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger.Info("aegisflow server starting", "version", version, "commit", commit, "date", date)
 	if err := run(logger); err != nil {
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
@@ -85,11 +103,22 @@ func run(logger *slog.Logger) error {
 		logger.Info("build commands run as a dedicated OS account",
 			"sandbox", string(cfg.BuildSandbox), "user", cfg.BuildUser)
 	}
-	// Build-artifact storage is opt-in (batch H3). The configured directory was
-	// validated, created and probed by config.Load; only its presence and the
-	// per-build limits are logged, never the host path itself.
-	if cfg.ArtifactDir != "" {
-		logger.Info("build artifact storage enabled", "maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+	// Build-artifact storage is opt-in (batch H3) and its backend is selectable
+	// since enhancement batch 5. The local directory was validated, created and
+	// probed by config.Load; the s3 configuration was validated there too. Only
+	// the presence, the backend and the per-build limits are logged: the host
+	// path, the endpoint and the credentials are never echoed.
+	if cfg.ArtifactsEnabled() {
+		if cfg.ArtifactStorage == config.ArtifactStorageS3 {
+			logger.Info("build artifact storage enabled", "backend", "s3", "bucket", cfg.ArtifactS3.Bucket,
+				"pathStyle", cfg.ArtifactS3.PathStyle, "region", cfg.ArtifactS3.Region,
+				"maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+			if cfg.ArtifactS3.InsecureSkipVerify {
+				logger.Warn("artifact storage TLS certificate verification is disabled (AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY); this is a testing fallback for a self-signed endpoint and must not be used in production")
+			}
+		} else {
+			logger.Info("build artifact storage enabled", "backend", "local", "maxBytes", cfg.ArtifactMaxBytes, "maxFiles", cfg.ArtifactMaxFiles)
+		}
 	} else {
 		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
 	}
@@ -222,8 +251,9 @@ func run(logger *slog.Logger) error {
 	registry := projects.New(db)
 	// Project artifact globs are only accepted when artifact storage exists: a
 	// project cannot promise files the deployment never stores. The same switch
-	// enables the worker's collection and the download routes.
-	registry.WithArtifactPathsEnabled(cfg.ArtifactDir != "")
+	// enables the worker's collection and the download routes; with the s3 backend
+	// the validated configuration alone enables it (no local directory needed).
+	registry.WithArtifactPathsEnabled(cfg.ArtifactsEnabled())
 	// Project cache globs follow the same rule: a project cannot promise a build
 	// cache the deployment never stores.
 	registry.WithCachePathsEnabled(cfg.BuildCacheDir != "")
@@ -268,14 +298,34 @@ func run(logger *slog.Logger) error {
 	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout).
 		WithWorkers(cfg.BuildWorkers).
 		WithRepoCredentials(buildRepoCredentials{service: repoCredentials}).
-		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
-		// the limits always carry their documented defaults.
-		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles).
 		// An unset AEGIS_ARTIFACT_DOWNLOAD_SECRET keeps signed distribution off:
 		// no URL in deploy payloads and the public endpoint answers 503.
 		WithArtifactDistribution(cfg.ArtifactDownloadSecret, cfg.PublicBaseURL, cfg.ArtifactDownloadTTL).
 		// An unset AEGIS_BUILD_CACHE_DIR keeps restore and save disabled.
 		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles)
+	// Artifact storage backend: the local directory keeps the pre-S3 behavior and
+	// its unset directory disables collection/download; the s3 backend streams to
+	// the configured bucket and needs no local directory. Both share the same
+	// per-build limits.
+	if cfg.ArtifactStorage == config.ArtifactStorageS3 {
+		artifactStore, storeErr := builds.NewS3ArtifactStore(builds.S3ArtifactOptions{
+			Endpoint:           cfg.ArtifactS3.Endpoint,
+			Bucket:             cfg.ArtifactS3.Bucket,
+			AccessKey:          cfg.ArtifactS3.AccessKey,
+			SecretKey:          cfg.ArtifactS3.SecretKey,
+			Region:             cfg.ArtifactS3.Region,
+			PathStyle:          cfg.ArtifactS3.PathStyle,
+			Prefix:             cfg.ArtifactS3.Prefix,
+			InsecureSkipVerify: cfg.ArtifactS3.InsecureSkipVerify,
+			TLSConfig:          cfg.TLS.ClientConfig,
+		})
+		if storeErr != nil {
+			return storeErr
+		}
+		pipeline.WithArtifactStore(artifactStore, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
+	} else {
+		pipeline.WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles)
+	}
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
 	// configured, discovery runs before the listener opens, so a misconfigured
 	// or unreachable provider refuses startup instead of failing every login.
@@ -380,7 +430,7 @@ func run(logger *slog.Logger) error {
 	// alone would wait out its 10s drain whenever an SSE client is connected.
 	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, SAML: samlService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, Metrics: monitoring, ShutdownContext: signalCtx})
+	handler := httpapi.New(service, logger, ready, cfg.AllowedOrigins, httpapi.Options{CookieSecure: cfg.CookieSecure, Limiter: ratelimit.NewWithLimit(cache, cfg.RedisNamespace, cfg.LoginRateLimit), TrustedProxies: cfg.TrustedProxies, Projects: registry, Builds: pipeline, Deployments: deploymentsService, Reviews: reviewCenter, Scans: scanRegistry, SecurityEvents: defenseEvents, Knowledge: knowledgeBase, Secrets: secretStore, RepoCredentials: repoCredentials, Policies: policyStore, Platform: platform.New(db), OIDC: oidcService, SAML: samlService, ReviewWebhookSecret: cfg.ReviewWebhookSecret, IngestWebhookSecret: cfg.IngestWebhookSecret, DefaultTenantID: defaultTenant.ID, TenantBaseDomain: cfg.TenantBaseDomain, Metrics: monitoring, ShutdownContext: signalCtx, Build: httpapi.BuildInfo{Version: version, Commit: commit, Date: date}})
 	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	if monitoring != nil {
 		mux := http.NewServeMux()
@@ -392,7 +442,7 @@ func run(logger *slog.Logger) error {
 			}
 			gauges := make([]metrics.Gauge, 0, len(counts))
 			for status, count := range counts {
-				gauges = append(gauges, metrics.Gauge{Name: "aegisflow_builds", Help: "Builds by status.", Labels: map[string]string{"status": status}, Value: float64(count)})
+				gauges = append(gauges, metrics.Gauge{Name: metrics.MetricBuilds, Help: "Builds by status.", Labels: map[string]string{"status": status}, Value: float64(count)})
 			}
 			return gauges
 		}))
@@ -516,9 +566,10 @@ func run(logger *slog.Logger) error {
 // worker's provider interface (primitives only). The adapter lives in the
 // entrypoint so internal/builds never imports the credential store, and the
 // "no credential configured" result is distinguished from a load/decrypt
-// failure: only the latter fails a build. The credential's bound repository URL
-// travels with it so the worker can fail closed when a project repoUrl changed
-// after the token was saved.
+// failure: only the latter fails a build. The credential's kind and bound
+// repository URL travel with it so the worker can fail closed when a project
+// repoUrl changed after the credential was saved or when the stored kind does
+// not match the build's repository transport.
 type buildRepoCredentials struct {
 	service *repoauth.Service
 }
@@ -531,5 +582,12 @@ func (a buildRepoCredentials) ForBuild(ctx context.Context, projectID string) (b
 	if err != nil {
 		return builds.RepoCredential{}, false, err
 	}
-	return builds.RepoCredential{Username: credential.Username, Token: credential.Token, RepoURL: credential.RepoURL}, true, nil
+	return builds.RepoCredential{
+		Kind:       credential.Kind,
+		Username:   credential.Username,
+		Token:      credential.Token,
+		PrivateKey: credential.PrivateKey,
+		KnownHosts: credential.KnownHosts,
+		RepoURL:    credential.RepoURL,
+	}, true, nil
 }

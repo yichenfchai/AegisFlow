@@ -26,8 +26,12 @@ x-api: &api
     AEGIS_SECRET_KEY_PREVIOUS: ${AEGIS_SECRET_KEY_PREVIOUS:-}
     # Prometheus endpoint on a SEPARATE listener (empty = disabled). It has no
     # user authentication: keep it on loopback, or expose it only through a
-    # protected scrape path. To scrape from the host, publish a host port for
-    # this listener (see the commented metrics snippet at the end).
+    # protected scrape path. The optional `monitoring` profile scrapes it over
+    # this compose network, so set AEGIS_METRICS_ADDR=0.0.0.0:9090 on the api
+    # services (no host port needed) and run:
+    #   AEGIS_METRICS_ADDR=0.0.0.0:9090 docker compose --profile monitoring up -d --build
+    # To scrape from the host instead, publish a host port for this listener
+    # (see the commented metrics snippet at the end).
     AEGIS_METRICS_ADDR: ${AEGIS_METRICS_ADDR:-}
     AEGIS_BOOTSTRAP_USERNAME: ${AEGIS_BOOTSTRAP_USERNAME:-}
     AEGIS_BOOTSTRAP_PASSWORD: ${AEGIS_BOOTSTRAP_PASSWORD:-}
@@ -82,22 +86,46 @@ x-api: &api
     # Local-path clone is a development escape hatch; never enable it in
     # production. It also requires AEGIS_BUILD_CLONE=true.
     AEGIS_BUILD_ALLOW_LOCAL_REPO: ${AEGIS_BUILD_ALLOW_LOCAL_REPO:-false}
-    # Build artifacts (batch H3). The default enables real collection into the
-    # shared named volume declared below; set AEGIS_ARTIFACT_DIR to an empty
-    # value explicitly (`AEGIS_ARTIFACT_DIR= docker compose ...`) to disable the
-    # feature like a plain non-compose deployment. Both replicas mount the same
-    # volume because only the lease-holding worker collects but any replica may
-    # answer a download; for a multi-host deployment use NFS/S3-style shared
-    # storage instead (see deploy/README.md "构建产物存储"). Per-build caps:
+    # Build artifacts (batch H3, storage backends in enhancement batch 5).
+    # AEGIS_ARTIFACT_STORAGE selects "local" (default: the shared named volume
+    # declared below) or "s3" (an S3-compatible bucket, no local volume needed).
+    # An unknown value fails startup, and setting AEGIS_ARTIFACT_DIR while "s3"
+    # is selected is rejected instead of being silently ignored. Both replicas
+    # mount the same local volume because only the lease-holding worker collects
+    # but any replica may answer a download; with s3 every replica reads the same
+    # bucket, which is the recommended cross-host setup. For the local sample set
+    # AEGIS_ARTIFACT_DIR to an empty value explicitly (`AEGIS_ARTIFACT_DIR=
+    # docker compose ...`) to disable the feature like a plain non-compose
+    # deployment. Per-build caps:
+    AEGIS_ARTIFACT_STORAGE: ${AEGIS_ARTIFACT_STORAGE:-local}
     AEGIS_ARTIFACT_DIR: ${AEGIS_ARTIFACT_DIR-/var/lib/aegisflow/artifacts}
     AEGIS_ARTIFACT_MAX_BYTES: ${AEGIS_ARTIFACT_MAX_BYTES:-512m}
     AEGIS_ARTIFACT_MAX_FILES: ${AEGIS_ARTIFACT_MAX_FILES:-1000}
+    # S3-compatible backend (only read when AEGIS_ARTIFACT_STORAGE=s3). The
+    # endpoint must be reachable from the api containers (for example
+    # http://minio:9000 when the optional MinIO service at the end of this file
+    # is enabled) and the bucket must already exist; AegisFlow never creates it.
+    # The credentials are used exactly as configured (no ambient AWS credential
+    # chain) and are never logged. Path-style addressing defaults to true (MinIO,
+    # Ceph RGW); AWS S3 may set it false. AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY
+    # is a testing/self-signed fallback only and logs a startup warning.
+    AEGIS_ARTIFACT_S3_ENDPOINT: ${AEGIS_ARTIFACT_S3_ENDPOINT:-}
+    AEGIS_ARTIFACT_S3_BUCKET: ${AEGIS_ARTIFACT_S3_BUCKET:-}
+    AEGIS_ARTIFACT_S3_ACCESS_KEY: ${AEGIS_ARTIFACT_S3_ACCESS_KEY:-}
+    AEGIS_ARTIFACT_S3_SECRET_KEY: ${AEGIS_ARTIFACT_S3_SECRET_KEY:-}
+    AEGIS_ARTIFACT_S3_REGION: ${AEGIS_ARTIFACT_S3_REGION:-us-east-1}
+    AEGIS_ARTIFACT_S3_PATH_STYLE: ${AEGIS_ARTIFACT_S3_PATH_STYLE:-true}
+    AEGIS_ARTIFACT_S3_PREFIX: ${AEGIS_ARTIFACT_S3_PREFIX:-}
+    AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY: ${AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY:-false}
     # Artifact retention (batch "产物 GC"). 0 keeps everything forever; 1-3650
     # enables `go run ./cmd/artifact-gc` (dry run by default, -apply deletes).
     # The server never deletes on its own and never reads this value at runtime;
     # a scheduled host/cron job (or k8s CronJob) runs it against the same DB and
-    # mount, and must not run while the storage volume is unmounted (a missing
-    # root is refused). See deploy/README.md "构建产物存储与保留期".
+    # storage backend. In local mode the command must not run while the storage
+    # volume is unmounted (a missing root is refused); in s3 mode it uses the
+    # AEGIS_ARTIFACT_S3_* variables and -prune-orphans is rejected (use the
+    # bucket lifecycle/inventory instead). See deploy/README.md
+    # "构建产物存储、保留期与签名分发".
     AEGIS_ARTIFACT_RETENTION_DAYS: ${AEGIS_ARTIFACT_RETENTION_DAYS:-0}
     # Signed artifact distribution (batch "产物分发"), off when the secret is
     # empty. Enabling it makes deployment payloads carry a short-lived signed
@@ -198,6 +226,12 @@ x-api: &api
     AEGIS_SAML_EMAIL_ATTRIBUTE: ${AEGIS_SAML_EMAIL_ATTRIBUTE:-}
     AEGIS_SAML_SP_CERT_FILE: ${AEGIS_SAML_SP_CERT_FILE:-}
     AEGIS_SAML_SP_KEY_FILE: ${AEGIS_SAML_SP_KEY_FILE:-}
+    # Optional tenant subdomain routing (enhancement batch 7, off by default).
+    # The value is public (GET /api/v1/public-config) and must be a plain DNS
+    # base domain such as example.com; subdomain deployments also need wildcard
+    # DNS/TLS and every workspace origin added to AEGIS_ALLOWED_ORIGINS. See
+    # deploy/README.md "租户子域路由".
+    AEGIS_TENANT_BASE_DOMAIN: ${AEGIS_TENANT_BASE_DOMAIN:-}
     AEGIS_ALLOWED_ORIGINS: ${AEGIS_ALLOWED_ORIGINS:-http://localhost:5173}
     AEGIS_COOKIE_SECURE: ${AEGIS_COOKIE_SECURE:-false}
     AEGIS_TRUSTED_PROXIES: 172.30.88.10/32
@@ -267,6 +301,46 @@ services:
     networks:
       aegis:
         ipv4_address: 172.30.88.10
+  # ---------------------------------------------------------------------------
+  # Optional monitoring stack (NOT started by default)
+  # ---------------------------------------------------------------------------
+  # Start with the business stack:
+  #   AEGIS_METRICS_ADDR=0.0.0.0:9090 docker compose --profile monitoring up -d --build
+  # Both api replicas expose their separate metrics listener inside this network
+  # and Prometheus scrapes api1:9090/api2:9090. Host ports are bound to 127.0.0.1
+  # for local inspection only. Assets and runbooks: deploy/monitoring/README.md.
+  # The base config and rule files are bind-mounted read-only; edit them in the
+  # repository (the containers never write them back).
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports: ['127.0.0.1:9090:9090']
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    networks: [aegis]
+    restart: unless-stopped
+  grafana:
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    environment:
+      # Local sample only: the port is bound to 127.0.0.1 and the password must
+      # be overridden with AEGIS_GRAFANA_ADMIN_PASSWORD for anything shared.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${AEGIS_GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+    ports: ['127.0.0.1:3000:3000']
+    volumes:
+      - ./deploy/monitoring/grafana-provisioning/datasources.yml:/etc/grafana/provisioning/datasources/aegisflow.yml:ro
+      - ./deploy/monitoring/grafana-provisioning/dashboards.yml:/etc/grafana/provisioning/dashboards/aegisflow.yml:ro
+      - ./deploy/monitoring/grafana-dashboard.json:/var/lib/grafana/dashboards/aegisflow.json:ro
+      - grafana-data:/var/lib/grafana
+    networks: [aegis]
+    restart: unless-stopped
 networks:
   aegis:
     ipam:
@@ -275,16 +349,75 @@ networks:
 volumes:
   postgres-data:
   redis-data:
-  # Build artifacts (batch H3) for the single-node sample. Retention is an
-  # explicit operator command (cmd/artifact-gc, see AEGIS_ARTIFACT_RETENTION_DAYS
-  # above and deploy/README.md "构建产物存储与保留期"); the sample does not run it
-  # automatically, so monitor the volume size until a host cron / k8s CronJob is
-  # configured.
+  # Build artifacts (batch H3) for the single-node local sample. Only used when
+  # AEGIS_ARTIFACT_STORAGE=local; an s3 deployment does not need this volume.
+  # Retention is an explicit operator command (cmd/artifact-gc, see
+  # AEGIS_ARTIFACT_RETENTION_DAYS above and deploy/README.md "构建产物存储、保留期与
+  # 签名分发"); the sample does not run it automatically, so monitor the volume
+  # size until a host cron / k8s CronJob is configured.
   artifacts-data:
   # Build cache (batch 2) for the single-node sample. Disposable: no
   # retention/GC and no backup required; it only accelerates repeated builds.
   build-cache-data:
+  # Monitoring profile data (Prometheus TSDB / Grafana state). Disposable local
+  # sample data; not part of the application backup set.
+  prometheus-data:
+  grafana-data:
 
+# ---------------------------------------------------------------------------
+# Optional S3-compatible artifact storage (NOT enabled by default)
+# ---------------------------------------------------------------------------
+# The local sample keeps AEGIS_ARTIFACT_STORAGE=local. To try the s3 backend,
+# add a MinIO service (or point at any S3-compatible endpoint) and configure the
+# api replicas. The bucket must be created once (for example with `mc mb` or the
+# MinIO console) because AegisFlow never creates it. The api credentials need
+# only s3:PutObject/GetObject/DeleteObject on the bucket/prefix; ListBucket and
+# HeadBucket are not required (the server does not probe the bucket at startup).
+# Use https or a trusted internal network: plain http sends credentials and
+# artifact bytes unencrypted. See deploy/README.md
+# "构建产物存储、保留期与签名分发" for the minimal IAM policy and TLS/CA notes.
+#
+# services:
+#   minio:
+#     image: quay.io/minio/minio:latest   # pin a digest in real deployments
+#     command: ['server', '/data', '--console-address', ':9001']
+#     environment:
+#       MINIO_ROOT_USER: ${AEGIS_ARTIFACT_S3_ACCESS_KEY:?Set the MinIO access key}
+#       MINIO_ROOT_PASSWORD: ${AEGIS_ARTIFACT_S3_SECRET_KEY:?Set the MinIO secret key}
+#     volumes: ['minio-data:/data']
+#     networks: [aegis]
+#     # Optional host console: ports: ['127.0.0.1:9001:9001']
+#   api1:
+#     environment:
+#       AEGIS_ARTIFACT_STORAGE: s3
+#       AEGIS_ARTIFACT_DIR: ''            # the s3 backend rejects a local dir
+#       AEGIS_ARTIFACT_S3_ENDPOINT: http://minio:9000
+#       AEGIS_ARTIFACT_S3_BUCKET: aegis-artifacts
+#       AEGIS_ARTIFACT_S3_ACCESS_KEY: ${AEGIS_ARTIFACT_S3_ACCESS_KEY:?Set the S3 access key}
+#       AEGIS_ARTIFACT_S3_SECRET_KEY: ${AEGIS_ARTIFACT_S3_SECRET_KEY:?Set the S3 secret key}
+#       AEGIS_ARTIFACT_S3_PATH_STYLE: 'true'
+#     depends_on: [minio]
+#     # Drop the artifacts-data mount for this replica (s3 needs no local volume):
+#     # volumes: see the service definition above and remove only the artifacts one.
+#   api2:
+#     environment:
+#       AEGIS_ARTIFACT_STORAGE: s3
+#       AEGIS_ARTIFACT_DIR: ''
+#       AEGIS_ARTIFACT_S3_ENDPOINT: http://minio:9000
+#       AEGIS_ARTIFACT_S3_BUCKET: aegis-artifacts
+#       AEGIS_ARTIFACT_S3_ACCESS_KEY: ${AEGIS_ARTIFACT_S3_ACCESS_KEY:?Set the S3 access key}
+#       AEGIS_ARTIFACT_S3_SECRET_KEY: ${AEGIS_ARTIFACT_S3_SECRET_KEY:?Set the S3 secret key}
+#       AEGIS_ARTIFACT_S3_PATH_STYLE: 'true'
+#     depends_on: [minio]
+# volumes:
+#   minio-data:
+#
+# To apply: save the commented services/volumes block above as an override file
+# (for example deploy/docker-compose.s3.override.yaml; an override file contains
+# only the services/volumes keys it adds or changes), then run:
+#   AEGIS_ARTIFACT_S3_ACCESS_KEY=... AEGIS_ARTIFACT_S3_SECRET_KEY=... \
+#     docker compose -f compose.yaml -f deploy/docker-compose.s3.override.yaml up --build -d
+#
 # ---------------------------------------------------------------------------
 # Optional container sandbox (NOT enabled by default)
 # ---------------------------------------------------------------------------
@@ -321,9 +454,12 @@ volumes:
 # this sample.
 #
 # Optional metrics scraping: AEGIS_METRICS_ADDR is passed through empty above.
-# To scrape the replicas from the host, set a listener inside the container
-# (for example AEGIS_METRICS_ADDR=0.0.0.0:9090) and publish a distinct host port
-# per replica, for example on api1:
+# The bundled Prometheus/Grafana `monitoring` profile (see the services above)
+# scrapes the replicas over this compose network without publishing the metrics
+# port; this snippet is only for scraping from the host. To scrape the replicas
+# from the host, set a listener inside the container (for example
+# AEGIS_METRICS_ADDR=0.0.0.0:9090) and publish a distinct host port per replica,
+# for example on api1:
 #   ports: ['127.0.0.1:9091:9090']
 # and on api2:
 #   ports: ['127.0.0.1:9092:9090']

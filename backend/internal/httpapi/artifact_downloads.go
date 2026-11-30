@@ -40,11 +40,11 @@ func (s *Server) downloadPublicArtifact(c *gin.Context) {
 		s.fail(c, 401, "unauthorized", "missing, invalid or expired artifact download token")
 		return
 	}
-	artifact, file, err := s.builds.OpenPublicArtifact(c.Request.Context(), buildID, artifactID)
+	artifact, reader, err := s.builds.OpenPublicArtifact(c.Request.Context(), buildID, artifactID)
 	if err != nil {
 		s.buildError(c, err)
 		return
 	}
-	defer file.Close()
-	s.streamArtifact(c, buildID, artifact, file)
+	defer reader.Close()
+	s.streamArtifact(c, buildID, artifact, reader)
 }

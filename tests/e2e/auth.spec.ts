@@ -337,3 +337,65 @@ test('命令面板与确认对话框：ARIA 语义、初始焦点、Esc 关闭�
   await expect(resetDialog).toHaveCount(0)
   await expect(resetTrigger).toBeFocused()
 })
+
+test('切换工作空间：用户菜单确认后登出、回到登录页并预填当前工作空间', async ({ page }) => {
+  // 增强批次 7：切换工作空间 = 既有登出（撤销会话）+ 登录页预填目标工作空间，
+  // 不自动登录、不保留旧会话。使用唯一用户名，避免复用 E2E 数据库时的残留。
+  const username = `switch-${Date.now()}`
+  const password = 'Switch-password-2026'
+
+  await login(page)
+  // 管理员通过真实接口创建本次运行专属的成员账号（登录率受限，账号复用较重）。
+  await page.evaluate(async ({ username, password }) => {
+    const { apiRequest } = await import('/src/stores/session.ts')
+    await apiRequest('/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, displayName: 'Switch Workspace User', role: 'member' }),
+    })
+  }, { username, password })
+  await logout(page)
+
+  await page.getByLabel('用户名', { exact: true }).fill(username)
+  await page.getByLabel('密码', { exact: true }).fill(password)
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await expect(page).toHaveURL('/')
+  // 记录切换前的 access token 与当前工作空间（断言旧会话失效与目标预填）。
+  const before = await page.evaluate(async () => {
+    const { useSession } = await import('/src/stores/session.ts')
+    const state = useSession.getState()
+    return {
+      token: state.accessToken,
+      tenantSlug: state.user?.tenant.slug ?? '',
+      tenantName: state.user?.tenant.name ?? '',
+    }
+  })
+  expect(before.token).toBeTruthy()
+  expect(before.tenantSlug).not.toBe('')
+  await expect(page.getByTestId('current-tenant')).toContainText(before.tenantName)
+
+  // 用户菜单 → 切换工作空间 → 确认弹窗。
+  await page.getByRole('button', { name: '打开用户菜单' }).click()
+  await page.getByRole('menuitem', { name: '切换工作空间' }).click()
+  const switchDialog = page.getByRole('dialog', { name: '切换工作空间' })
+  await expect(switchDialog).toBeVisible()
+  await expect(switchDialog).toContainText('撤销本机会话')
+  await switchDialog.getByRole('button', { name: '确认切换' }).click()
+
+  // 回到登录页：目标工作空间由 ?tenant= 预填且可编辑，switch=1 显示退出提示。
+  await expect(page).toHaveURL(`/login?tenant=${before.tenantSlug}&switch=1`)
+  await expect(page.getByText('已退出当前工作空间，请登录目标工作空间')).toBeVisible()
+  const tenantField = page.getByLabel('工作空间标识', { exact: true })
+  await expect(tenantField).toHaveValue(before.tenantSlug)
+  await expect(tenantField).toBeEditable()
+  // 不自动回填用户名/密码：密码必须由用户重新输入，避免泄露旧凭据。
+  await expect(page.getByLabel('用户名', { exact: true })).toHaveValue('')
+  await expect(page.getByLabel('密码', { exact: true })).toHaveValue('')
+
+  // 原会话已被服务端撤销：旧 access token 立即失效，受保护页面重定向回登录页。
+  const revoked = await page.request.get('/api/v1/auth/me', {
+    headers: { Authorization: `Bearer ${before.token}` },
+  })
+  expect(revoked.status()).toBe(401)
+  await page.goto('/settings')
+  await expect(page).toHaveURL(/\/login/)
+})

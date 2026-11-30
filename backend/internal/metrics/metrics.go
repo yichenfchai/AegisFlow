@@ -25,6 +25,17 @@ import (
 // health probe through a slow listing under load.
 var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}
 
+// Exported metric family names. The shipped Prometheus rules and the Grafana
+// dashboard (deploy/monitoring) are validated against these by
+// monitoring_assets_test.go, so renaming or removing a metric cannot silently
+// orphan an alert or a panel (Prometheus does not error on unknown metrics).
+const (
+	MetricHTTPRequestsTotal   = "aegisflow_http_requests_total"
+	MetricHTTPRequestDuration = "aegisflow_http_request_duration_seconds"
+	// MetricBuilds is emitted by cmd/server's scrape-time gauge callback.
+	MetricBuilds = "aegisflow_builds"
+)
+
 type requestKey struct {
 	method, route string
 	status        int
@@ -135,11 +146,11 @@ func (r *Registry) write(buf *bytes.Buffer) {
 		return requests[i].status < requests[j].status
 	})
 	if len(requests) > 0 {
-		fmt.Fprintln(buf, "# HELP aegisflow_http_requests_total HTTP requests by method, matched route template and status.")
-		fmt.Fprintln(buf, "# TYPE aegisflow_http_requests_total counter")
+		fmt.Fprintln(buf, "# HELP "+MetricHTTPRequestsTotal+" HTTP requests by method, matched route template and status.")
+		fmt.Fprintln(buf, "# TYPE "+MetricHTTPRequestsTotal+" counter")
 	}
 	for _, key := range requests {
-		fmt.Fprintf(buf, "aegisflow_http_requests_total%s %d\n",
+		fmt.Fprintf(buf, MetricHTTPRequestsTotal+"%s %d\n",
 			formatLabels(map[string]string{"method": key.method, "route": key.route, "status": strconv.Itoa(key.status)}), values[key])
 	}
 
@@ -154,21 +165,21 @@ func (r *Registry) write(buf *bytes.Buffer) {
 		return routes[i].method < routes[j].method
 	})
 	if len(routes) > 0 {
-		fmt.Fprintln(buf, "# HELP aegisflow_http_request_duration_seconds HTTP request latency by method and matched route template.")
-		fmt.Fprintln(buf, "# TYPE aegisflow_http_request_duration_seconds histogram")
+		fmt.Fprintln(buf, "# HELP "+MetricHTTPRequestDuration+" HTTP request latency by method and matched route template.")
+		fmt.Fprintln(buf, "# TYPE "+MetricHTTPRequestDuration+" histogram")
 	}
 	for _, key := range routes {
 		h := histograms[key]
 		for i, bound := range durationBuckets {
-			fmt.Fprintf(buf, "aegisflow_http_request_duration_seconds_bucket%s %d\n",
+			fmt.Fprintf(buf, MetricHTTPRequestDuration+"_bucket%s %d\n",
 				formatLabels(map[string]string{"method": key.method, "route": key.route, "le": strconv.FormatFloat(bound, 'g', -1, 64)}), h.buckets[i])
 		}
-		fmt.Fprintf(buf, "aegisflow_http_request_duration_seconds_bucket%s %d\n",
+		fmt.Fprintf(buf, MetricHTTPRequestDuration+"_bucket%s %d\n",
 			formatLabels(map[string]string{"method": key.method, "route": key.route, "le": "+Inf"}), h.count)
-		fmt.Fprintf(buf, "aegisflow_http_request_duration_seconds_sum%s %s\n",
+		fmt.Fprintf(buf, MetricHTTPRequestDuration+"_sum%s %s\n",
 			formatLabels(map[string]string{"method": key.method, "route": key.route}),
 			strconv.FormatFloat(h.sum, 'g', -1, 64))
-		fmt.Fprintf(buf, "aegisflow_http_request_duration_seconds_count%s %d\n",
+		fmt.Fprintf(buf, MetricHTTPRequestDuration+"_count%s %d\n",
 			formatLabels(map[string]string{"method": key.method, "route": key.route}), h.count)
 	}
 }

@@ -170,10 +170,12 @@ export const authAPI = {
 }
 
 /**
- * 公共部署配置探针（增强批次 8，无会话）：登录页在登录前拉取一次。
- * 响应只包含 `{tenantBaseDomain, samlEnabled}`：前者是租户子域路由的可选
- * base domain（未实现时恒为 null），后者表示部署级 SAML 2.0 单点登录是否
- * 已配置。租户列表、IdP 地址与来源白名单等部署配置一律不下发。
+ * 公共配置探针（增强批次 7/8，无会话）：登录页在登录前据此解析租户子域，
+ * 并决定是否渲染 SAML 单点登录入口。
+ * 响应包含 `{tenantBaseDomain, samlEnabled}`：tenantBaseDomain 未配置
+ * `AEGIS_TENANT_BASE_DOMAIN` 时为 null；samlEnabled 表示部署级 SAML 2.0 单点
+ * 登录是否已在后端启动时加载成功（未启用时为 false）。租户列表、IdP 地址、
+ * 来源白名单与其他部署配置一律不下发。
  */
 export interface PublicConfig {
   tenantBaseDomain: string | null

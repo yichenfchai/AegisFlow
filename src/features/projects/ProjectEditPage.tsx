@@ -15,12 +15,16 @@ import {
   projectsAPI,
   repoCredentialsAPI,
   repoURLIsNonLoopbackHTTP,
-  repoURLSupportsCredential,
+  repoURLKindMismatch,
+  repoURLSupportsCredentialKind,
+  repoURLSupportsSSHKey,
   PROJECT_VISIBILITY_TEXT,
   REPO_CREDENTIAL_KIND_TEXT,
   type Project,
   type ProjectPatch,
   type ProjectVisibility,
+  type RepoCredentialInput,
+  type RepoCredentialKind,
   type RepoCredentialMetadata,
 } from '@/api/projects'
 import { ApiError } from '@/api/http'
@@ -33,6 +37,8 @@ import {
   MAX_PROJECT_STAGES,
   projectFormError,
   projectWriteError,
+  repoCredentialFormError,
+  repoCredentialWriteError,
   serializeArtifactPaths,
   serializeCachePaths,
   serializeStages,
@@ -41,6 +47,7 @@ import {
   stagesEqual,
   type ProjectFormValues,
   type ProjectStageValue,
+  type RepoCredentialFormValues,
 } from './projectForm'
 import { WorkspacePathsEditor } from './WorkspacePathsEditor'
 
@@ -77,38 +84,15 @@ function buildPatch(project: Project, values: ProjectFormValues): ProjectPatch {
 }
 
 /**
- * 私有仓库凭据的错误文案：只按状态码/错误码给中文提示，绝不渲染后端英文
- * message（与 errors.ts 的统一约定一致），也绝不回显请求体里的 token。
- */
-function repoCredentialWriteError(cause: unknown, action: string): string {
-  if (cause instanceof ApiError) {
-    if (cause.code === 'secrets_not_configured') {
-      return '服务端未配置 AEGIS_SECRET_KEY，暂时无法保存或清除私有仓库凭据；请联系管理员。'
-    }
-    if (cause.status === 400) {
-      return `${action}失败：凭据参数不合法（Token 需 1-4096 字节、用户名 ≤256 字节且不能含控制字符；仓库地址须为 https:// 或本机回环 http://，不支持 SSH 私钥）。`
-    }
-    if (cause.status === 403) {
-      return `${action}失败：只有项目维护者或全局管理员可以管理私有仓库凭据。`
-    }
-    if (cause.status === 404) {
-      return `${action}失败：项目不存在或对你不可见。`
-    }
-    if (cause.status === 503) {
-      return `${action}失败：服务依赖暂不可用，请稍后重试。`
-    }
-  }
-  return errorText(cause, `${action}私有仓库凭据失败，请稍后重试`)
-}
-
-/**
  * 项目编辑（真实接口）：复用 PATCH /projects/{id} 修改全部可写字段。
  * 归档项目是只读的——服务端会拒绝字段修改，这里同时禁用表单并说明原因。
  *
- * 页面同时承载「私有仓库凭据」区块（批次 H1）：元数据只读展示
- * （configured/kind/username/更新人/更新时间），token 永不显示；只有项目维护者
- * 或全局管理员可以保存/清除。token 输入用非受控 ref 读取，成功保存后立即清空
- * 输入框，不进入 React 状态、查询缓存或任何日志。
+ * 页面同时承载「私有仓库凭据」区块（批次 H1 + 增强批次 4）：元数据只读展示
+ * （configured/kind/username/更新人/更新时间），token 与 SSH 私钥/known_hosts
+ * 永不显示；只有项目维护者或全局管理员可以保存/清除。凭据类型可选
+ * HTTPS Token 或 SSH 私钥，字段随类型切换；token、私钥与 known_hosts 都从非受控
+ * 输入（FormData）读取到本次请求体，成功保存后立即清空，不进入 React 状态、查询
+ * 缓存或任何日志。
  */
 export function ProjectEditPage() {
   const { id = '' } = useParams<{ id: string }>()
@@ -271,7 +255,7 @@ function ProjectEditForm({
         </Field>
         <Field
           label="仓库地址 / 本地路径"
-          hint="https://（推荐）或 http:// 的 git 地址、git@ 地址，或部署机上的绝对路径；不得内联用户名/密码（私有仓库请用下方凭据保存）；选填。私有仓库凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；修改仓库地址会清除已保存的凭据，需要重新保存"
+          hint="https://（推荐）或 http:// 的 git 地址、ssh:// 或 git@ 的 SSH 地址，或部署机上的绝对路径；HTTP(S) 不得内联用户名/密码，SSH 只允许 git@ 登录名（不得含密码）。私有仓库凭据只允许与地址匹配的类型：HTTPS Token 用于 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1），SSH 私钥用于 ssh:// 或 git@host:path；修改仓库地址会清除已保存的凭据，需要重新保存"
           htmlFor="project-repo"
         >
           <Input
@@ -513,7 +497,20 @@ function StagesEditor({
   )
 }
 
-/** 私有仓库凭据区块：状态只读展示 + 维护者/管理员保存与清除。 */
+/** 默认凭据类型：已存凭据优先，其次按仓库地址推断，最后回退 HTTPS Token。 */
+function defaultRepoCredentialKind(repoUrl: string, stored?: RepoCredentialKind): RepoCredentialKind {
+  if (stored) return stored
+  if (repoURLSupportsSSHKey(repoUrl)) return 'ssh_key'
+  return 'https_token'
+}
+
+/**
+ * 私有仓库凭据区块：状态只读展示 + 维护者/管理员保存与清除。
+ *
+ * 增强批次 4 起支持两种类型（HTTPS Token / SSH 私钥），字段随类型切换。
+ * 非受控输入（FormData）只在提交时读取一次；保存成功后 reset 并重建表单，
+ * token、私钥与 known_hosts 永不进入 React 状态、查询缓存或日志。
+ */
 function RepoCredentialSection({
   project,
   metadata,
@@ -535,39 +532,57 @@ function RepoCredentialSection({
   const [confirming, setConfirming] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  // kind 不是秘密，可以进入 state；token/私钥/known_hosts 永远只从 FormData 读取。
+  const [kind, setKind] = useState<RepoCredentialKind>(() => defaultRepoCredentialKind(project.repoUrl, metadata?.kind))
 
   const configured = metadata?.configured === true
-  const supported = repoURLSupportsCredential(project.repoUrl)
+  const supported = repoURLSupportsCredentialKind(project.repoUrl, kind)
+  const mismatched = repoURLKindMismatch(project.repoUrl, kind)
   const editable = canEdit && !archived
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ['project-repo-credential', project.id] })
+
+  const changeKind = (next: RepoCredentialKind) => {
+    if (next === kind) return
+    setKind(next)
+    setError('')
+    setNotice('')
+    // 表单 key 随 kind 变化重建，未保存的私钥/known_hosts 立即从 DOM 移除。
+  }
 
   const save = async (e?: React.FormEvent<HTMLFormElement>) => {
     e?.preventDefault()
     if (busy || !editable || !supported) return
     const form = formRef.current
-    // token 与用户名都只从非受控输入读取到本次请求体：不进入 React 状态、
-    // 查询缓存或日志。token 成功保存后由 form.reset() 清空。
     const data = form ? new FormData(form) : null
-    const token = data ? String(data.get('token') ?? '') : ''
-    const username = data ? String(data.get('username') ?? '') : ''
+    const fieldValue = (name: string) => (data ? String(data.get(name) ?? '') : '')
+    // 读取到本次请求体即止：这些值不进入 React 状态、查询缓存或日志。
+    const values: RepoCredentialFormValues =
+      kind === 'https_token'
+        ? { kind, username: fieldValue('username'), token: fieldValue('token') }
+        : { kind, privateKey: fieldValue('privateKey'), knownHosts: fieldValue('knownHosts') }
     setError('')
     setNotice('')
-    if (token === '') {
-      setError('请输入 Token / 密码')
+    const invalid = repoCredentialFormError(project.repoUrl, values)
+    if (invalid) {
+      setError(invalid)
       return
     }
+    const input: RepoCredentialInput =
+      kind === 'https_token'
+        ? { kind: 'https_token', username: (values.username ?? '').trim() || undefined, token: values.token ?? '' }
+        : { kind: 'ssh_key', privateKey: values.privateKey ?? '', knownHosts: values.knownHosts ?? '' }
     setBusy(true)
     try {
-      await repoCredentialsAPI.set(project.id, {
-        kind: 'https_token',
-        username: username.trim() || undefined,
-        token,
-      })
-      // 立即清空输入框：保存后 token 不再出现在页面或浏览器状态中。
+      await repoCredentialsAPI.set(project.id, input)
+      // 立即清空输入框：保存后 token/私钥/known_hosts 不再出现在页面或浏览器状态中。
       formRef.current?.reset()
       await refresh()
-      setNotice('私有仓库凭据已保存；token 不会回显，之后的构建会以该凭据克隆绑定的仓库地址。')
+      setNotice(
+        kind === 'https_token'
+          ? '私有仓库凭据已保存；token 不会回显，之后的构建会以该凭据克隆绑定的仓库地址。'
+          : '私有仓库凭据已保存；私钥与 known_hosts 加密存储且永不回显，之后的构建会通过 GIT_SSH_COMMAND 使用该 deploy key（StrictHostKeyChecking=yes）。',
+      )
     } catch (cause) {
       setError(repoCredentialWriteError(cause, '保存'))
     } finally {
@@ -602,9 +617,12 @@ function RepoCredentialSection({
         私有仓库凭据
       </h2>
       <p className="text-label-sm text-outline mb-space-md">
-        本批只支持 HTTPS Token：可选用户名 + token/密码，构建时以 HTTP Basic 认证注入。token 使用 AES-256-GCM
-        加密存储且永不回显；凭据绑定当前仓库地址（仅 https:// 或本机回环 http://），修改仓库地址后会失效，需要重新保存。SSH
-        私钥不在本批范围。
+        支持两种类型：HTTPS Token（可选用户名 + token/密码，构建时以 HTTP Basic 注入）或 SSH
+        私钥（无口令 deploy key + known_hosts，构建时通过 GIT_SSH_COMMAND 注入）。token、私钥与
+        known_hosts 均使用 AES-256-GCM 加密存储且永不回显；凭据绑定当前仓库地址，修改仓库地址
+        后会失效并需要重新保存。仓库地址必须与凭据类型匹配：HTTPS Token 仅用于 https:// 或
+        本机回环 http://（localhost、127.0.0.0/8、::1），SSH 私钥仅用于 ssh:// 或
+        git@host:path。有口令保护的私钥不支持（构建 worker 无法交互输入口令）。
       </p>
       {loading && <p className="text-body-sm text-outline">正在加载凭据状态...</p>}
       {!loading && loadError != null && (
@@ -617,12 +635,14 @@ function RepoCredentialSection({
           {configured ? (
             <p role="status" className="text-body-sm text-on-surface">
               已配置：
-              <span className="font-medium">
-                {REPO_CREDENTIAL_KIND_TEXT[metadata?.kind ?? 'https_token']}
-              </span>
-              <span className="ml-space-sm">
-                用户名：{metadata?.username ? metadata.username : '未填写（构建时使用 x-access-token）'}
-              </span>
+              <span className="font-medium">{REPO_CREDENTIAL_KIND_TEXT[metadata?.kind ?? kind]}</span>
+              {metadata?.kind === 'ssh_key' ? (
+                <span className="ml-space-sm">私钥与 known_hosts 已加密保存，永不回显</span>
+              ) : (
+                <span className="ml-space-sm">
+                  用户名：{metadata?.username ? metadata.username : '未填写（构建时使用 x-access-token）'}
+                </span>
+              )}
               <span className="ml-space-sm text-outline">
                 {metadata?.updatedAt ? `更新于 ${fmtRel(metadata.updatedAt * 1000)}` : ''}
                 {metadata?.updatedByUsername ? ` · 操作人 ${metadata.updatedByUsername}` : ''}
@@ -631,15 +651,42 @@ function RepoCredentialSection({
           ) : (
             <p role="status" className="text-body-sm text-on-surface">
               未配置：公共仓库无需凭据；私有仓库可保存 HTTPS Token（GitHub PAT / GitLab token /
-              私有 registry 密码）。当前仓库地址：{project.repoUrl || '（空）'}
+              私有 registry 密码）或 SSH 私钥（无口令 deploy key + known_hosts）。当前仓库地址：
+              {project.repoUrl || '（空）'}
             </p>
+          )}
+
+          {editable && (
+            <div className="mt-space-lg">
+              <Field
+                label="凭据类型"
+                hint="选择与仓库地址匹配的类型。切换类型会清空未保存的输入；已保存的凭据在重新保存前保持不变。"
+                htmlFor="repo-credential-kind"
+              >
+                <Select
+                  id="repo-credential-kind"
+                  value={kind}
+                  onChange={(event) => changeKind(event.target.value as RepoCredentialKind)}
+                  disabled={busy}
+                >
+                  <option value="https_token">HTTPS Token</option>
+                  <option value="ssh_key">SSH 私钥（Deploy Key）</option>
+                </Select>
+              </Field>
+            </div>
           )}
 
           {!supported && (
             <p role="status" className="mt-space-sm text-body-sm text-on-surface-variant bg-surface-container-low rounded px-space-lg py-space-md">
-              {repoURLIsNonLoopbackHTTP(project.repoUrl)
-                ? '当前仓库地址是明文 http://：凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1），因此已禁用保存。请先把仓库地址改为 https:// 再保存凭据。'
-                : '当前仓库地址不支持凭据：凭据只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；file:///、git@ 与本地路径请保持无凭据克隆。'}
+              {mismatched
+                ? kind === 'ssh_key'
+                  ? '当前仓库地址是 http(s)://，与所选 SSH 私钥类型不匹配：请先把仓库地址改为 ssh:// 或 git@host:path 再保存，或切换为 HTTPS Token。'
+                  : '当前仓库地址是 SSH 形式，与所选 HTTPS Token 类型不匹配：请先把仓库地址改为 https://（或本机回环 http://）再保存，或切换为 SSH 私钥。'
+                : kind === 'https_token' && repoURLIsNonLoopbackHTTP(project.repoUrl)
+                  ? '当前仓库地址是明文 http://：Token 只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1），因此已禁用保存。请先把仓库地址改为 https:// 再保存凭据。'
+                  : kind === 'ssh_key'
+                    ? '当前仓库地址不支持 SSH 私钥凭据：仅支持 ssh:// 或 git@host:path；http(s) 请改用 HTTPS Token，file:/// 与本地路径请保持无凭据克隆。'
+                    : '当前仓库地址不支持凭据：HTTPS Token 只允许 https:// 或本机回环 http://（localhost、127.0.0.0/8、::1）；SSH 地址请切换为 SSH 私钥类型。'}
             </p>
           )}
           {archived && (
@@ -656,47 +703,86 @@ function RepoCredentialSection({
           {editable && (
             <>
               {supported && (
-                // updatedAt 作为 key：元数据刷新后重建表单，非受控用户名以最新值为准，
-                // token 输入始终从空开始（永不回填）。
+                // key 含 kind 与 updatedAt：切换类型或元数据刷新后重建表单，非受控
+                // 输入以最新值为准，token/私钥/known_hosts 始终从空开始（永不回填）。
                 <form
                   ref={formRef}
-                  key={metadata?.updatedAt ?? 0}
+                  key={`${kind}-${metadata?.updatedAt ?? 0}`}
                   onSubmit={save}
                   className="mt-space-lg space-y-space-lg"
                   aria-busy={busy}
                 >
-                  <Field
-                    label="用户名（可选）"
-                    hint="GitHub/GitLab 匿名 token 认证可留空（构建时使用 x-access-token）；最多 256 字节"
-                    htmlFor="repo-credential-username"
-                  >
-                    <Input
-                      id="repo-credential-username"
-                      name="username"
-                      defaultValue={metadata?.username ?? ''}
-                      autoComplete="off"
-                      disabled={busy}
-                      placeholder="deploy-bot"
-                    />
-                  </Field>
-                  <Field
-                    label="Token / 密码"
-                    hint={
-                      configured
-                        ? '输入新 token 以替换现有凭据；保存后不再显示，且无法再次查看'
-                        : '1-4096 字节，例如 GitHub PAT (ghp_/github_pat_) 或 GitLab token (glpat-)'
-                    }
-                    htmlFor="repo-credential-token"
-                  >
-                    <Input
-                      id="repo-credential-token"
-                      name="token"
-                      type="password"
-                      autoComplete="off"
-                      disabled={busy}
-                      placeholder={configured ? '输入新 Token 以替换' : '粘贴 Token'}
-                    />
-                  </Field>
+                  {kind === 'https_token' ? (
+                    <>
+                      <Field
+                        label="用户名（可选）"
+                        hint="GitHub/GitLab 匿名 token 认证可留空（构建时使用 x-access-token）；最多 256 字节"
+                        htmlFor="repo-credential-username"
+                      >
+                        <Input
+                          id="repo-credential-username"
+                          name="username"
+                          defaultValue={metadata?.username ?? ''}
+                          autoComplete="off"
+                          disabled={busy}
+                          placeholder="deploy-bot"
+                        />
+                      </Field>
+                      <Field
+                        label="Token / 密码"
+                        hint={
+                          configured
+                            ? '输入新 token 以替换现有凭据；保存后不再显示，且无法再次查看'
+                            : '1-4096 字节，例如 GitHub PAT (ghp_/github_pat_) 或 GitLab token (glpat-)'
+                        }
+                        htmlFor="repo-credential-token"
+                      >
+                        <Input
+                          id="repo-credential-token"
+                          name="token"
+                          type="password"
+                          autoComplete="off"
+                          disabled={busy}
+                          placeholder={configured ? '输入新 Token 以替换' : '粘贴 Token'}
+                        />
+                      </Field>
+                    </>
+                  ) : (
+                    <>
+                      <Field
+                        label="SSH 私钥"
+                        hint={'无口令的 OpenSSH 或 PEM 私钥（deploy key）全文，含 BEGIN/END 行；最多 32768 字节。有口令保护的私钥会被拒绝，请用 ssh-keygen -N "" 生成专用 deploy key。'}
+                        htmlFor="repo-credential-private-key"
+                      >
+                        <Textarea
+                          id="repo-credential-private-key"
+                          name="privateKey"
+                          mono
+                          rows={8}
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={busy}
+                          placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n...'}
+                        />
+                      </Field>
+                      <Field
+                        label="known_hosts"
+                        hint="用于固定 SSH 服务器主机密钥（known_hosts 格式，至少一行；可用 ssh-keyscan -H <host> 生成）；最多 32768 字节。仅本次构建 clone 使用，永不回显。"
+                        htmlFor="repo-credential-known-hosts"
+                      >
+                        <Textarea
+                          id="repo-credential-known-hosts"
+                          name="knownHosts"
+                          mono
+                          rows={4}
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={busy}
+                          placeholder="github.com ssh-ed25519 AAAA..."
+                        />
+                      </Field>
+                    </>
+                  )}
                   <div className="flex gap-space-md">
                     <Button type="submit" disabled={busy}>
                       {busy ? '保存中...' : '保存凭据'}
@@ -734,7 +820,7 @@ function RepoCredentialSection({
         onConfirm={clear}
         onCancel={() => setConfirming(false)}
       >
-        清除后构建会以未认证方式克隆该仓库，私有仓库将克隆失败。此操作会写入项目审计，已保存的 token 无法找回。
+        清除后构建会以未认证方式克隆该仓库，私有仓库将克隆失败。此操作会写入项目审计，已保存的 token / SSH 私钥无法找回。
       </ConfirmDialog>
     </section>
   )

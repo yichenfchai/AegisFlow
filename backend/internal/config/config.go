@@ -49,10 +49,23 @@ type Config struct {
 	// command; BuildAllowLocalRepo permits file:/// and absolute local paths.
 	BuildClone          bool
 	BuildAllowLocalRepo bool
-	// ArtifactDir is the build-artifact storage root (AEGIS_ARTIFACT_DIR). It is
-	// validated and created at startup; empty (the default) disables artifact
-	// collection and download entirely, so an upgrade changes no behavior.
+	// ArtifactDir is the local build-artifact storage root (AEGIS_ARTIFACT_DIR).
+	// In local mode (the default) it is validated, created and probed at startup;
+	// empty disables artifact collection and download entirely, so an upgrade
+	// changes no behavior. In s3 mode no local directory is needed and the
+	// variable is rejected instead of being silently ignored (the directory is
+	// only used by the local backend).
 	ArtifactDir string
+	// ArtifactStorage selects the build-artifact backend
+	// (AEGIS_ARTIFACT_STORAGE): "local" (the default) stores files under
+	// ArtifactDir, "s3" stores objects in an S3-compatible bucket. An unknown
+	// value fails startup.
+	ArtifactStorage string
+	// ArtifactS3 is the validated S3-compatible backend configuration
+	// (AEGIS_ARTIFACT_S3_*). It is only populated when ArtifactStorage is "s3". The
+	// access key and secret key are read from the environment, live only in memory
+	// and are never logged or echoed in an error.
+	ArtifactS3 ArtifactS3
 	// ArtifactMaxBytes caps the total bytes collected from one build (default
 	// 512 MiB, 1 MiB-10 GiB).
 	ArtifactMaxBytes int64
@@ -173,6 +186,14 @@ type Config struct {
 	// slug is still missing, so a misconfigured deployment never starts with an
 	// unreachable default tenant.
 	DefaultTenantSlug string
+	// TenantBaseDomain is the optional DNS base domain for tenant subdomain
+	// routing (AEGIS_TENANT_BASE_DOMAIN, for example example.com). Empty (the
+	// default) keeps subdomain routing disabled: the public configuration probe
+	// reports null and the browser never prefills a workspace from the host
+	// name. A configured value is normalized to lowercase and validated as a
+	// plain DNS domain (no scheme, port or path, at most 253 bytes). The value
+	// is public by design: it is returned by GET /api/v1/public-config.
+	TenantBaseDomain string
 	// SAML is the optional SAML 2.0 service-provider configuration (enhancement
 	// batch 8). The zero value disables the feature completely: no /saml/*
 	// route is registered and the login page keeps its previous behavior.
@@ -364,6 +385,47 @@ type OutboundTLS struct {
 	ClientConfig *tls.Config
 }
 
+// Artifact storage backends (AEGIS_ARTIFACT_STORAGE). Local is the default and
+// preserves the pre-S3 behavior; S3 selects an S3-compatible object store.
+const (
+	ArtifactStorageLocal = "local"
+	ArtifactStorageS3    = "s3"
+)
+
+// ArtifactS3 is the S3-compatible build-artifact backend configuration. The zero
+// value means "not configured": local storage is the default and the fields are
+// only populated when AEGIS_ARTIFACT_STORAGE=s3. Endpoint must be an http(s) URL
+// without userinfo, query or fragment; Bucket follows the S3 naming rules and is
+// 3-63 characters; AccessKey/SecretKey are a required static pair (the ambient
+// AWS credential chain is deliberately not consulted: a forgotten variable must
+// fail startup instead of silently uploading with an instance role). Region
+// defaults to us-east-1. PathStyle defaults to true because S3-compatible stores
+// (MinIO, Ceph RGW, ...) usually need path-style addressing; AWS S3 may set it to
+// false for virtual-hosted style. Prefix is an optional object-key prefix
+// without traversal, a leading slash or empty segments. InsecureSkipVerify
+// disables TLS certificate verification for the endpoint and exists only as a
+// testing/self-signed-internal fallback; cmd/server warns at startup when it is
+// on.
+type ArtifactS3 struct {
+	Endpoint           string
+	Bucket             string
+	AccessKey          string
+	SecretKey          string
+	Region             string
+	PathStyle          bool
+	Prefix             string
+	InsecureSkipVerify bool
+}
+
+// ArtifactsEnabled reports whether build-artifact collection and download are
+// configured. Local storage needs AEGIS_ARTIFACT_DIR (its master switch); S3
+// storage is enabled by its validated configuration and needs no local
+// directory, so a deployment that only sets the S3 variables still enables the
+// feature.
+func (c Config) ArtifactsEnabled() bool {
+	return c.ArtifactStorage == ArtifactStorageS3 || c.ArtifactDir != ""
+}
+
 // BuildSandbox is how build commands are executed. It mirrors the options in
 // the build execution design (maintained locally, not committed): "none" runs
 // commands as the service account, "user" a dedicated OS account and
@@ -431,6 +493,13 @@ func Load() (Config, error) {
 	c.DefaultTenantSlug = env("AEGIS_DEFAULT_TENANT_SLUG", tenants.DefaultSlug)
 	if !tenants.ValidSlug(c.DefaultTenantSlug) {
 		return c, errors.New("AEGIS_DEFAULT_TENANT_SLUG must be 1-32 lowercase ASCII letters, digits and inner hyphens, and must not start or end with a hyphen")
+	}
+	// Tenant subdomain routing is opt-in through the public base domain. It is
+	// not a secret (it is distributed to browsers through /api/v1/public-config),
+	// but an unusable value must fail startup instead of silently leaving every
+	// tenant host unresolved.
+	if loadErr := loadTenantBaseDomain(&c); loadErr != nil {
+		return c, loadErr
 	}
 	if _, _, err := net.SplitHostPort(c.Address); err != nil {
 		return c, fmt.Errorf("AEGIS_HTTP_ADDR: %w", err)
@@ -872,6 +941,65 @@ func duration(key, fallback string) (time.Duration, error) {
 	return d, nil
 }
 
+// maxTenantBaseDomainLength is the DNS name length limit (RFC 1035).
+const maxTenantBaseDomainLength = 253
+
+// loadTenantBaseDomain parses the optional tenant subdomain base domain. An
+// unset or empty value disables subdomain routing (the public probe reports
+// null); a configured value is trimmed, lowercased and validated so a typo
+// fails startup instead of silently leaving every tenant host unresolved. The
+// normalized value is public by design (GET /api/v1/public-config), so no
+// deployment-specific secret may be encoded in it.
+func loadTenantBaseDomain(c *Config) error {
+	raw := strings.TrimSpace(os.Getenv("AEGIS_TENANT_BASE_DOMAIN"))
+	if raw == "" {
+		c.TenantBaseDomain = ""
+		return nil
+	}
+	domain, err := normalizeTenantBaseDomain(raw)
+	if err != nil {
+		return err
+	}
+	c.TenantBaseDomain = domain
+	return nil
+}
+
+// normalizeTenantBaseDomain lowercases and validates one candidate base domain.
+// A plain DNS domain has at least two labels; each label is 1-63 lowercase
+// ASCII letters, digits and inner hyphens. Schemes, ports, paths, IP addresses
+// and trailing dots are rejected because the browser resolves tenants by the
+// exact ".{baseDomain}" host suffix.
+func normalizeTenantBaseDomain(raw string) (string, error) {
+	invalid := errors.New("AEGIS_TENANT_BASE_DOMAIN must be a plain DNS domain of at most 253 bytes without scheme, port or path, for example example.com")
+	domain := strings.ToLower(strings.TrimSpace(raw))
+	if domain == "" || len(domain) > maxTenantBaseDomainLength || net.ParseIP(domain) != nil {
+		return "", invalid
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return "", invalid
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", invalid
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
+				continue
+			}
+			return "", invalid
+		}
+	}
+	// A DNS top-level label is never all digits; rejecting that shape keeps
+	// numeric candidates (including IP addresses) out even when net.ParseIP
+	// would not recognize them (for example 999.1.2.3).
+	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return "", invalid
+	}
+	return domain, nil
+}
+
 // isLoopbackHost reports whether host is a literal loopback address or the
 // localhost name. It is deliberately conservative: only an explicit loopback
 // receiver may use plain HTTP for webhook delivery.
@@ -911,25 +1039,57 @@ func parseBytes(key, fallback string) (int64, error) {
 	return n * multiplier, nil
 }
 
-// loadArtifacts parses the optional build-artifact storage settings. The root
-// is the master switch: unset disables collection and download. When it is set
-// the directory is created (0700) and probed for writability now, so a bad
-// mount fails startup with a generic message that never echoes the path (a host
-// path may contain deployment-specific detail). The per-build limits are
-// validated even while the feature is disabled so a later enable cannot start
-// with a silently ignored value.
+// loadArtifacts parses the optional build-artifact storage settings. The backend
+// is selected by AEGIS_ARTIFACT_STORAGE (local by default, s3 opt-in):
+//
+//   - local mode keeps the pre-S3 behavior exactly: AEGIS_ARTIFACT_DIR is the
+//     master switch, an unset directory disables collection and download, and a
+//     configured directory is created (0700) and probed for writability now, so
+//     a bad mount fails startup with a generic message that never echoes the
+//     path (a host path may contain deployment-specific detail);
+//   - s3 mode needs no local directory (the directory is only used by the local
+//     backend) and requires a valid endpoint, bucket and static credential pair;
+//     an AEGIS_ARTIFACT_DIR set in this mode fails closed instead of being
+//     silently ignored, so switching backends cannot leave writes on a local
+//     disk;
+//   - S3 variables without AEGIS_ARTIFACT_STORAGE=s3 also fail closed, so a typo
+//     in the mode cannot silently keep storing files locally.
+//
+// The per-build limits are validated in both modes (even while the feature is
+// disabled) so a later enable cannot start with a silently ignored value.
 func loadArtifacts(c *Config) error {
-	root := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR"))
-	if root == "" {
+	mode, err := artifactStorageMode()
+	if err != nil {
+		return err
+	}
+	c.ArtifactStorage = mode
+	if mode == ArtifactStorageS3 {
+		if strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR")) != "" {
+			return errors.New("AEGIS_ARTIFACT_DIR only applies to AEGIS_ARTIFACT_STORAGE=local; the s3 backend needs no local directory")
+		}
+		s3Config, s3Err := loadArtifactS3()
+		if s3Err != nil {
+			return s3Err
+		}
 		c.ArtifactDir = ""
+		c.ArtifactS3 = s3Config
 	} else {
-		if len(root) > 4096 || !utf8.ValidString(root) || strings.IndexFunc(root, unicode.IsControl) >= 0 {
-			return errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+		if err = rejectArtifactS3Variables(); err != nil {
+			return err
 		}
-		if err := ensureStorageDir(root); err != nil {
-			return errors.New("AEGIS_ARTIFACT_DIR must name a directory the service can create and write")
+		root := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR"))
+		if root == "" {
+			c.ArtifactDir = ""
+		} else {
+			if len(root) > 4096 || !utf8.ValidString(root) || strings.IndexFunc(root, unicode.IsControl) >= 0 {
+				return errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+			}
+			if err = ensureStorageDir(root); err != nil {
+				return errors.New("AEGIS_ARTIFACT_DIR must name a directory the service can create and write")
+			}
+			c.ArtifactDir = root
 		}
-		c.ArtifactDir = root
+		c.ArtifactS3 = ArtifactS3{}
 	}
 	maxBytes, err := parseBytes("AEGIS_ARTIFACT_MAX_BYTES", "512m")
 	if err != nil {
@@ -944,6 +1104,236 @@ func loadArtifacts(c *Config) error {
 		return err
 	}
 	return nil
+}
+
+// artifactStorageMode parses AEGIS_ARTIFACT_STORAGE: unset means local (the
+// pre-S3 behavior), and only the two documented values are accepted so a typo
+// cannot silently fall back to the previous backend.
+func artifactStorageMode() (string, error) {
+	switch mode := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_STORAGE")); mode {
+	case "":
+		return ArtifactStorageLocal, nil
+	case ArtifactStorageLocal, ArtifactStorageS3:
+		return mode, nil
+	default:
+		return "", errors.New("AEGIS_ARTIFACT_STORAGE must be local or s3")
+	}
+}
+
+// artifactS3VariableKeys lists every S3 backend variable. They are only read in
+// s3 mode; setting one in local mode is a configuration mistake that fails
+// startup instead of being silently ignored (the same fail-closed rule OIDC and
+// LDAP use for their optional variables).
+var artifactS3VariableKeys = []string{
+	"AEGIS_ARTIFACT_S3_ENDPOINT",
+	"AEGIS_ARTIFACT_S3_BUCKET",
+	"AEGIS_ARTIFACT_S3_ACCESS_KEY",
+	"AEGIS_ARTIFACT_S3_SECRET_KEY",
+	"AEGIS_ARTIFACT_S3_REGION",
+	"AEGIS_ARTIFACT_S3_PATH_STYLE",
+	"AEGIS_ARTIFACT_S3_PREFIX",
+	"AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY",
+}
+
+// rejectArtifactS3Variables fails when an S3 variable is set while the local
+// backend is selected. The error names the variable but never echoes its value
+// (the credential variables may hold secrets).
+func rejectArtifactS3Variables() error {
+	for _, key := range artifactS3VariableKeys {
+		if os.Getenv(key) != "" {
+			return fmt.Errorf("%s requires AEGIS_ARTIFACT_STORAGE=s3; the local artifact backend is selected", key)
+		}
+	}
+	return nil
+}
+
+// loadArtifactS3 parses and validates the S3-compatible backend configuration.
+// Every error names the variable and never echoes a configured value: the
+// access key and secret key are credential material, and even the endpoint or
+// prefix are configuration detail the operator already knows.
+func loadArtifactS3() (ArtifactS3, error) {
+	var s3Config ArtifactS3
+	endpoint, err := validateS3ArtifactEndpoint(strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_S3_ENDPOINT")))
+	if err != nil {
+		return s3Config, err
+	}
+	s3Config.Endpoint = endpoint
+	bucket := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_S3_BUCKET"))
+	if !validS3BucketName(bucket) {
+		return s3Config, errors.New("AEGIS_ARTIFACT_S3_BUCKET must be a valid S3 bucket name of 3-63 lowercase letters, digits, dots and hyphens; it must begin and end with a letter or digit, must not contain two adjacent dots, an IP-address form or a reserved prefix/suffix")
+	}
+	s3Config.Bucket = bucket
+	accessKey := os.Getenv("AEGIS_ARTIFACT_S3_ACCESS_KEY")
+	if !validS3Credential(accessKey) {
+		return s3Config, errors.New("AEGIS_ARTIFACT_S3_ACCESS_KEY is required when AEGIS_ARTIFACT_STORAGE=s3 and must be a single line of at most 512 bytes")
+	}
+	secretKey := os.Getenv("AEGIS_ARTIFACT_S3_SECRET_KEY")
+	if !validS3Credential(secretKey) {
+		return s3Config, errors.New("AEGIS_ARTIFACT_S3_SECRET_KEY is required when AEGIS_ARTIFACT_STORAGE=s3 and must be a single line of at most 512 bytes")
+	}
+	s3Config.AccessKey = accessKey
+	s3Config.SecretKey = secretKey
+	region := strings.TrimSpace(env("AEGIS_ARTIFACT_S3_REGION", "us-east-1"))
+	if !validS3Region(region) {
+		return s3Config, errors.New("AEGIS_ARTIFACT_S3_REGION must be 1-64 lowercase letters, digits or hyphens")
+	}
+	s3Config.Region = region
+	pathStyle, err := parseBool("AEGIS_ARTIFACT_S3_PATH_STYLE", true)
+	if err != nil {
+		return s3Config, err
+	}
+	s3Config.PathStyle = pathStyle
+	prefix, err := normalizeS3ArtifactPrefix(strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_S3_PREFIX")))
+	if err != nil {
+		return s3Config, err
+	}
+	s3Config.Prefix = prefix
+	s3Config.InsecureSkipVerify, err = parseBool("AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", false)
+	if err != nil {
+		return s3Config, err
+	}
+	return s3Config, nil
+}
+
+// validateS3ArtifactEndpoint accepts an absolute http(s) URL without userinfo,
+// query or fragment. Plain HTTP is allowed (an internal MinIO/Ceph endpoint is a
+// normal deployment) but the credentials and artifact bytes then travel
+// unencrypted, which the deployment documentation warns about. The trailing
+// slash is normalized away so the SDK never builds a double-slash path.
+func validateS3ArtifactEndpoint(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("AEGIS_ARTIFACT_S3_ENDPOINT is required when AEGIS_ARTIFACT_STORAGE=s3")
+	}
+	if len(raw) > 2048 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 || strings.ContainsAny(raw, " \t") {
+		return "", errors.New("AEGIS_ARTIFACT_S3_ENDPOINT must be a single-line absolute URL of at most 2048 bytes")
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+		return "", errors.New("AEGIS_ARTIFACT_S3_ENDPOINT must be an absolute http(s) URL without userinfo, query or fragment")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", errors.New("AEGIS_ARTIFACT_S3_ENDPOINT must be an http(s) URL")
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+// validS3BucketName enforces the AWS general-purpose bucket naming rules that
+// matter for a pre-created bucket: 3-63 bytes, lowercase letters/digits/dots/
+// hyphens, an alphanumeric first and last character, no two adjacent dots, no
+// IPv4-address form and none of the reserved prefixes/suffixes AWS refuses.
+func validS3BucketName(name string) bool {
+	if len(name) < 3 || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '-', ch == '.':
+		default:
+			return false
+		}
+	}
+	if !isASCIIAlnum(name[0]) || !isASCIIAlnum(name[len(name)-1]) {
+		return false
+	}
+	if strings.Contains(name, "..") {
+		return false
+	}
+	if isIPv4Address(name) {
+		return false
+	}
+	for _, reserved := range []string{"xn--", "sthree-", "amzn-s3-demo-"} {
+		if strings.HasPrefix(name, reserved) {
+			return false
+		}
+	}
+	for _, reserved := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"} {
+		if strings.HasSuffix(name, reserved) {
+			return false
+		}
+	}
+	return true
+}
+
+// isASCIIAlnum reports whether b is an ASCII letter or digit.
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// isIPv4Address reports whether name is four dot-separated decimal octets (the
+// shape AWS refuses as a bucket name).
+func isIPv4Address(name string) bool {
+	parts := strings.Split(name, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > 3 {
+			return false
+		}
+		value := 0
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+			value = value*10 + int(part[i]-'0')
+		}
+		if value > 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// validS3Credential accepts a non-empty single-line credential of at most 512
+// bytes. The value is never echoed by any error.
+func validS3Credential(value string) bool {
+	return len(value) >= 1 && len(value) <= 512 && utf8.ValidString(value) && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+// validS3Region accepts the AWS region shape (lowercase letters, digits and
+// hyphens, at most 64 bytes).
+func validS3Region(region string) bool {
+	if len(region) < 1 || len(region) > 64 {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		ch := region[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// normalizeS3ArtifactPrefix validates the optional object-key prefix: no
+// control characters, no backslash, no leading/trailing or doubled separators,
+// no "." or ".." segment (an object prefix must never look like a path escape)
+// and at most 256 bytes. The returned value has no leading or trailing slash.
+func normalizeS3ArtifactPrefix(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if len(raw) > 256 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", errors.New("AEGIS_ARTIFACT_S3_PREFIX must be at most 256 UTF-8 bytes without control characters")
+	}
+	if strings.Contains(raw, "\\") {
+		return "", errors.New("AEGIS_ARTIFACT_S3_PREFIX must use / as the object key separator")
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "", errors.New("AEGIS_ARTIFACT_S3_PREFIX must be a relative object key prefix")
+	}
+	trimmed := strings.TrimRight(raw, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+	for _, segment := range strings.Split(trimmed, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", errors.New("AEGIS_ARTIFACT_S3_PREFIX must not contain empty, . or .. path segments")
+		}
+	}
+	return trimmed, nil
 }
 
 // MaxArtifactRetentionDays is the documented upper bound of
@@ -974,30 +1364,79 @@ func loadArtifactRetention(c *Config) error {
 	return nil
 }
 
-// ArtifactStorage returns the artifact storage root and retention window for
+// ArtifactStorageConfig is the validated build-artifact storage configuration a
+// maintenance command needs (cmd/artifact-gc): the selected backend, its
+// settings and the retention window. TLS carries the deployment-wide outbound
+// TLS configuration the S3 client must use (only meaningful for an https
+// endpoint with a private CA); local storage leaves it zero.
+type ArtifactStorageConfig struct {
+	// Mode is ArtifactStorageLocal or ArtifactStorageS3.
+	Mode string
+	// LocalDir is the existing local storage root; only set in local mode.
+	LocalDir string
+	// S3 is the validated S3-compatible configuration; only set in s3 mode.
+	S3 ArtifactS3
+	// RetentionDays is the configured artifact retention window (0 = forever).
+	RetentionDays int
+	// TLS is the outbound TLS configuration for the S3 client (AEGIS_TLS_*).
+	TLS OutboundTLS
+}
+
+// ArtifactStorage returns the artifact storage backend and retention window for
 // maintenance commands (cmd/artifact-gc). It validates the same variables as
-// Load without requiring the server's unrelated secrets (JWT, Redis, ...), so
-// the GC command runs with exactly AEGIS_DATABASE_URL, AEGIS_ARTIFACT_DIR and
-// AEGIS_ARTIFACT_RETENTION_DAYS. The root must already exist and be a
-// directory: a GC pass with the storage mount missing must not treat every
-// stored file as already gone and delete the rows that point at it.
-func ArtifactStorage() (root string, retentionDays int, err error) {
+// Load without requiring the server's unrelated secrets (JWT, Redis, ...). The
+// local root must already exist and be a directory: a GC pass with the storage
+// mount missing must not treat every stored file as already gone and delete the
+// rows that point at it. The s3 backend needs the same validated endpoint,
+// bucket and credentials as the server, plus the shared outbound TLS
+// configuration for a private CA.
+func ArtifactStorage() (ArtifactStorageConfig, error) {
+	var storage ArtifactStorageConfig
+	mode, err := artifactStorageMode()
+	if err != nil {
+		return storage, err
+	}
+	storage.Mode = mode
+	days, err := artifactRetentionDays()
+	if err != nil {
+		return storage, err
+	}
+	storage.RetentionDays = days
+	if mode == ArtifactStorageS3 {
+		if strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR")) != "" {
+			return storage, errors.New("AEGIS_ARTIFACT_DIR only applies to AEGIS_ARTIFACT_STORAGE=local; the s3 backend needs no local directory")
+		}
+		s3Config, s3Err := loadArtifactS3()
+		if s3Err != nil {
+			return storage, s3Err
+		}
+		storage.S3 = s3Config
+		// The maintenance command does not load the whole server configuration;
+		// it still needs the shared AEGIS_TLS_* client settings to reach an https
+		// endpoint whose certificate is signed by a private CA.
+		var tlsConfig Config
+		if err = loadTLS(&tlsConfig); err != nil {
+			return storage, err
+		}
+		storage.TLS = tlsConfig.TLS
+		return storage, nil
+	}
+	if err = rejectArtifactS3Variables(); err != nil {
+		return storage, err
+	}
 	raw := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR"))
 	if raw == "" {
-		return "", 0, errors.New("AEGIS_ARTIFACT_DIR is required for artifact maintenance")
+		return storage, errors.New("AEGIS_ARTIFACT_DIR is required for artifact maintenance when AEGIS_ARTIFACT_STORAGE=local")
 	}
 	if len(raw) > 4096 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
-		return "", 0, errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+		return storage, errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
 	}
 	info, statErr := os.Stat(raw)
 	if statErr != nil || !info.IsDir() {
-		return "", 0, errors.New("AEGIS_ARTIFACT_DIR must name an existing directory")
+		return storage, errors.New("AEGIS_ARTIFACT_DIR must name an existing directory")
 	}
-	days, err := artifactRetentionDays()
-	if err != nil {
-		return "", 0, err
-	}
-	return raw, days, nil
+	storage.LocalDir = raw
+	return storage, nil
 }
 
 // DefaultArtifactDownloadTTL is the documented default lifetime of a signed

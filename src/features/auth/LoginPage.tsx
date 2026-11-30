@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { Icon } from '@/components/ui/Icon'
 import { Button } from '@/components/ui/DataTable'
@@ -7,6 +7,12 @@ import { errorMessage, useSession } from '@/stores/session'
 import { loadPublicConfig } from '@/stores/publicConfig'
 import { SessionGate } from './SessionGate'
 import { TENANT_REQUIRED_TEXT, runLoginAttempt, tenantSlugFromSearch } from './loginAttempt'
+import {
+  SUBDOMAIN_TENANT_NOTICE,
+  SWITCH_WORKSPACE_NOTICE,
+  isWorkspaceSwitchSearch,
+  loginPrefill,
+} from './loginEntry'
 import { safeReturnTo } from './returnTo'
 import { loadOIDCConfig, ssoButtonLabel, ssoErrorMessage, ssoStartURL } from './sso'
 import { SAML_LOGIN_LABEL, samlErrorMessage, samlLoginURL } from './saml'
@@ -31,11 +37,19 @@ function LoginForm() {
   const [password, setPassword] = useState('')
   const [remember, setRemember] = useState(true)
   const [showPwd, setShowPwd] = useState(false)
-  // 工作空间标识（阶段 F3）：默认收起，单工作空间登录保持原样；?tenant=<slug>
-  // 可预填并展开，tenant_required 时也会自动展开并保留已填邮箱/密码。
-  const [tenantSlug, setTenantSlug] = useState(() => tenantSlugFromSearch(location.search))
-  const [tenantOpen, setTenantOpen] = useState(() => tenantSlugFromSearch(location.search) !== '')
+  // 工作空间标识（阶段 F3 + 增强批次 7）：
+  // - 默认收起，单工作空间登录保持原样；
+  // - ?tenant=<slug> 预填并展开（可编辑；也是「切换工作空间」跳转的目标参数）；
+  // - 子域 <slug>.<tenantBaseDomain> 预填并只读（提示当前工作空间，避免跨租户误导）；
+  // - tenant_required 时也会自动展开并保留已填邮箱/密码。
+  const initialTenantSlug = tenantSlugFromSearch(location.search)
+  const [tenantSlug, setTenantSlug] = useState(initialTenantSlug)
+  const [tenantOpen, setTenantOpen] = useState(initialTenantSlug !== '')
+  const [tenantLocked, setTenantLocked] = useState(false)
+  const [switching, setSwitching] = useState(() => isWorkspaceSwitchSearch(location.search))
   const [tenantSlugRequired, setTenantSlugRequired] = useState(false)
+  // 用户手动改过工作空间标识后，异步到达的 public-config 不得再覆盖它。
+  const tenantEditedRef = useRef(false)
   // SSO callback failures arrive as ?sso_error=<固定错误码>（OIDC）或
   // ?saml_error=<固定错误码>（SAML）；初始 error 直接取映射，随后把该参数从
   // 地址栏清掉，避免刷新重复提示或把错误码留在历史记录里。
@@ -58,6 +72,7 @@ function LoginForm() {
   const [ldapPassword, setLDAPPassword] = useState('')
   const [ldapTenantSlug, setLDAPTenantSlug] = useState('')
   const [ldapTenantOpen, setLDAPTenantOpen] = useState(false)
+  const [ldapTenantLocked, setLDAPTenantLocked] = useState(false)
   const [ldapTenantRequired, setLDAPTenantRequired] = useState(false)
   const ldapLabel = ldapButtonLabel(ldap)
   const ldapIsEnabled = ldapEnabled(ldap)
@@ -84,17 +99,37 @@ function LoginForm() {
     }
   }, [])
 
-  // SAML 探针与 OIDC 探针并行：未配置或探针失败都归一为未启用，不显示入口、
-  // 不报错。探针不携带会话，且 store 在同一页面生命周期内只请求一次。
+  // 公共配置探针（增强批次 7/8，启动时未登录也可）：一次请求同时驱动子域预填
+  // 与 SAML 入口。失败降级为「无预填 + 未启用 SAML」且不阻塞任何登录方式。
+  // ?tenant=<slug> 优先（切换工作空间的目标地址）；只有它缺失且 hostname 是
+  // <slug>.<tenantBaseDomain> 时才用子域；子域来源的工作空间输入框只读，避免
+  // 用户误以为可以跨工作空间登录。
   useEffect(() => {
     let active = true
     void loadPublicConfig().then((config) => {
-      if (active) setSAMLEnabled(config.samlEnabled)
+      if (!active) return
+      setSAMLEnabled(config.samlEnabled)
+      const next = loginPrefill({
+        search: location.search,
+        hostname: window.location.hostname,
+        tenantBaseDomain: config.tenantBaseDomain,
+      })
+      setSwitching(next.switching)
+      // 用户已经手动输入/校验失败展开后，异步到达的配置不得覆盖用户的输入。
+      if (tenantEditedRef.current) return
+      setTenantSlug(next.tenantSlug)
+      setTenantLocked(next.tenantLocked)
+      setTenantOpen(next.tenantSlug !== '')
+      if (next.tenantSlug !== '') {
+        setLDAPTenantSlug(next.tenantSlug)
+        setLDAPTenantLocked(next.tenantLocked)
+        setLDAPTenantOpen(true)
+      }
     })
     return () => {
       active = false
     }
-  }, [])
+  }, [location.search])
 
   useEffect(() => {
     const params = new URLSearchParams(location.search)
@@ -141,7 +176,9 @@ function LoginForm() {
       }
       if (outcome.kind === 'tenant_required') {
         // 歧义登录：保留邮箱/密码，展开工作空间标识并提示，用户补填后重试。
+        // 子域来源的只读标识不能解决歧义（歧义只在未带 slug 时出现），解锁输入。
         setTenantSlugRequired(true)
+        setTenantLocked(false)
         setTenantOpen(true)
         setError(errorMessage(outcome.error))
         return
@@ -180,6 +217,7 @@ function LoginForm() {
       }
       if (outcome.kind === 'tenant_required') {
         setLDAPTenantRequired(true)
+        setLDAPTenantLocked(false)
         setLDAPTenantOpen(true)
         setError(TENANT_REQUIRED_TEXT)
         return
@@ -224,6 +262,14 @@ function LoginForm() {
             单点登录入口，未配置时完全不渲染；LDAP 已配置时同样显示目录入口，
             未配置时保持原有占位与行为。 */}
         <form onSubmit={ldapOpen ? submitLDAPLogin : submit} aria-busy={loading} className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl space-y-space-lg">
+          {switching && (
+            // 「切换工作空间」入口跳转标记：旧会话已由用户菜单登出撤销，这里只提示
+            // 用户使用目标工作空间账号重新登录（不自动登录、不保留旧会话）。
+            <div role="status" className="flex items-start gap-space-sm text-body-sm text-on-surface bg-primary/10 rounded px-space-lg py-space-md">
+              <Icon name="alt_route" size={14} className="mt-0.5 text-primary" />
+              <span>{SWITCH_WORKSPACE_NOTICE}</span>
+            </div>
+          )}
           {(samlEnabled || ssoLabel) && (
             <>
               {samlEnabled && (
@@ -326,8 +372,9 @@ function LoginForm() {
                 </div>
               </div>
 
-              {/* 工作空间标识：默认收起，单工作空间登录不受影响；tenant_required 或
-                  ?tenant=<slug> 时展开。格式校验与提交由 loginAttempt.ts 负责。 */}
+              {/* 工作空间标识：默认收起，单工作空间登录不受影响；tenant_required、
+                  ?tenant=<slug> 或租户子域时展开。格式校验与提交由 loginAttempt.ts
+                  负责；子域来源只读，切换工作空间必须走用户菜单的显式登出流程。 */}
               {!tenantOpen && (
                 <button
                   type="button"
@@ -342,7 +389,7 @@ function LoginForm() {
                 <div>
                   <div className="flex items-center justify-between mb-space-sm">
                     <label htmlFor="login-tenant" className="block text-label-md text-on-surface-variant">工作空间标识</label>
-                    {!tenantSlugRequired && (
+                    {!tenantSlugRequired && !tenantLocked && (
                       <button
                         type="button"
                         onClick={() => setTenantOpen(false)}
@@ -360,18 +407,25 @@ function LoginForm() {
                       name="tenantSlug"
                       autoComplete="organization"
                       disabled={loading}
-                      autoFocus
+                      readOnly={tenantLocked}
+                      aria-readonly={tenantLocked}
+                      autoFocus={!tenantLocked}
                       value={tenantSlug}
-                      onChange={(e) => setTenantSlug(e.target.value)}
+                      onChange={(e) => {
+                        tenantEditedRef.current = true
+                        setTenantSlug(e.target.value)
+                      }}
                       placeholder="例如 acme"
                       spellCheck={false}
-                      className="w-full bg-surface-container-lowest border border-surface-container-highest rounded pl-9 pr-3 py-space-md text-body-md text-on-surface placeholder:text-text-3 focus:outline-none focus:border-primary/60 transition-colors font-mono"
+                      className={`w-full bg-surface-container-lowest border border-surface-container-highest rounded pl-9 pr-3 py-space-md text-body-md text-on-surface placeholder:text-text-3 focus:outline-none focus:border-primary/60 transition-colors font-mono ${tenantLocked ? 'opacity-80 cursor-not-allowed' : ''}`}
                     />
                   </div>
                   <p className="mt-space-sm text-label-sm text-outline">
-                    {tenantSlugRequired
-                      ? '该邮箱存在于多个工作空间，请输入工作空间标识'
-                      : '工作空间标识由管理员提供，只能包含小写字母、数字和短横线；只有一个工作空间时无需填写。'}
+                    {tenantLocked
+                      ? SUBDOMAIN_TENANT_NOTICE
+                      : tenantSlugRequired
+                        ? '该邮箱存在于多个工作空间，请输入工作空间标识'
+                        : '工作空间标识由管理员提供，只能包含小写字母、数字和短横线；只有一个工作空间时无需填写。'}
                   </p>
                 </div>
               )}
@@ -439,7 +493,7 @@ function LoginForm() {
                 <div>
                   <div className="flex items-center justify-between mb-space-sm">
                     <label htmlFor="login-ldap-tenant" className="block text-label-md text-on-surface-variant">工作空间标识</label>
-                    {!ldapTenantRequired && (
+                    {!ldapTenantRequired && !ldapTenantLocked && (
                       <button
                         type="button"
                         onClick={() => setLDAPTenantOpen(false)}
@@ -457,18 +511,22 @@ function LoginForm() {
                       name="tenantSlug"
                       autoComplete="organization"
                       disabled={loading}
-                      autoFocus
+                      readOnly={ldapTenantLocked}
+                      aria-readonly={ldapTenantLocked}
+                      autoFocus={!ldapTenantLocked}
                       value={ldapTenantSlug}
                       onChange={(e) => setLDAPTenantSlug(e.target.value)}
                       placeholder="例如 acme"
                       spellCheck={false}
-                      className="w-full bg-surface-container-lowest border border-surface-container-highest rounded pl-9 pr-3 py-space-md text-body-md text-on-surface placeholder:text-text-3 focus:outline-none focus:border-primary/60 transition-colors font-mono"
+                      className={`w-full bg-surface-container-lowest border border-surface-container-highest rounded pl-9 pr-3 py-space-md text-body-md text-on-surface placeholder:text-text-3 focus:outline-none focus:border-primary/60 transition-colors font-mono ${ldapTenantLocked ? 'opacity-80 cursor-not-allowed' : ''}`}
                     />
                   </div>
                   <p className="mt-space-sm text-label-sm text-outline">
-                    {ldapTenantRequired
-                      ? TENANT_REQUIRED_TEXT
-                      : '工作空间标识由管理员提供，只能包含小写字母、数字和短横线；目录账号只在指定的工作空间内查找或开通。'}
+                    {ldapTenantLocked
+                      ? SUBDOMAIN_TENANT_NOTICE
+                      : ldapTenantRequired
+                        ? TENANT_REQUIRED_TEXT
+                        : '工作空间标识由管理员提供，只能包含小写字母、数字和短横线；目录账号只在指定的工作空间内查找或开通。'}
                   </p>
                 </div>
               )}

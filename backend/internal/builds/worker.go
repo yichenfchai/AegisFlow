@@ -393,12 +393,19 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 					s.skipQueuedStages(build.ID)
 					return
 				case errors.Is(credentialErr, ErrRepoCredentialURLMismatch):
-					// The stored token is bound to a different URL than this
+					// The stored credential is bound to a different URL than this
 					// build's repo_url snapshot (or to no URL at all). Fail
 					// closed without any credential-bearing network request; the
-					// message never contains the token.
+					// message never contains key material.
 					slog.Default().Error("repository credential bound to a different repository URL", "build_id", build.ID, "project_id", build.ProjectID)
 					writer.systemf("%s", ErrRepoCredentialURLMismatch)
+				case errors.Is(credentialErr, ErrRepoCredentialTransportMismatch):
+					// The stored kind does not match this build's repository
+					// transport (an SSH key for an http URL or a token for an SSH
+					// one). Fail closed without sending anything; re-saving the
+					// credential for the current repository is the fix.
+					slog.Default().Error("repository credential kind does not match the repository transport", "build_id", build.ID, "project_id", build.ProjectID)
+					writer.systemf("%s", ErrRepoCredentialTransportMismatch)
 				default:
 					slog.Default().Error("repository credential unavailable", "build_id", build.ID, "project_id", build.ProjectID, "error", credentialErr)
 					writer.systemf("repository credential unavailable; the private repository cannot be cloned without it")
@@ -498,10 +505,10 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		s.abortBuild(build, writer, stop, diskStopped.Load())
 		return
 	}
-	files, artifactDir, collectionErr := s.collectBuildArtifacts(build, execDir, writer)
+	files, collectionErr := s.collectBuildArtifacts(runCtx, build, execDir, writer)
 	if collectionErr != nil {
 		if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
-			removeStoredArtifacts(artifactDir, files)
+			s.discardStoredArtifacts(files)
 			s.abortBuild(build, writer, stop, diskStopped.Load())
 			return
 		}
@@ -510,7 +517,7 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		return
 	}
 	if stop := s.stopReason(ctx, execCtx, build.ID, &diskStopped); stop != stopNone {
-		removeStoredArtifacts(artifactDir, files)
+		s.discardStoredArtifacts(files)
 		s.abortBuild(build, writer, stop, diskStopped.Load())
 		return
 	}
@@ -522,21 +529,21 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 		writer.systemf("collected %d build artifact(s) (%s)", len(files), formatBytes(total))
 		// The terminal succeeded state and the artifact rows commit together: a
 		// cancel or shutdown that won the race leaves no rows and removes the
-		// copied files, so "only succeeded builds have artifacts" holds even
+		// stored objects, so "only succeeded builds have artifacts" holds even
 		// between the final stop check and this write.
-		applied, finalizeErr := s.finalizeSucceeded(build.ID, artifactDir, files)
+		applied, finalizeErr := s.finalizeSucceeded(build.ID, files)
 		if finalizeErr != nil {
-			// The artifact transaction rolled back: the files have no rows, so
-			// finalizeSucceeded removed them (the storage directory never keeps
-			// an unreferenced, never-served copy) and the build keeps the
-			// existing failure semantics.
+			// The artifact transaction rolled back: the objects have no rows, so
+			// finalizeSucceeded removed them (the storage backend never keeps an
+			// unreferenced, never-served copy) and the build keeps the existing
+			// failure semantics.
 			writer.systemf("build artifacts could not be recorded: %v", finalizeErr)
 			s.finish(build, StatusFailed)
 			return
 		}
 		if !applied {
 			// The build reached cancelled/interrupted while the artifacts were
-			// collected; the status is authoritative and the files are gone.
+			// collected; the status is authoritative and the objects are gone.
 			writer.systemf("build left the running state before artifact collection settled; collected artifacts were discarded")
 			return
 		}
@@ -701,17 +708,20 @@ func (s *Service) finish(build *Build, status string) bool {
 
 // repositoryCredential resolves the stored credential for a build's project.
 // A nil result means "no credential": the clone proceeds unauthenticated (the
-// pre-H1 behavior for public repositories). Only http(s) repositories can carry
-// a credential; a project whose repoUrl is SSH or a local path clones without
-// one. The returned credential lives in memory for the clone only.
+// pre-H1 behavior for public repositories). Only http(s) and SSH repositories
+// can carry a credential; a project whose repoUrl is file:/// or a local path
+// clones without one. The returned credential lives in memory for the clone
+// only.
 //
 // The credential is bound to the project repo_url it was saved for: when the
 // stored snapshot (or the build snapshot) differs after trimming, or the binding
-// is empty, the build must fail closed instead of sending the token to the new
-// URL. This is the defense-in-depth layer behind the HTTP layer, which clears
-// the credential when a project repoUrl changes.
+// is empty, the build must fail closed instead of sending the credential to the
+// new URL. The stored Kind must also match the build repository transport (an
+// https_token only for http(s), an ssh_key only for SSH); a mismatch fails
+// closed without sending anything. This is the defense-in-depth layer behind the
+// HTTP layer, which clears the credential when a project repoUrl changes.
 func (s *Service) repositoryCredential(ctx context.Context, build *Build) (*RepoCredential, error) {
-	if s.repoCredentials == nil || !httpRepoURL(build.RepoURL) {
+	if s.repoCredentials == nil || (!httpRepoURL(build.RepoURL) && !sshRepoURL(build.RepoURL)) {
 		return nil, nil
 	}
 	credential, ok, err := s.repoCredentials.ForBuild(ctx, build.ProjectID)
@@ -721,15 +731,24 @@ func (s *Service) repositoryCredential(ctx context.Context, build *Build) (*Repo
 	if !ok {
 		return nil, nil
 	}
-	if credential.Token == "" {
-		return nil, errors.New("stored repository credential is empty")
-	}
 	boundRepoURL := strings.TrimSpace(credential.RepoURL)
 	if boundRepoURL == "" || boundRepoURL != strings.TrimSpace(build.RepoURL) {
 		return nil, ErrRepoCredentialURLMismatch
 	}
-	if credential.Username == "" {
-		credential.Username = defaultCredentialUsername
+	switch {
+	case credentialKindHTTPSTokenOrLegacy(credential.Kind) && httpRepoURL(build.RepoURL):
+		if credential.Token == "" {
+			return nil, errors.New("stored repository credential is empty")
+		}
+		if credential.Username == "" {
+			credential.Username = defaultCredentialUsername
+		}
+	case credential.Kind == credentialKindSSHKey && sshRepoURL(build.RepoURL):
+		if credential.PrivateKey == "" || credential.KnownHosts == "" {
+			return nil, errors.New("stored repository credential is empty")
+		}
+	default:
+		return nil, ErrRepoCredentialTransportMismatch
 	}
 	return &credential, nil
 }

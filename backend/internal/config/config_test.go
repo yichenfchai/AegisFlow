@@ -36,7 +36,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT", "AEGIS_SAML_ENABLED", "AEGIS_SAML_IDP_METADATA_URL", "AEGIS_SAML_IDP_METADATA_FILE", "AEGIS_SAML_ENTITY_ID", "AEGIS_SAML_ACS_PATH", "AEGIS_SAML_TENANT_SLUG", "AEGIS_SAML_EMAIL_ATTRIBUTE", "AEGIS_SAML_SP_CERT_FILE", "AEGIS_SAML_SP_KEY_FILE"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_STORAGE", "AEGIS_ARTIFACT_S3_ENDPOINT", "AEGIS_ARTIFACT_S3_BUCKET", "AEGIS_ARTIFACT_S3_ACCESS_KEY", "AEGIS_ARTIFACT_S3_SECRET_KEY", "AEGIS_ARTIFACT_S3_REGION", "AEGIS_ARTIFACT_S3_PATH_STYLE", "AEGIS_ARTIFACT_S3_PREFIX", "AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT", "AEGIS_SAML_ENABLED", "AEGIS_SAML_IDP_METADATA_URL", "AEGIS_SAML_IDP_METADATA_FILE", "AEGIS_SAML_ENTITY_ID", "AEGIS_SAML_ACS_PATH", "AEGIS_SAML_TENANT_SLUG", "AEGIS_SAML_EMAIL_ATTRIBUTE", "AEGIS_SAML_SP_CERT_FILE", "AEGIS_SAML_SP_KEY_FILE"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -283,6 +283,9 @@ func TestArtifactConfig(t *testing.T) {
 	if c.ArtifactDir != "" || c.ArtifactMaxBytes != 512<<20 || c.ArtifactMaxFiles != 1000 {
 		t.Fatalf("artifact defaults = dir %q maxBytes %d maxFiles %d err=%v", c.ArtifactDir, c.ArtifactMaxBytes, c.ArtifactMaxFiles, err)
 	}
+	if c.ArtifactStorage != ArtifactStorageLocal || c.ArtifactsEnabled() || c.ArtifactS3 != (ArtifactS3{}) {
+		t.Fatalf("artifact storage defaults = mode %q enabled %v s3 %+v", c.ArtifactStorage, c.ArtifactsEnabled(), c.ArtifactS3)
+	}
 
 	// A missing directory is created (including parents) and enabled; an
 	// existing directory is accepted as-is.
@@ -387,8 +390,311 @@ func TestArtifactConfig(t *testing.T) {
 	}
 }
 
-// TestBuildCacheConfig covers the batch-2 build-cache settings: the directory is
-// the master switch (unset disables restore/save and keeps the previous
+// setS3ArtifactEnv applies a complete, valid S3 artifact backend configuration
+// on top of setup. Subtests override one variable at a time to exercise the
+// validation matrix.
+func setS3ArtifactEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("AEGIS_ARTIFACT_STORAGE", ArtifactStorageS3)
+	t.Setenv("AEGIS_ARTIFACT_S3_ENDPOINT", "https://minio.example.com:9000/")
+	t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", "aegis-artifacts")
+	t.Setenv("AEGIS_ARTIFACT_S3_ACCESS_KEY", "aegis-access-key")
+	t.Setenv("AEGIS_ARTIFACT_S3_SECRET_KEY", "aegis-secret-key-value")
+}
+
+// TestArtifactS3Config covers the enhancement-batch-5 artifact backend switch:
+// local stays the default (zero behavior change), an invalid mode fails startup,
+// s3 requires a valid endpoint/bucket/static credential pair and needs no local
+// directory, and every S3-only variable is rejected in local mode instead of
+// being silently ignored. The credential values are never echoed by an error.
+func TestArtifactS3Config(t *testing.T) {
+	// Local is the default backend; the feature stays off without a directory.
+	setup(t)
+	c, err := Load()
+	if err != nil || c.ArtifactStorage != ArtifactStorageLocal || c.ArtifactsEnabled() {
+		t.Fatalf("default backend = %q enabled=%v err=%v", c.ArtifactStorage, c.ArtifactsEnabled(), err)
+	}
+	// Explicit local is accepted and behaves exactly like the default.
+	setup(t)
+	t.Setenv("AEGIS_ARTIFACT_STORAGE", ArtifactStorageLocal)
+	if c, err = Load(); err != nil || c.ArtifactStorage != ArtifactStorageLocal {
+		t.Fatalf("explicit local backend = %q err=%v", c.ArtifactStorage, err)
+	}
+	// Only the two documented modes are accepted. The parser trims surrounding
+	// whitespace first (see the " s3 " / " local " cases below), so an invalid
+	// mode must fail with the mode error itself, not with a missing-required
+	// variable error that would mask a regression in the mode parser.
+	for _, mode := range []string{"s4", "S3", "minio", " s4 "} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_STORAGE", mode)
+		if _, err = Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_STORAGE must be local or s3") {
+			t.Fatalf("storage mode %q error = %v", mode, err)
+		}
+	}
+	// Surrounding whitespace is trimmed before matching, so " local " selects
+	// the local backend.
+	t.Run("local mode whitespace", func(t *testing.T) {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_STORAGE", " local ")
+		c, err := Load()
+		if err != nil || c.ArtifactStorage != ArtifactStorageLocal || c.ArtifactsEnabled() {
+			t.Fatalf("trimmed local backend = %q enabled=%v err=%v", c.ArtifactStorage, c.ArtifactsEnabled(), err)
+		}
+	})
+	// A complete s3 configuration needs no local directory, enables the feature
+	// and applies the documented defaults. " s3 " (trimmed) selects s3 for real,
+	// which is the case the previous invalid-mode list accidentally asserted.
+	t.Run("s3 complete", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		t.Setenv("AEGIS_ARTIFACT_STORAGE", " s3 ")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("complete s3 config rejected: %v", err)
+		}
+		if c.ArtifactStorage != ArtifactStorageS3 || !c.ArtifactsEnabled() || c.ArtifactDir != "" {
+			t.Fatalf("s3 feature state = backend %q enabled %v dir %q", c.ArtifactStorage, c.ArtifactsEnabled(), c.ArtifactDir)
+		}
+		want := ArtifactS3{
+			Endpoint:  "https://minio.example.com:9000",
+			Bucket:    "aegis-artifacts",
+			AccessKey: "aegis-access-key",
+			SecretKey: "aegis-secret-key-value",
+			Region:    "us-east-1",
+			PathStyle: true,
+		}
+		if c.ArtifactS3 != want {
+			t.Fatalf("s3 config = %+v, want %+v", c.ArtifactS3, want)
+		}
+	})
+	// Optional values are applied: region, virtual-hosted style, prefix (leading
+	// and trailing slashes normalized away) and the insecure fallback.
+	t.Run("s3 optional values", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		t.Setenv("AEGIS_ARTIFACT_S3_ENDPOINT", "http://minio.internal:9000")
+		t.Setenv("AEGIS_ARTIFACT_S3_REGION", "eu-central-1")
+		t.Setenv("AEGIS_ARTIFACT_S3_PATH_STYLE", "false")
+		t.Setenv("AEGIS_ARTIFACT_S3_PREFIX", "team/aegisflow/")
+		t.Setenv("AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "true")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.ArtifactS3.Region != "eu-central-1" || c.ArtifactS3.PathStyle || c.ArtifactS3.Prefix != "team/aegisflow" || !c.ArtifactS3.InsecureSkipVerify || c.ArtifactS3.Endpoint != "http://minio.internal:9000" {
+			t.Fatalf("s3 optional config = %+v", c.ArtifactS3)
+		}
+	})
+	// Required values: each is mandatory in s3 mode.
+	for _, tc := range []struct{ key, value, want string }{
+		{"AEGIS_ARTIFACT_S3_ENDPOINT", "", "AEGIS_ARTIFACT_S3_ENDPOINT"},
+		{"AEGIS_ARTIFACT_S3_BUCKET", "", "AEGIS_ARTIFACT_S3_BUCKET"},
+		{"AEGIS_ARTIFACT_S3_ACCESS_KEY", "", "AEGIS_ARTIFACT_S3_ACCESS_KEY"},
+		{"AEGIS_ARTIFACT_S3_SECRET_KEY", "", "AEGIS_ARTIFACT_S3_SECRET_KEY"},
+	} {
+		t.Run("required "+tc.key, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv(tc.key, tc.value)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s missing error = %v", tc.key, err)
+			}
+		})
+	}
+	// Endpoint shape: absolute http(s), no userinfo, query or fragment.
+	for _, endpoint := range []string{
+		"minio.internal:9000", "ftp://minio.internal", "https://user:pass@minio.internal",
+		"https://minio.internal/?x=1", "https://minio.internal/#frag", "https://",
+		"s3://my-bucket", "https://minio.internal/with space", "https://minio.internal/with control\x01",
+	} {
+		t.Run("endpoint "+endpoint, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv("AEGIS_ARTIFACT_S3_ENDPOINT", endpoint)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_S3_ENDPOINT") {
+				t.Fatalf("endpoint %q accepted: %v", endpoint, err)
+			}
+		})
+	}
+	// Bucket naming rules (3-63 chars, lowercase alnum/dot/hyphen, alnum ends, no
+	// adjacent dots, no IPv4 form, no reserved prefix/suffix).
+	validBuckets := []string{"aegis-artifacts", "abc", "a.b.c", "a1-b2-c3", strings.Repeat("a", 63)}
+	for _, bucket := range validBuckets {
+		t.Run("bucket valid "+bucket, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", bucket)
+			if _, err := Load(); err != nil {
+				t.Fatalf("bucket %q rejected: %v", bucket, err)
+			}
+		})
+	}
+	for _, bucket := range []string{"ab", strings.Repeat("a", 64), "Aegis-Artifacts", "aegis_artifacts", "-aegis", "aegis-", "a..b", "192.168.1.1", "xn--bucket", "sthree-bucket", "amzn-s3-demo-bucket", "bucket-s3alias", "bucket--ol-s3"} {
+		t.Run("bucket invalid "+bucket, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", bucket)
+			if _, err := Load(); err == nil {
+				t.Fatalf("bucket %q accepted", bucket)
+			}
+		})
+	}
+	// Region, path style and TLS fallback flags use the documented shapes.
+	for _, tc := range []struct{ key, value string }{
+		{"AEGIS_ARTIFACT_S3_REGION", "US-EAST-1"},
+		{"AEGIS_ARTIFACT_S3_REGION", "eu central 1"},
+		{"AEGIS_ARTIFACT_S3_REGION", strings.Repeat("a", 65)},
+		{"AEGIS_ARTIFACT_S3_PATH_STYLE", "yes"},
+		{"AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "1"},
+	} {
+		t.Run("invalid "+tc.key+" "+tc.value, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s=%q accepted", tc.key, tc.value)
+			}
+		})
+	}
+	// Prefix: no traversal, no absolute form, no empty segments, bounded length.
+	for _, prefix := range []string{"../escape", "/absolute", "a//b", "a/./b", "a/../b", "a\\b", strings.Repeat("p", 257), "p\x01"} {
+		t.Run("prefix invalid "+prefix, func(t *testing.T) {
+			setup(t)
+			setS3ArtifactEnv(t)
+			t.Setenv("AEGIS_ARTIFACT_S3_PREFIX", prefix)
+			if _, err := Load(); err == nil {
+				t.Fatalf("prefix %q accepted", prefix)
+			}
+		})
+	}
+	// S3 variables require the s3 mode: a typo in the switch must not silently
+	// keep writing to the local directory.
+	for _, key := range []string{"AEGIS_ARTIFACT_S3_ENDPOINT", "AEGIS_ARTIFACT_S3_BUCKET", "AEGIS_ARTIFACT_S3_ACCESS_KEY", "AEGIS_ARTIFACT_S3_SECRET_KEY", "AEGIS_ARTIFACT_S3_REGION", "AEGIS_ARTIFACT_S3_PATH_STYLE", "AEGIS_ARTIFACT_S3_PREFIX", "AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY"} {
+		t.Run("local rejects "+key, func(t *testing.T) {
+			setup(t)
+			t.Setenv(key, "configured")
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("%s accepted in local mode: %v", key, err)
+			}
+		})
+	}
+	// A local directory in s3 mode is rejected: the directory only belongs to the
+	// local backend.
+	t.Run("s3 rejects local dir", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		t.Setenv("AEGIS_ARTIFACT_DIR", t.TempDir())
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_ARTIFACT_DIR") {
+			t.Fatalf("local directory with s3 mode accepted: %v", err)
+		}
+	})
+	// Credentials are never echoed by an error, even when another variable is the
+	// failing one.
+	t.Run("credentials never echoed", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		t.Setenv("AEGIS_ARTIFACT_S3_ACCESS_KEY", "access-key-do-not-echo")
+		t.Setenv("AEGIS_ARTIFACT_S3_SECRET_KEY", "secret-key-do-not-echo")
+		t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", "Bad_Bucket")
+		_, err := Load()
+		if err == nil {
+			t.Fatal("invalid bucket accepted")
+		}
+		if strings.Contains(err.Error(), "access-key-do-not-echo") || strings.Contains(err.Error(), "secret-key-do-not-echo") {
+			t.Fatalf("error echoes a credential: %v", err)
+		}
+	})
+	// The shared outbound TLS configuration (AEGIS_TLS_CA_FILE) is built for the
+	// S3 client as well: a bad bundle fails startup in s3 mode exactly like it
+	// does for every other outbound client.
+	t.Run("shared TLS CA", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		ca := tlstest.NewCA(t)
+		t.Setenv("AEGIS_TLS_CA_FILE", ca.File())
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("s3 config with a CA bundle rejected: %v", err)
+		}
+		if c.TLS.ClientConfig == nil || c.TLS.ClientConfig.RootCAs == nil {
+			t.Fatalf("s3 TLS config = %+v", c.TLS)
+		}
+	})
+	t.Run("invalid TLS CA", func(t *testing.T) {
+		setup(t)
+		setS3ArtifactEnv(t)
+		bad := filepath.Join(t.TempDir(), "bad-ca.pem")
+		if err := os.WriteFile(bad, []byte("not a pem bundle"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AEGIS_TLS_CA_FILE", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_TLS_CA_FILE") {
+			t.Fatalf("invalid CA with s3 mode error = %v", err)
+		}
+	})
+}
+
+// TestArtifactStorageMaintenanceConfig covers the maintenance-command view
+// (config.ArtifactStorage): local still requires an existing directory, s3
+// returns the validated backend plus the shared TLS configuration, and the
+// backend-specific refusals hold.
+func TestArtifactStorageMaintenanceConfig(t *testing.T) {
+	// Local: an existing directory is required, exactly like before batch 5.
+	setup(t)
+	local := t.TempDir()
+	t.Setenv("AEGIS_ARTIFACT_DIR", local)
+	t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", "7")
+	storage, err := ArtifactStorage()
+	if err != nil || storage.Mode != ArtifactStorageLocal || storage.LocalDir != local || storage.RetentionDays != 7 || storage.S3 != (ArtifactS3{}) {
+		t.Fatalf("local ArtifactStorage = %+v err=%v", storage, err)
+	}
+	// Local: missing/unset directory and a regular file are refused.
+	t.Setenv("AEGIS_ARTIFACT_DIR", "")
+	if _, err = ArtifactStorage(); err == nil {
+		t.Fatal("unset artifact dir accepted by ArtifactStorage")
+	}
+	t.Setenv("AEGIS_ARTIFACT_DIR", filepath.Join(t.TempDir(), "missing"))
+	if _, err = ArtifactStorage(); err == nil {
+		t.Fatal("missing artifact directory accepted by ArtifactStorage")
+	}
+	file := filepath.Join(t.TempDir(), "a-file")
+	if err = os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AEGIS_ARTIFACT_DIR", file)
+	if _, err = ArtifactStorage(); err == nil {
+		t.Fatal("artifact dir naming a file accepted by ArtifactStorage")
+	}
+	// S3: no local directory needed; the validated backend and the shared TLS
+	// configuration are returned (a custom CA is loaded exactly like for the
+	// server, so an https endpoint with a private CA works from the CLI too).
+	setup(t)
+	setS3ArtifactEnv(t)
+	t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", "30")
+	ca := tlstest.NewCA(t)
+	t.Setenv("AEGIS_TLS_CA_FILE", ca.File())
+	storage, err = ArtifactStorage()
+	if err != nil {
+		t.Fatalf("s3 ArtifactStorage: %v", err)
+	}
+	if storage.Mode != ArtifactStorageS3 || storage.LocalDir != "" || storage.RetentionDays != 30 || storage.S3.Bucket != "aegis-artifacts" || storage.TLS.ClientConfig == nil {
+		t.Fatalf("s3 ArtifactStorage = %+v", storage)
+	}
+	// S3: a local directory is rejected, and an invalid S3 variable fails.
+	t.Setenv("AEGIS_ARTIFACT_DIR", t.TempDir())
+	if _, err = ArtifactStorage(); err == nil {
+		t.Fatal("local directory accepted with s3 maintenance config")
+	}
+	setup(t)
+	setS3ArtifactEnv(t)
+	t.Setenv("AEGIS_ARTIFACT_S3_BUCKET", "INVALID")
+	if _, err = ArtifactStorage(); err == nil {
+		t.Fatal("invalid s3 bucket accepted by ArtifactStorage")
+	}
+}
+
+// TestBuildCacheConfig covers the batch-2 build-cache settings: the directory is// the master switch (unset disables restore/save and keeps the previous
 // behavior), a configured missing directory is created 0700 and probed, a path
 // that is a regular file or contains control characters fails startup without
 // echoing the value, and the per-entry limits reuse the shared size/count
@@ -1331,22 +1637,24 @@ func TestArtifactRetentionConfig(t *testing.T) {
 		}
 	}
 	// ArtifactStorage is the maintenance-command view: it validates the same
-	// variables without the server's unrelated secrets and requires the root to
-	// exist (a missing storage mount must not be mistaken for deleted files).
+	// variables without the server's unrelated secrets and requires the local
+	// root to exist (a missing storage mount must not be mistaken for deleted
+	// files). Backend-specific behaviour is covered by
+	// TestArtifactStorageMaintenanceConfig.
 	root := t.TempDir()
 	t.Setenv("AEGIS_ARTIFACT_DIR", root)
 	t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", "7")
-	gotRoot, gotDays, err := ArtifactStorage()
-	if err != nil || gotRoot != root || gotDays != 7 {
-		t.Fatalf("ArtifactStorage = %q, %d, %v", gotRoot, gotDays, err)
+	storage, err := ArtifactStorage()
+	if err != nil || storage.LocalDir != root || storage.RetentionDays != 7 {
+		t.Fatalf("ArtifactStorage = %+v, %v", storage, err)
 	}
 	t.Setenv("AEGIS_ARTIFACT_DIR", "")
-	if _, _, err = ArtifactStorage(); err == nil {
+	if _, err = ArtifactStorage(); err == nil {
 		t.Fatal("missing artifact dir accepted by ArtifactStorage")
 	}
 	missing := filepath.Join(t.TempDir(), "not-there")
 	t.Setenv("AEGIS_ARTIFACT_DIR", missing)
-	if _, _, err = ArtifactStorage(); err == nil {
+	if _, err = ArtifactStorage(); err == nil {
 		t.Fatal("missing artifact directory accepted by ArtifactStorage")
 	}
 	file := filepath.Join(t.TempDir(), "a-file")
@@ -1354,7 +1662,7 @@ func TestArtifactRetentionConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("AEGIS_ARTIFACT_DIR", file)
-	if _, _, err = ArtifactStorage(); err == nil {
+	if _, err = ArtifactStorage(); err == nil {
 		t.Fatal("artifact dir naming a file accepted by ArtifactStorage")
 	}
 }
