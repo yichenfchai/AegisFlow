@@ -36,9 +36,9 @@
 | GET /api/v1/audit | 管理员 Bearer，limit/offset | 审计分页查询，最新在前 |
 | GET /api/v1/audit/export.csv | 管理员 Bearer，与审计列表相同的 action/objectType/result/actor/from/to 筛选 | `text/csv; charset=utf-8`，RFC 4180 转义与 CRLF；表头固定 `id,createdAt,action,objectType,objectId,result,actor,detail`（createdAt 为 RFC3339 UTC）；最多 10000 行，超出时响应头 `X-Audit-Truncated: true`；无匹配仍导出表头；不含凭据/令牌/请求正文；非 admin 403 |
 | GET /api/v1/projects | Bearer（所有角色），limit/offset/status? | 项目分页，按名称排序；只返回调用者可见的项目 |
-| POST /api/v1/projects | admin/member Bearer，JSON 项目字段（含可选 buildCommand、stages、artifactPaths、visibility）；stages 为 0–20 个 {name,command}，artifactPaths 为 0–10 个相对 glob | 创建项目（active 状态，默认 public），201；创建者为 maintainer；阶段/产物 glob 在同一事务写入；服务端未配置产物存储（AEGIS_ARTIFACT_DIR 未设置）时非空 artifactPaths 返回 400 `artifact_paths_disabled` |
-| GET /api/v1/projects/{id} | Bearer（可见者） | 项目详情（含按 position 排序的 stages 与 artifactPaths，空数组=单命令模式/不收集产物）；private 且不可见时 404 |
-| PATCH /api/v1/projects/{id} | admin/member Bearer，JSON 至少一字段（含 buildCommand、stages、artifactPaths、visibility）；stages/artifactPaths 非 null 时整体替换（[] 清空） | 修改字段、阶段、产物 glob、归档/恢复或改可见性；归档项目只接受恢复；不可见 404、字段校验 400（含 artifact_paths_disabled） |
+| POST /api/v1/projects | admin/member Bearer，JSON 项目字段（含可选 buildCommand、stages、artifactPaths、cachePaths、visibility）；stages 为 0–20 个 {name,command}，artifactPaths/cachePaths 各为 0–10 个相对 glob | 创建项目（active 状态，默认 public），201；创建者为 maintainer；阶段/产物/缓存 glob 在同一事务写入；服务端未配置产物存储（AEGIS_ARTIFACT_DIR 未设置）时非空 artifactPaths 返回 400 `artifact_paths_disabled`，未配置缓存存储（AEGIS_BUILD_CACHE_DIR 未设置）时非空 cachePaths 返回 400 `cache_paths_disabled` |
+| GET /api/v1/projects/{id} | Bearer（可见者） | 项目详情（含按 position 排序的 stages、artifactPaths 与 cachePaths，空数组=单命令模式/不收集产物/不使用构建缓存）；private 且不可见时 404 |
+| PATCH /api/v1/projects/{id} | admin/member Bearer，JSON 至少一字段（含 buildCommand、stages、artifactPaths、cachePaths、visibility）；stages/artifactPaths/cachePaths 非 null 时整体替换（[] 清空） | 修改字段、阶段、产物/缓存 glob、归档/恢复或改可见性；归档项目只接受恢复；不可见 404、字段校验 400（含 artifact_paths_disabled/cache_paths_disabled） |
 | GET /api/v1/projects/{id}/members | Bearer（可见者） | 成员列表（userId/username/role/createdAt），maintainer 在前 |
 | POST /api/v1/projects/{id}/members | admin/member Bearer，JSON `{userId,role}` | 201；重复成员 409，账号不存在 404，不可见 404 |
 | PATCH /api/v1/projects/{id}/members/{userId} | admin/member Bearer，JSON `{role}` | 改成员角色；无该成员 404 |
@@ -151,7 +151,17 @@ accessToken 仅存页面内存，不放 localStorage/sessionStorage。refresh to
 - 限额：`AEGIS_ARTIFACT_MAX_BYTES`（默认 512MiB，1MiB–10GiB）与 `AEGIS_ARTIFACT_MAX_FILES`（默认 1000，1–10000）；累计超限立即失败并清理；0 字节文件合法。
 - 接口与权限矩阵：`GET /api/v1/builds/{id}/artifacts` 与 `/artifacts/{artifactId}` 对**任何能看到该构建的项目可见者**开放（admin 全量；private 项目需成员/创建者；viewer 只读可下载），不可见与跨租户一律 404（防枚举）。列表按 createdAt/id 稳定排序、最多 100 条，响应不含服务端存储键；下载头固定为 `application/octet-stream`、ASCII 安全 `Content-Disposition: attachment`（可打印 ASCII 白名单；控制字符、非 ASCII 与 Unicode 双向/格式控制符 Cf 一律 `_`，空名回退 `artifact`，限长 100）、实际文件长度 `Content-Length`、`ETag: "<sha256>"`、`Cache-Control: private, no-store`；token 不放 URL，前端 fetch→Blob（客户端下载名再做一次控制字符/Cf 清理）。行存在但文件被清理/非普通文件 ⇒ 404；文件长度与 DB 不符 ⇒ 按实际长度响应并在服务端记录不含路径的告警。产物读取/下载不写审计（只读操作）。
 - 前端与验收：项目编辑页新增「构建产物」编辑器（相对 glob 输入/添加/删除、客户端校验、保存只发变化字段、`artifact_paths_disabled` 中文提示；创建向导保持最小）；构建详情页新增「构建产物」区块（名称、目录短显示、人性化大小、sha256 前 12 位、下载按钮，空态区分「未匹配到产物」与「本次构建没有产物」），succeeded 后自动加载。测试覆盖配置/迁移 v23/项目 glob 校验/builder 收集（多 pattern、去重、空匹配、限额清理、符号链接与路径逃逸、sha256、DB 失败清理、存储关闭）/HTTP 列表与下载契约（401/404/400、租户与可见性、缺失文件、Content-Type/Disposition/ETag/Cache-Control）/OpenAPI 双向契约/前端单测与 E2E（真实产物展示、浏览器下载文件名与内容、未匹配空态）。
-- 本批边界（未做/风险）：无保留期/GC（删除构建只级联 DB 行，磁盘文件需运维清理/备份）；无压缩、对象存储、Range 断点续传；多副本下载要求所有副本共享同一产物目录；产物原样存储、不脱敏、不扫描；无跨构建缓存；单文件上限即总上限。
+- 本批边界（未做/风险）：无保留期/GC（删除构建只级联 DB 行，磁盘文件需运维清理/备份）；无压缩、对象存储、Range 断点续传；多副本下载要求所有副本共享同一产物目录；产物原样存储、不脱敏、不扫描；单文件上限即总上限。跨构建复用由独立构建缓存批次提供（见下节）。
+
+### 构建缓存（批次 2）
+
+- 定位：成功构建按项目 `cachePaths` 把工作区普通文件保存到服务端目录；同项目同分支的下一次构建在 clone 之后、执行任何阶段之前恢复这些文件。缓存是**纯优化**：`AEGIS_BUILD_CACHE_DIR` 未设置（默认）时零行为变化——不恢复、不保存、项目不能保存非空 `cachePaths`（400 `cache_paths_disabled`）。任何 restore/save 失败（锁等待超时、目录不可写、manifest 损坏/超限、路径或链接异常）都只写构建 system 日志与服务端 warning，**不改变构建状态、退出码、阶段时间线或产物**；日志中宿主缓存根目录/构建工作区以 `<cache root>`/`<build workspace>` 占位。
+- 项目配置与租户：`cachePaths` 与 `artifactPaths` 同规则（0–10 条相对 glob，每条 trim 后 1–256 字节，支持 `*`/`?`/`**`，`/` 分隔；绝对路径、盘符、`..`/`.`/空段、反斜杠、控制字符与非法 glob 在写事务前 400），create/get/list/update 都返回数组，归档项目只读，与项目字段/阶段同一事务与审计语义（detail 仅 `fields updated`，不写 glob 原文）。`project_cache_paths` 不带 tenant_id：项目父行承载租户，读取复用同一可见性谓词。
+- 缓存键与目录：键为**项目 ID + 分支**，目录 `<AEGIS_BUILD_CACHE_DIR>/<projectID>/<sha256(branch)[:16]>/`；不同分支互不共享（分支名哈希后作为目录组件，任意 git ref 名都不会形成嵌套路径）。条目布局为 `current/manifest.json` + `current/files/<工作区相对路径>`，`current` 只在保存完成后通过目录 rename 整体替换；`0700` 目录、`0600` 文件。
+- 并发与锁：同一 (project, branch) 的 restore/save 在独立连接上用 PostgreSQL 会话级 advisory lock 串行化（`pg_try_advisory_lock` 轮询，最多等待 30s；超时或连接失败则跳过缓存、构建继续）；同副本并行 workers 与共享缓存目录的多副本都安全，不同项目/分支的锁哈希与目录不同、互不阻塞。目录 rename 保证读者只看到完整旧缓存或完整新缓存；失败的保存不覆盖旧缓存。
+- 恢复：以 manifest 为唯一依据，逐项校验工作区相对路径（无绝对路径/盘符/`..`/空段/控制字符）、缓存侧普通文件与大小逐字节一致；工作区侧拒绝已存在的符号链接/junction 组件，并用 `os.Root` 创建目录/写入以约束在构建工作区内；缓存文件被替换/截断或工作区有链接时中止本次恢复（构建继续）。成功写 `restored N build cache file(s) (size)`，无条目写 `no build cache entry for this project/branch`。
+- 保存与限额：只在构建 `succeeded` 终态提交之后保存；按 `cachePaths` 使用与产物收集相同的匹配器（普通文件、不跟随符号链接、路径不逃逸、多 pattern 去重）。空匹配**保留旧缓存**并 warning；文件数/字节超过 `AEGIS_BUILD_CACHE_MAX_FILES`（默认 10000，1–100000）/`AEGIS_BUILD_CACHE_MAX_BYTES`（默认 1GiB，1MiB–10GiB）时跳过保存、保留旧缓存、构建仍成功。保存先写同级临时目录（files + manifest 完整），再目录 rename 原子替换 `current`；失败/取消/重启只删除临时目录，绝不覆盖旧缓存。
+- 安全边界：缓存不提供任何 API 下载、不被执行，只复制回构建工作区；缓存明文存储，不应把秘密写入被缓存文件。缓存目录不建数据库行，删除项目级联删除 `project_cache_paths` 配置行但不删除磁盘目录；本批无保留期/GC、无对象存储后端、无缓存加密/扫描、无命中率指标；多副本共享缓存须共享同一目录（跨主机用共享文件系统），不共享则各自缓存且不互相破坏。
 
 ### 私有仓库凭据（批次 H1）
 

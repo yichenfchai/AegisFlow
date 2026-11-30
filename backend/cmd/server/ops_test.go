@@ -427,6 +427,65 @@ func TestBuildWorkersStartupWiring(t *testing.T) {
 	}
 }
 
+// TestBuildCacheStartupWiring proves the cmd/server wiring of the batch-2 build
+// cache: with AEGIS_BUILD_CACHE_DIR unset the process logs the feature as
+// disabled; a configured directory is created (0700) and reported enabled; a
+// path that is not a usable directory fails startup without echoing the
+// configured value. The process then exits for the deliberately unreachable
+// database, so only the startup lines written before the connection attempt are
+// inspected.
+func TestBuildCacheStartupWiring(t *testing.T) {
+	bin := buildServer(t)
+	dummy := func(overrides map[string]string) []string {
+		base := map[string]string{
+			"AEGIS_DATABASE_URL": "postgres://user:pass@127.0.0.1:1/aegis?sslmode=disable",
+			"AEGIS_REDIS_URL":    "redis://127.0.0.1:1/0",
+			"AEGIS_JWT_SECRET":   strings.Repeat("s", 32),
+		}
+		for key, value := range overrides {
+			base[key] = value
+		}
+		return envWith(base)
+	}
+	run := func(env []string) string {
+		cmd := exec.Command(bin)
+		cmd.Env = env
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		if err := cmd.Run(); err == nil {
+			t.Fatal("server started against an unreachable database")
+		}
+		return output.String()
+	}
+
+	out := run(dummy(map[string]string{"AEGIS_BUILD_CACHE_DIR": ""}))
+	if !strings.Contains(out, "build cache disabled") {
+		t.Fatalf("startup output does not report disabled build cache: %s", out)
+	}
+
+	root := filepath.Join(t.TempDir(), "cache-nested")
+	out = run(dummy(map[string]string{"AEGIS_BUILD_CACHE_DIR": root}))
+	if !strings.Contains(out, "build cache enabled") {
+		t.Fatalf("startup output does not report enabled build cache: %s", out)
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		t.Fatalf("configured cache root was not created: %v", err)
+	}
+
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out = run(dummy(map[string]string{"AEGIS_BUILD_CACHE_DIR": file}))
+	if !strings.Contains(out, "AEGIS_BUILD_CACHE_DIR") {
+		t.Fatalf("invalid cache root output does not name the switch: %s", out)
+	}
+	if strings.Contains(out, file) {
+		t.Fatalf("invalid cache root output echoes the configured path: %s", out)
+	}
+}
+
 // TestUnsupportedBuildSandboxFailsClosed proves the process refuses to start
 // when an isolation mode that is not implemented is requested. Accepting it
 // would let an operator believe builds are isolated when they are not.

@@ -58,6 +58,18 @@ type Config struct {
 	// ArtifactMaxFiles caps the number of files collected from one build
 	// (default 1000, 1-10000).
 	ArtifactMaxFiles int
+	// BuildCacheDir is the per-project/branch build-cache storage root
+	// (AEGIS_BUILD_CACHE_DIR). It is validated and created at startup; empty
+	// (the default) disables cache restore/save entirely, so an upgrade changes
+	// no behavior.
+	BuildCacheDir string
+	// BuildCacheMaxBytes caps one project/branch cache entry (default 1 GiB,
+	// 1 MiB-10 GiB). A save that would exceed it is skipped with a warning.
+	BuildCacheMaxBytes int64
+	// BuildCacheMaxFiles caps the number of files in one project/branch cache
+	// entry (default 10000, 1-100000). A save that would exceed it is skipped
+	// with a warning.
+	BuildCacheMaxFiles int
 	// AuditRetention deletes audit rows older than this window; zero (the
 	// default) keeps them forever.
 	AuditRetention time.Duration
@@ -674,6 +686,13 @@ func Load() (Config, error) {
 	if err = loadArtifacts(&c); err != nil {
 		return c, err
 	}
+	// The build cache (batch "构建缓存") is opt-in through its storage root for
+	// the same reason: an unset directory disables restore/save entirely, and a
+	// configured root is created and probed at startup so a bad mount fails here
+	// instead of silently degrading every build's cache.
+	if err = loadBuildCache(&c); err != nil {
+		return c, err
+	}
 	return c, nil
 }
 
@@ -804,7 +823,7 @@ func loadArtifacts(c *Config) error {
 		if len(root) > 4096 || !utf8.ValidString(root) || strings.IndexFunc(root, unicode.IsControl) >= 0 {
 			return errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
 		}
-		if err := ensureArtifactDir(root); err != nil {
+		if err := ensureStorageDir(root); err != nil {
 			return errors.New("AEGIS_ARTIFACT_DIR must name a directory the service can create and write")
 		}
 		c.ArtifactDir = root
@@ -824,11 +843,12 @@ func loadArtifacts(c *Config) error {
 	return nil
 }
 
-// ensureArtifactDir creates the artifact root with an explicit owner-only mode,
-// verifies it is a directory and proves it is writable with a short-lived probe
-// file. It is called once at startup; the returned error is deliberately bare
-// (the caller names the variable) so the path is never echoed.
-func ensureArtifactDir(dir string) error {
+// ensureStorageDir creates a service-owned storage root with an explicit
+// owner-only mode, verifies it is a directory and proves it is writable with a
+// short-lived probe file. It is shared by the artifact and build-cache roots and
+// is called once at startup; the returned error is deliberately bare (the caller
+// names the variable) so the path is never echoed.
+func ensureStorageDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -839,12 +859,12 @@ func ensureArtifactDir(dir string) error {
 	if !info.IsDir() {
 		return errors.New("not a directory")
 	}
-	// Tighten an existing directory to 0700: artifacts are service-owned and
-	// must not be readable by other host accounts.
+	// Tighten an existing directory to 0700: artifacts and build caches are
+	// service-owned and must not be readable by other host accounts.
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
-	probe, err := os.CreateTemp(dir, ".aegis-artifact-probe-*")
+	probe, err := os.CreateTemp(dir, ".aegis-storage-probe-*")
 	if err != nil {
 		return err
 	}
@@ -855,6 +875,41 @@ func ensureArtifactDir(dir string) error {
 		return closeErr
 	}
 	return removeErr
+}
+
+// loadBuildCache parses the optional build-cache settings. Like the artifact
+// root, the directory is the master switch: unset disables restore and save
+// without changing any build behavior. A configured root is created (0700) and
+// probed for writability now, so a bad mount fails startup with a message that
+// names the variable but never echoes the path. The per-entry limits are
+// validated even while the feature is disabled so a later enable cannot start
+// with a silently ignored value.
+func loadBuildCache(c *Config) error {
+	root := strings.TrimSpace(os.Getenv("AEGIS_BUILD_CACHE_DIR"))
+	if root == "" {
+		c.BuildCacheDir = ""
+	} else {
+		if len(root) > 4096 || !utf8.ValidString(root) || strings.IndexFunc(root, unicode.IsControl) >= 0 {
+			return errors.New("AEGIS_BUILD_CACHE_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+		}
+		if err := ensureStorageDir(root); err != nil {
+			return errors.New("AEGIS_BUILD_CACHE_DIR must name a directory the service can create and write")
+		}
+		c.BuildCacheDir = root
+	}
+	maxBytes, err := parseBytes("AEGIS_BUILD_CACHE_MAX_BYTES", "1g")
+	if err != nil {
+		return err
+	}
+	if maxBytes < 1<<20 || maxBytes > 10<<30 {
+		return errors.New("AEGIS_BUILD_CACHE_MAX_BYTES must be between 1MiB and 10GiB")
+	}
+	c.BuildCacheMaxBytes = maxBytes
+	c.BuildCacheMaxFiles, err = intInRange("AEGIS_BUILD_CACHE_MAX_FILES", "10000", 1, 100000)
+	if err != nil {
+		return err
+	}
+	return nil
 }
 
 // parseBool accepts only the explicit boolean spellings; an empty value falls

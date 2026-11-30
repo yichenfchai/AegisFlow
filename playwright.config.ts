@@ -24,6 +24,13 @@ const oidcProviderBase = `http://127.0.0.1:${oidcProviderPort}`
 // proves the real collect -> serve -> download path.
 const e2eArtifactDir = join(tmpdir(), `aegis-e2e-artifacts-${randomBytes(6).toString('hex')}`)
 
+// Build cache (batch 2, per-project/branch restore/save) for the disposable E2E
+// backend: a per-run unique temp directory, created and probed by the config
+// layer at startup. Enabling it keeps `project.cachePaths` writable in E2E; the
+// specs that create projects never configure cache paths, so the cache stays
+// inert for the existing suite (no behavior change, 36 cases unchanged).
+const e2eBuildCacheDir = join(tmpdir(), `aegis-e2e-build-cache-${randomBytes(6).toString('hex')}`)
+
 export default defineConfig({
   testDir: './tests/e2e',
   // The SSO spec needs the fake provider and OIDC-enabled backend, so it is
@@ -90,6 +97,9 @@ export default defineConfig({
         // directory. An unset value would keep the feature disabled (the
         // production default) and the artifact spec would fail.
         AEGIS_ARTIFACT_DIR: e2eArtifactDir,
+        // Build-cache storage for the same disposable run; a per-run directory
+        // keeps cache entries from leaking between runs.
+        AEGIS_BUILD_CACHE_DIR: e2eBuildCacheDir,
         // Optional fake-provider SSO (see AEGIS_E2E_OIDC above). The redirect
         // URL is the browser-visible Vite origin, which proxies /api to the
         // backend; the issuer is the local throwaway provider.

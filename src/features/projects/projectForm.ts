@@ -49,6 +49,10 @@ export const MAX_STAGE_COMMAND_BYTES = 4096
 export const MAX_ARTIFACT_PATHS = 10
 export const MAX_ARTIFACT_PATH_BYTES = 256
 
+/** 构建缓存 glob 的字段边界，与后端 projects.normalizeCachePaths 保持一致。 */
+export const MAX_CACHE_PATHS = 10
+export const MAX_CACHE_PATH_BYTES = 256
+
 /** 项目编辑页里一个阶段的可编辑值（原始输入，提交前统一 trim）。 */
 export interface ProjectStageValue {
   name: string
@@ -65,6 +69,8 @@ export interface ProjectFormValues {
   stages: ProjectStageValue[]
   /** 构建产物 glob（原始行，提交前 trim；空列表表示不收集）。 */
   artifactPaths: string[]
+  /** 构建缓存 glob（原始行，提交前 trim；空列表表示不使用构建缓存）。 */
+  cachePaths: string[]
   visibility: ProjectVisibility
 }
 
@@ -131,37 +137,48 @@ export function stagesEqual(left: ProjectStage[], right: ProjectStage[]): boolea
 }
 
 /**
- * 单条产物 glob 校验：返回中文错误，空字符串表示通过。规则与后端一致——
- * trim 后 1-256 字节、相对路径（无绝对路径/盘符）、无 `..`/`.`/空段、无反斜杠、
- * 无控制字符；`*`/`?`/`**` 是允许的 glob 元字符，未闭合的 `[`/`{` 在客户端先拦。
+ * 单条工作区 glob 校验（产物路径与缓存路径共用同一套规则）：返回中文错误，
+ * 空字符串表示通过。规则与后端一致——trim 后 1-256 字节、相对路径（无绝对
+ * 路径/盘符）、无 `..`/`.`/空段、无反斜杠、无控制字符；`*`/`?`/`**` 是允许的
+ * glob 元字符，未闭合的 `[`/`{` 在客户端先拦。label 决定错误文案里的“产物/缓存”。
  */
-export function artifactPathError(raw: string): string {
+function workspacePathError(label: '产物' | '缓存', raw: string, maxBytes: number): string {
   const value = raw.trim()
-  if (byteLength(value) < 1 || byteLength(value) > MAX_ARTIFACT_PATH_BYTES) {
-    return `产物路径需为 1-${MAX_ARTIFACT_PATH_BYTES} 字节`
+  if (byteLength(value) < 1 || byteLength(value) > maxBytes) {
+    return `${label}路径需为 1-${maxBytes} 字节`
   }
   if (hasControlCharacter(value)) {
-    return '产物路径不能包含控制字符'
+    return `${label}路径不能包含控制字符`
   }
   if (value.includes('\\')) {
-    return "产物路径使用 '/' 分隔，不能包含反斜杠"
+    return `${label}路径使用 '/' 分隔，不能包含反斜杠`
   }
   if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) {
-    return '产物路径必须是相对于构建工作目录的相对路径'
+    return `${label}路径必须是相对于构建工作目录的相对路径`
   }
   const segments = value.split('/')
   if (segments.some((segment) => segment === '')) {
-    return '产物路径不能包含空段（连续的 / 或结尾的 /）'
+    return `${label}路径不能包含空段（连续的 / 或结尾的 /）`
   }
   if (segments.some((segment) => segment === '..' || segment === '.')) {
-    return "产物路径不能包含 '.' 或 '..' 段"
+    return `${label}路径不能包含 '.' 或 '..' 段`
   }
   const brackets = (value.match(/\[/g)?.length ?? 0) - (value.match(/\]/g)?.length ?? 0)
   const braces = (value.match(/\{/g)?.length ?? 0) - (value.match(/\}/g)?.length ?? 0)
   if (brackets !== 0 || braces !== 0) {
-    return '产物路径的 glob 语法不完整（[ ] 或 { } 未闭合）'
+    return `${label}路径的 glob 语法不完整（[ ] 或 { } 未闭合）`
   }
   return ''
+}
+
+/** 单条产物路径校验（批次 H3）。 */
+export function artifactPathError(raw: string): string {
+  return workspacePathError('产物', raw, MAX_ARTIFACT_PATH_BYTES)
+}
+
+/** 单条缓存路径校验（构建缓存）。 */
+export function cachePathError(raw: string): string {
+  return workspacePathError('缓存', raw, MAX_CACHE_PATH_BYTES)
 }
 
 /** 产物 glob 列表校验：数量与逐条规则；返回首条中文错误，空字符串表示通过。 */
@@ -176,13 +193,36 @@ export function projectArtifactPathsError(paths: string[]): string {
   return ''
 }
 
+/** 缓存 glob 列表校验：数量与逐条规则；返回首条中文错误，空字符串表示通过。 */
+export function projectCachePathsError(paths: string[]): string {
+  if (paths.length > MAX_CACHE_PATHS) {
+    return `构建缓存路径最多 ${MAX_CACHE_PATHS} 个`
+  }
+  for (const path of paths) {
+    const invalid = cachePathError(path)
+    if (invalid) return invalid
+  }
+  return ''
+}
+
 /** 把产物列表序列化为 create/PATCH 载荷：逐条 trim，丢弃空白行。 */
 export function serializeArtifactPaths(paths: string[]): string[] {
   return paths.map((path) => path.trim()).filter((path) => path !== '')
 }
 
+/** 把缓存列表序列化为 create/PATCH 载荷：逐条 trim，丢弃空白行。 */
+export function serializeCachePaths(paths: string[]): string[] {
+  return paths.map((path) => path.trim()).filter((path) => path !== '')
+}
+
 /** 比较两份产物列表（顺序敏感）；用于只把真正变化的 artifactPaths 放进 PATCH。 */
 export function artifactPathsEqual(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false
+  return left.every((path, index) => path === right[index])
+}
+
+/** 比较两份缓存列表（顺序敏感）；用于只把真正变化的 cachePaths 放进 PATCH。 */
+export function cachePathsEqual(left: string[], right: string[]): boolean {
   if (left.length !== right.length) return false
   return left.every((path, index) => path === right[index])
 }
@@ -231,6 +271,8 @@ export function projectFormError(values: ProjectFormValues): string {
   }
   const artifactPathsInvalid = projectArtifactPathsError(serializeArtifactPaths(values.artifactPaths))
   if (artifactPathsInvalid) return artifactPathsInvalid
+  const cachePathsInvalid = projectCachePathsError(serializeCachePaths(values.cachePaths))
+  if (cachePathsInvalid) return cachePathsInvalid
   return projectStagesError(values.stages)
 }
 
@@ -240,8 +282,11 @@ export function projectWriteError(cause: unknown, action: '创建' | '保存'): 
     if (cause.code === 'artifact_paths_disabled') {
       return '服务端未配置构建产物存储（AEGIS_ARTIFACT_DIR），暂时不能保存构建产物路径；请清空后再保存，或联系管理员开启产物存储。'
     }
+    if (cause.code === 'cache_paths_disabled') {
+      return '服务端未配置构建缓存存储（AEGIS_BUILD_CACHE_DIR），暂时不能保存缓存路径；请清空后再保存，或联系管理员开启构建缓存。'
+    }
     if (cause.status === 400) {
-      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/http/git@ URL 或绝对路径且不得内联用户名或密码（保存私有仓库凭据时仅允许 https 或本机回环 http）；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节且不含控制字符、唯一，命令 1-4096 字节非空且除换行/回车/制表符外不含控制字符；构建产物路径最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
+      return '字段不合法：名称 3-64 字节且不含路径字符；仓库地址须为 https/http/git@ URL 或绝对路径且不得内联用户名或密码（保存私有仓库凭据时仅允许 https 或本机回环 http）；分支为普通 git 引用名；构建命令为单行且不超过 512 字节；阶段最多 20 个，名称 1-64 字节且不含控制字符、唯一，命令 1-4096 字节非空且除换行/回车/制表符外不含控制字符；构建产物路径与构建缓存路径各最多 10 个相对 glob，每个 1-256 字节且不含 ..、反斜杠或控制字符'
     }
     if (cause.status === 403) return `没有${action}权限：私有项目需要是维护者`
     if (cause.status === 404) return '项目不存在或不可见（私有项目需要是成员）'

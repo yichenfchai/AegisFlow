@@ -6,18 +6,20 @@ Imports one AegisFlow tenant export (see export-tenant.ps1) into a database.
 .DESCRIPTION
 Validates the export manifest, every CSV checksum and every CSV header, checks
 that the target schema is new enough, then imports all rows in one transaction.
-Ordering is foreign-key safe (schema v25 order: tenants, auth, projects,
-project_repo_credentials, project_build_stages, project_artifact_paths, builds,
-build_log_events, build_stages, build_artifacts, deployment targets, reviews,
-deployments, approvals, scans, knowledge docs, secrets, project policies,
-project_members). The transaction also compares every imported table row count
-with the manifest and verifies the tenant row/slug, so a partial or damaged
-export rolls back without leaving a half-imported tenant.
+Ordering is foreign-key safe (schema v26 order: tenants, auth, projects,
+project_repo_credentials, project_build_stages, project_artifact_paths,
+project_cache_paths, builds, build_log_events, build_stages, build_artifacts,
+deployment targets, reviews, deployments, approvals, scans, knowledge docs,
+secrets, project policies, project_members). The transaction also compares every
+imported table row count with the manifest and verifies the tenant row/slug, so a
+partial or damaged export rolls back without leaving a half-imported tenant.
 
 Exports made before schema v23 are rejected: they list only the 20 v19-era
 tables and would silently omit project_repo_credentials, project_build_stages,
-project_artifact_paths, build_stages and build_artifacts. Re-export from a
-migrated database with the current export-tenant.ps1 instead. Importing a
+project_artifact_paths, build_stages and build_artifacts. Exports made before
+schema v26 are also rejected because the manifest is missing
+project_cache_paths (the import requires the complete current table set);
+re-export from a v26 source with the current export-tenant.ps1. Importing a
 pre-v25 export into a v25+ database backfills the imported credential rows'
 repo_url from projects.repo_url (the same backfill the v25 migration performs),
 because the older export has no repo_url column.
@@ -25,7 +27,10 @@ because the older export has no repo_url column.
 Only build_artifacts rows are imported; the artifact FILES under
 AEGIS_ARTIFACT_DIR are not part of the export and must be restored separately,
 otherwise artifact downloads keep returning 404. Deployments keep their
-artifact snapshot columns (schema v24) exactly as exported.
+artifact snapshot columns (schema v24) exactly as exported. Build-cache files
+under AEGIS_BUILD_CACHE_DIR are never part of the export: only the
+project_cache_paths configuration rows are, and a cache is a disposable
+optimization that the target rebuilds on demand.
 
 Safety rules:
   * the target database must already be migrated (schema >= manifest

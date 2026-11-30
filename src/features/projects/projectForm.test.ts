@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
   MAX_ARTIFACT_PATHS,
+  MAX_CACHE_PATHS,
   MAX_PROJECT_STAGES,
   artifactPathError,
   artifactPathsEqual,
+  cachePathError,
+  cachePathsEqual,
   projectArtifactPathsError,
+  projectCachePathsError,
   projectFormError,
   projectStagesError,
   serializeArtifactPaths,
+  serializeCachePaths,
   serializeStages,
   stagesEqual,
   type ProjectFormValues,
@@ -23,6 +28,7 @@ function values(overrides: Partial<ProjectFormValues> = {}): ProjectFormValues {
     buildCommand: 'echo hello',
     stages: [],
     artifactPaths: [],
+    cachePaths: [],
     visibility: 'public',
     ...overrides,
   }
@@ -239,6 +245,63 @@ describe('projectArtifactPathsError and serialization', () => {
   it('surfaces the first invalid artifact path through projectFormError', () => {
     expect(projectFormError(values({ artifactPaths: ['out/**', '../escape'] }))).toBe(
       "产物路径不能包含 '.' 或 '..' 段",
+    )
+  })
+})
+
+describe('cachePathError (build cache)', () => {
+  it('accepts relative globs with *, ? and **', () => {
+    for (const path of ['node_modules/**', '.cache/*.bin', 'build/?.log', 'vendor/pkg/**']) {
+      expect(cachePathError(path)).toBe('')
+    }
+  })
+
+  it('rejects absolute paths, traversal, backslashes, empty segments and controls', () => {
+    expect(cachePathError('/abs/**')).toBe('缓存路径必须是相对于构建工作目录的相对路径')
+    expect(cachePathError('C:/cache/**')).toBe('缓存路径必须是相对于构建工作目录的相对路径')
+    expect(cachePathError('../outside/**')).toBe("缓存路径不能包含 '.' 或 '..' 段")
+    expect(cachePathError('./cache/**')).toBe("缓存路径不能包含 '.' 或 '..' 段")
+    expect(cachePathError('cache\\payload.bin')).toBe("缓存路径使用 '/' 分隔，不能包含反斜杠")
+    expect(cachePathError('cache//payload.bin')).toBe('缓存路径不能包含空段（连续的 / 或结尾的 /）')
+    expect(cachePathError('cache/')).toBe('缓存路径不能包含空段（连续的 / 或结尾的 /）')
+    expect(cachePathError('cache/\u0001bad')).toBe('缓存路径不能包含控制字符')
+    expect(cachePathError('cache/\u0085bad')).toBe('缓存路径不能包含控制字符')
+  })
+
+  it('rejects blank, over-long and malformed glob patterns', () => {
+    expect(cachePathError('  ')).toBe('缓存路径需为 1-256 字节')
+    expect(cachePathError('x'.repeat(257))).toBe('缓存路径需为 1-256 字节')
+    expect(cachePathError('cache/[unclosed')).toBe('缓存路径的 glob 语法不完整（[ ] 或 { } 未闭合）')
+    expect(cachePathError('cache/{a,b')).toBe('缓存路径的 glob 语法不完整（[ ] 或 { } 未闭合）')
+  })
+})
+
+describe('projectCachePathsError and serialization', () => {
+  it('accepts an empty list (no build cache)', () => {
+    expect(projectCachePathsError([])).toBe('')
+  })
+
+  it('rejects more than the documented maximum', () => {
+    const paths = Array.from({ length: MAX_CACHE_PATHS + 1 }, (_, index) => `cache/${index}/**`)
+    expect(projectCachePathsError(paths)).toBe(`构建缓存路径最多 ${MAX_CACHE_PATHS} 个`)
+  })
+
+  it('trims and drops blank rows before sending the PATCH payload', () => {
+    expect(serializeCachePaths([' node_modules/** ', '  ', '.cache/**'])).toEqual(['node_modules/**', '.cache/**'])
+    expect(JSON.stringify({ cachePaths: serializeCachePaths([' node_modules/** ']) })).toBe(
+      '{"cachePaths":["node_modules/**"]}',
+    )
+  })
+
+  it('compares order-sensitively for the change-only PATCH', () => {
+    expect(cachePathsEqual(['cache/**'], ['cache/**'])).toBe(true)
+    expect(cachePathsEqual(['cache/**', 'dist/**'], ['dist/**', 'cache/**'])).toBe(false)
+    expect(cachePathsEqual([], [])).toBe(true)
+  })
+
+  it('surfaces the first invalid cache path through projectFormError', () => {
+    expect(projectFormError(values({ cachePaths: ['cache/**', '../escape'] }))).toBe(
+      "缓存路径不能包含 '.' 或 '..' 段",
     )
   })
 })

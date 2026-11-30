@@ -873,3 +873,168 @@ func TestProjectArtifactPaths(t *testing.T) {
 		}
 	}
 }
+
+// TestProjectCachePaths covers the batch-2 project-side build-cache
+// configuration: the storage-disabled rejection (create and update), the shared
+// relative-glob field bounds under the cache labels, create/update replacement
+// semantics, ordered reads (detail, list page and the worker accessor), the
+// empty list meaning "no build cache", archived read-only behavior and that the
+// rendered globs never reach the audit detail.
+func TestProjectCachePaths(t *testing.T) {
+	s, db := testService(t)
+	ctx := context.Background()
+
+	// Without configured cache storage the feature stays closed: a non-empty
+	// list is rejected with the dedicated error, an empty list is accepted (a
+	// project can exist before the operator enables the cache).
+	if _, err := s.Create(ctx, testActor, Input{Name: "disabled-cache", CachePaths: []string{"node_modules/**"}}); !errors.Is(err, ErrCachePathsDisabled) {
+		t.Fatalf("cache paths without storage error = %v", err)
+	}
+	plain, err := s.Create(ctx, testActor, Input{Name: "plain-cache"})
+	if err != nil || plain.CachePaths == nil || len(plain.CachePaths) != 0 {
+		t.Fatalf("project without cache paths = %+v err=%v", plain.CachePaths, err)
+	}
+	if _, err = s.Update(ctx, testActor, plain.ID, Patch{CachePaths: &[]string{"node_modules/**"}}); !errors.Is(err, ErrCachePathsDisabled) {
+		t.Fatalf("cache path update without storage error = %v", err)
+	}
+
+	// From here on cache storage is enabled for the service.
+	enabled := New(db).WithCachePathsEnabled(true)
+	invalid := [][]string{
+		{""},
+		{"   "},
+		{strings.Repeat("x", maxCachePathBytes+1)},
+		{"/abs/path/**"},
+		{"C:/cache/**"},
+		{"../outside/**"},
+		{"out/../../outside/**"},
+		{"./out/**"},
+		{"out//report.txt"},
+		{"out/"},
+		{"out\\report.txt"},
+		{"out/\x01bad/**"},
+		{"out/[unclosed"},
+	}
+	for i, paths := range invalid {
+		if _, err := enabled.Create(ctx, testActor, Input{Name: fmt.Sprintf("invalid-cache-%d", i), CachePaths: paths}); !errors.Is(err, ErrValidation) {
+			t.Fatalf("Create with invalid cachePaths[%d] error = %v", i, err)
+		}
+	}
+	tooMany := make([]string, maxProjectCachePaths+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("cache/%d/**", i)
+	}
+	if _, err := enabled.Create(ctx, testActor, Input{Name: "too-many-cache", CachePaths: tooMany}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("11 cache paths error = %v", err)
+	}
+	// The shared validator names the cache field, so a client can tell which
+	// list failed.
+	errText := ""
+	if _, err = enabled.Create(ctx, testActor, Input{Name: "cache-label", CachePaths: []string{"../escape"}}); err != nil {
+		errText = err.Error()
+	}
+	if !strings.Contains(errText, "cache path 1") {
+		t.Fatalf("cache path validation error does not name the cache list: %q", errText)
+	}
+
+	// Valid globs are trimmed and stored in position order; the response always
+	// carries an array.
+	project, err := enabled.Create(ctx, testActor, Input{Name: "cache-project", CachePaths: []string{" node_modules/** ", ".cache/*.bin", "dist/**"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPaths := []string{"node_modules/**", ".cache/*.bin", "dist/**"}
+	if len(project.CachePaths) != len(wantPaths) {
+		t.Fatalf("created cachePaths = %+v", project.CachePaths)
+	}
+	for i, want := range wantPaths {
+		if project.CachePaths[i] != want {
+			t.Fatalf("created cachePaths[%d] = %q, want %q", i, project.CachePaths[i], want)
+		}
+	}
+	got, err := enabled.Get(ctx, testActor, project.ID)
+	if err != nil || len(got.CachePaths) != 3 || got.CachePaths[2] != "dist/**" {
+		t.Fatalf("Get cachePaths = %+v err=%v", got.CachePaths, err)
+	}
+	workerPaths, err := enabled.CachePaths(ctx, project.ID)
+	if err != nil || len(workerPaths) != 3 || workerPaths[0] != "node_modules/**" || workerPaths[2] != "dist/**" {
+		t.Fatalf("worker cachePaths = %+v err=%v", workerPaths, err)
+	}
+	list, _, err := enabled.List(ctx, testActor, "", 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range list {
+		if item.ID == project.ID {
+			found = len(item.CachePaths) == 3 && item.CachePaths[0] == "node_modules/**"
+		}
+	}
+	if !found {
+		t.Fatalf("list did not return the project's cache paths: %+v", list)
+	}
+
+	// A patch replaces the whole ordered list; a subsequent failed validation
+	// leaves the stored list untouched.
+	replaced := []string{"build/cache.bin", ".cache/**"}
+	updated, err := enabled.Update(ctx, testActor, project.ID, Patch{CachePaths: &replaced})
+	if err != nil || len(updated.CachePaths) != 2 || updated.CachePaths[0] != "build/cache.bin" {
+		t.Fatalf("cache path replacement = %+v err=%v", updated.CachePaths, err)
+	}
+	reloaded, err := enabled.Get(ctx, testActor, project.ID)
+	if err != nil || len(reloaded.CachePaths) != 2 || reloaded.CachePaths[1] != ".cache/**" {
+		t.Fatalf("reloaded cache paths = %+v err=%v", reloaded.CachePaths, err)
+	}
+	bad := []string{"../escape"}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{CachePaths: &bad}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("invalid cache path update error = %v", err)
+	}
+	if reloaded, err = enabled.Get(ctx, testActor, project.ID); err != nil || len(reloaded.CachePaths) != 2 {
+		t.Fatalf("failed update changed cache paths: %+v err=%v", reloaded.CachePaths, err)
+	}
+	// A non-nil pointer to an empty list clears the configuration.
+	emptyPaths := []string{}
+	cleared, err := enabled.Update(ctx, testActor, project.ID, Patch{CachePaths: &emptyPaths})
+	if err != nil || len(cleared.CachePaths) != 0 || cleared.CachePaths == nil {
+		t.Fatalf("clear cache paths = %+v err=%v", cleared.CachePaths, err)
+	}
+
+	// Archived projects are read-only for cache edits too.
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{CachePaths: &replaced}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cache edit on archived project error = %v", err)
+	}
+	if _, err = enabled.Update(ctx, testActor, project.ID, Patch{Archived: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Audit detail stays "fields updated": the concrete globs never enter audit.
+	var details []string
+	rows, err := db.QueryContext(ctx, `SELECT detail FROM auth_audit WHERE action='project.update'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var detail string
+		if err = rows.Scan(&detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(details) == 0 {
+		t.Fatal("no project.update audit rows")
+	}
+	for _, detail := range details {
+		for _, cachePath := range append(append([]string{}, wantPaths...), replaced...) {
+			if strings.Contains(detail, cachePath) {
+				t.Fatalf("project audit detail leaked a cache glob: %q", detail)
+			}
+		}
+	}
+}

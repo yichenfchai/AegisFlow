@@ -10,25 +10,28 @@ single REPEATABLE READ, READ ONLY transaction, so all files come from one
 consistent snapshot even while other tenants keep working; stop writes to the
 exported tenant if you need a quiescent export for a migration rehearsal.
 
-Exported tables (foreign-key-safe order, schema v25):
+Exported tables (foreign-key-safe order, schema v26):
   tenants, auth_users, auth_audit, projects, project_repo_credentials,
-  project_build_stages, project_artifact_paths, builds, build_log_events,
-  build_stages, build_artifacts, deployment_targets, reviews,
+  project_build_stages, project_artifact_paths, project_cache_paths, builds,
+  build_log_events, build_stages, build_artifacts, deployment_targets, reviews,
   review_external_results, review_notifications, deployments, deployment_events,
   approvals, approval_notifications, scans, security_events, knowledge_docs,
   secrets, project_policies, project_members.
 
 The v21-v23 tables store no tenant_id: project_repo_credentials,
-project_build_stages and project_artifact_paths are scoped through their project
-row, build_stages and build_artifacts through their build row (like
-build_log_events and project_members). project_members is exported even though it
-has no tenant_id column so project membership survives a tenant move.
-deployments is exported with the v24 artifact snapshot columns, and
-project_repo_credentials with the v25 repo_url URL binding, through SELECT *.
+project_build_stages, project_artifact_paths and project_cache_paths are scoped
+through their project row, build_stages and build_artifacts through their build
+row (like build_log_events and project_members). project_members is exported even
+though it has no tenant_id column so project membership survives a tenant move.
+deployments is exported with the v24 artifact snapshot columns,
+project_repo_credentials with the v25 repo_url URL binding, and projects with the
+v26 build-cache globs (project_cache_paths), through SELECT *.
 
 Importing a pre-v25 export into a v25+ database re-runs the v25 URL backfill for
 the imported credential rows (repo_url = projects.repo_url); an export made by a
-pre-v23 script is rejected because it would silently omit the new tables' rows.
+pre-v23 script is rejected because it would silently omit the new tables' rows,
+and a pre-v26 export is rejected because it lacks the project_cache_paths table
+(set changes require a re-export from the current release).
 
 Deliberately excluded: auth_sessions, auth_refresh_tokens and
 oidc_login_states are short-lived session/one-time state; users sign in again
@@ -267,7 +270,7 @@ function Invoke-ExportMain {
                 'secrets.ciphertext, deployment_targets.secret_cipher and project_repo_credentials.ciphertext are sealed with AEGIS_SECRET_KEY: import/decryption requires the same key and, during a rotation, AEGIS_SECRET_KEY_PREVIOUS.',
                 'auth_users.password_hash is the stored bcrypt hash, never a plaintext password.',
                 'Import with import-tenant.ps1 into a database already migrated to at least schemaVersion; project_members is exported even though it has no tenant_id column.',
-                'The v21-v23 tables project_repo_credentials, project_build_stages, project_artifact_paths, build_stages and build_artifacts are included (scoped through their parent project/build); importing a pre-v25 export into v25+ backfills project_repo_credentials.repo_url from projects.repo_url.',
+                'The v21-v23 tables project_repo_credentials, project_build_stages, project_artifact_paths, build_stages and build_artifacts are included (scoped through their parent project/build), the v26 table project_cache_paths is included with the other project configuration, and projects carry the v26 cache globs; importing a pre-v25 export into v25+ backfills project_repo_credentials.repo_url from projects.repo_url.',
                 'Only build_artifacts rows are exported, not the artifact files under AEGIS_ARTIFACT_DIR; back those files up separately or downloads return 404 after import.',
                 'The .sha256 values cover the CSV files as exported; import-tenant.ps1 verifies them before writing anything.'
             )

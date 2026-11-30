@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -1094,5 +1095,100 @@ func TestRepoCredentialURLBindingMigrationUpgradesExistingDeployment(t *testing.
 	var newURL string
 	if err := db.QueryRowContext(ctx, `SELECT repo_url FROM project_repo_credentials WHERE project_id=$1`, newProjectID).Scan(&newURL); err != nil || newURL != "https://git.example.com/team/new.git" {
 		t.Fatalf("new credential repo_url = %q err=%v", newURL, err)
+	}
+}
+
+// TestProjectCachePathMigrationUpgradesExistingDeployment replays the schema up
+// to v25 (the state every deployment of the previous release runs before this
+// batch), seeds existing projects and artifact glob configuration, then applies
+// v26 and asserts the additive per-project build-cache configuration table: the
+// column types and nullability, the composite primary key, the ON DELETE CASCADE
+// project foreign key, position ordering, and that the pre-existing rows are
+// untouched. The cache itself is not a database object, so no build table is
+// expected.
+func TestProjectCachePathMigrationUpgradesExistingDeployment(t *testing.T) {
+	db := testutil.OpenPostgres(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		for _, statement := range Migrations[i] {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				t.Fatalf("seed migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version,applied_at) VALUES($1,$2)`, i+1, time.Now().Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const projectID = "cache-project-1"
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,tenant_id,name,status,created_at,updated_at,build_command)
+		VALUES($1,$2,'cache-project','active',100,100,'echo ok')`, projectID, seedTenantID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_artifact_paths(project_id,position,path) VALUES($1,0,'out/**')`, projectID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(ctx, db); err != nil {
+		t.Fatalf("apply build-cache migration over existing rows: %v", err)
+	}
+	// The earlier configuration tables are untouched by the additive migration.
+	var artifactPath string
+	if err := db.QueryRowContext(ctx, `SELECT path FROM project_artifact_paths WHERE project_id=$1 AND position=0`, projectID).Scan(&artifactPath); err != nil || artifactPath != "out/**" {
+		t.Fatalf("existing project artifact path = %q err=%v", artifactPath, err)
+	}
+
+	for column, want := range map[string]columnInfo{
+		"project_id": {dataType: "text", isNullable: "NO"},
+		"position":   {dataType: "integer", isNullable: "NO"},
+		"path":       {dataType: "text", isNullable: "NO"},
+	} {
+		info, ok := columnState(t, db, "project_cache_paths", column)
+		if !ok || info != want {
+			t.Fatalf("project_cache_paths.%s = %+v (exists=%v), want %+v", column, info, ok, want)
+		}
+	}
+
+	// The composite primary key makes one row per position possible and a
+	// duplicate position impossible.
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_cache_paths(project_id,position,path) VALUES($1,0,'node_modules/**')`, projectID); err != nil {
+		t.Fatalf("insert project cache path: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_cache_paths(project_id,position,path) VALUES($1,0,'dist/**')`, projectID); err == nil {
+		t.Fatal("duplicate project cache path position accepted")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_cache_paths(project_id,position,path) VALUES($1,1,'.cache/**')`, projectID); err != nil {
+		t.Fatalf("insert second project cache path: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT position,path FROM project_cache_paths WHERE project_id=$1 ORDER BY position`, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ordered []string
+	for rows.Next() {
+		var position int
+		var configuredPath string
+		if err = rows.Scan(&position, &configuredPath); err != nil {
+			t.Fatal(err)
+		}
+		ordered = append(ordered, fmt.Sprintf("%d:%s", position, configuredPath))
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ordered, ",") != "0:node_modules/**,1:.cache/**" {
+		t.Fatalf("project cache paths in position order = %v", ordered)
+	}
+
+	// The project foreign key cascades on delete.
+	if _, err := db.ExecContext(ctx, `DELETE FROM projects WHERE id=$1`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_cache_paths`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("project cache paths after project delete = %d err=%v (ON DELETE CASCADE missing)", remaining, err)
 	}
 }

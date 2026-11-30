@@ -721,6 +721,23 @@ var Migrations = [][]string{{
 	// in the worker (empty binding = fail closed), not in the database.
 	`ALTER TABLE project_repo_credentials ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
 	`UPDATE project_repo_credentials c SET repo_url = p.repo_url FROM projects p WHERE p.id = c.project_id`,
+}, {
+	// Per-project/branch build cache (batch 2, "构建缓存"). project_cache_paths is
+	// the project-level ordered glob list (0-10 relative patterns) that the worker
+	// restores before the first stage and saves after a successful build. The
+	// cache itself is deliberately not a database object: it lives only as
+	// directories under AEGIS_BUILD_CACHE_DIR keyed by project id and a hash of
+	// the branch, so deleting a project cascades the configuration rows while an
+	// operator (or a later GC) may clean the orphaned cache directories. Like
+	// project_artifact_paths the table omits tenant_id: the parent project row
+	// carries the tenant and every read goes through the same visibility
+	// predicate. This is a purely additive migration (new table only), so it can
+	// roll out with the previous release.
+	`CREATE TABLE project_cache_paths (
+	 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+	 position INTEGER NOT NULL,
+	 path TEXT NOT NULL,
+	 PRIMARY KEY (project_id, position))`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

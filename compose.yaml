@@ -92,6 +92,18 @@ x-api: &api
     AEGIS_ARTIFACT_DIR: ${AEGIS_ARTIFACT_DIR-/var/lib/aegisflow/artifacts}
     AEGIS_ARTIFACT_MAX_BYTES: ${AEGIS_ARTIFACT_MAX_BYTES:-512m}
     AEGIS_ARTIFACT_MAX_FILES: ${AEGIS_ARTIFACT_MAX_FILES:-1000}
+    # Build cache (batch 2). The default enables restore/save into the shared
+    # named volume declared below (an unset variable in a plain non-compose
+    # deployment keeps the feature disabled); set AEGIS_BUILD_CACHE_DIR to an
+    # empty value explicitly (`AEGIS_BUILD_CACHE_DIR= docker compose ...`) to
+    # disable it. The cache is a best-effort optimization: a save/restore failure
+    # only warns and never changes the build. Both replicas mount the same volume
+    # so they share cache entries; on multiple hosts use a shared filesystem (see
+    # deploy/README.md "构建缓存存储"). Entries are disposable and are not
+    # backed up; the per-project/branch caps are:
+    AEGIS_BUILD_CACHE_DIR: ${AEGIS_BUILD_CACHE_DIR-/var/lib/aegisflow/build-cache}
+    AEGIS_BUILD_CACHE_MAX_BYTES: ${AEGIS_BUILD_CACHE_MAX_BYTES:-1g}
+    AEGIS_BUILD_CACHE_MAX_FILES: ${AEGIS_BUILD_CACHE_MAX_FILES:-10000}
     # Per-address login quota (1-1000). The production default is 10; raise it
     # only for test environments that drive several accounts from one address.
     AEGIS_LOGIN_RATE_LIMIT: ${AEGIS_LOGIN_RATE_LIMIT:-10}
@@ -161,6 +173,9 @@ x-api: &api
   # empty named volume inherits writable ownership on first use.
   volumes:
     - artifacts-data:/var/lib/aegisflow/artifacts
+    # Build-cache storage (batch 2), shared by both replicas so a cache saved by
+    # the lease-holding worker is found by the next build regardless of replica.
+    - build-cache-data:/var/lib/aegisflow/build-cache
 services:
   postgres:
     image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -213,6 +228,9 @@ volumes:
   # Build artifacts (batch H3) for the single-node sample. No retention/GC in
   # this batch: monitor its size and archive/clean it as an operator task.
   artifacts-data:
+  # Build cache (batch 2) for the single-node sample. Disposable: no
+  # retention/GC and no backup required; it only accelerates repeated builds.
+  build-cache-data:
 
 # ---------------------------------------------------------------------------
 # Optional container sandbox (NOT enabled by default)

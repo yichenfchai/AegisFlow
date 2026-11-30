@@ -161,6 +161,15 @@ type Service struct {
 	artifactRoot     string
 	artifactMaxBytes int64
 	artifactMaxFiles int
+	// Build-cache storage (batch 2). buildCacheRoot empty disables restore and
+	// save entirely; the per-entry limits always have the documented defaults.
+	// cacheLockTimeout/cacheLockRetry are zero in production (the documented
+	// 30s/100ms defaults apply); tests shrink them.
+	buildCacheRoot     string
+	buildCacheMaxBytes int64
+	buildCacheMaxFiles int
+	cacheLockTimeout   time.Duration
+	cacheLockRetry     time.Duration
 }
 
 // RepoCredential is the plaintext HTTPS-token credential injected into one git

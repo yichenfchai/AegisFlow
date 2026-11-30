@@ -6,7 +6,7 @@ Verifies the AegisFlow PostgreSQL schema after a migration, restore or import.
 .DESCRIPTION
 Runs read-only checks against one database and reports each result. The checks
 are version-aware: the v19 (multi-tenant isolation) baseline is always checked
-for schema >= 19, and the v21-v25 objects are added when the verified version is
+for schema >= 19, and the v21-v26 objects are added when the verified version is
 new enough:
 
   * schema_migrations exists, is contiguous from 1 and (optionally) matches
@@ -28,18 +28,23 @@ new enough:
       artifact_id foreign key with ON DELETE SET NULL, and the partial
       deployments_artifact_idx; build_artifacts_build_idx exists;
   * v25 structure (schema >= 25):
-    - project_repo_credentials.repo_url is NOT NULL text.
+    - project_repo_credentials.repo_url is NOT NULL text;
+  * v26 structure (schema >= 26):
+    - project_cache_paths exists with its NOT NULL text/integer columns,
+      primary key (project_id, position) and ON DELETE CASCADE project foreign
+      key.
 
 Exit codes:
   0  every applicable check passed and the v21-v24 structures were verified
-     (verified version >= 24); when the version is also >= 25 the v25 column is
-     checked. Omit -ExpectedVersion to verify whatever version the database is
-     at, or pass -ExpectedVersion 25 to gate the current release;
+     (verified version >= 24); when the version is also >= 25/>= 26 the v25
+     column / v26 table are checked. Omit -ExpectedVersion to verify whatever
+     version the database is at, or pass -ExpectedVersion 26 to gate the current
+     release;
   1  at least one check failed (script errors exit 1 as well), including an
      -ExpectedVersion newer than the detected schema version;
   2  skipped / only partially verified: the database (or -ExpectedVersion) is
      older than v19, or the verified version is 19-23 and only the v19 baseline
-     was checked. The v21-v25 tables/columns were NOT verified; this is not a
+     was checked. The v21-v26 tables/columns were NOT verified; this is not a
      database failure but it is not the current-release gate either.
 
 A v18 baseline uses the psql checks documented in scripts/ops/README.md; a
@@ -53,18 +58,18 @@ Database to verify (required).
 
 .PARAMETER ExpectedVersion
 Optional migration version the database must be at (the current release schema is
-v25). A value that does not match the detected version fails with exit code 1,
+v26). A value that does not match the detected version fails with exit code 1,
 including a value newer than the detected version. A value below 24 restricts the
-run to the v19 baseline (the v21-v24/v25 checks are skipped) and, when it still
-matches the detected version, the script exits with code 2 instead of claiming
-the current-release structures were verified. A value below 19 makes the script
-skip with exit code 2. Omit to accept any contiguous version and verify the
-structures the database's own version should have.
+run to the v19 baseline (the v21-v24/v25/v26 checks are skipped) and, when it
+still matches the detected version, the script exits with code 2 instead of
+claiming the current-release structures were verified. A value below 19 makes the
+script skip with exit code 2. Omit to accept any contiguous version and verify
+the structures the database's own version should have.
 
 .EXAMPLE
 $env:PGPASSWORD = Get-Content C:\secrets\pg.txt
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/verify-schema.ps1 `
-  -Database aegisflow_restore_drill -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 25
+  -Database aegisflow_restore_drill -Host db.internal -Port 5432 -User aegis_backup -ExpectedVersion 26
 #>
 [CmdletBinding()]
 param(
@@ -103,6 +108,8 @@ $script:MinimumSupportedVersion = 19
 $script:V21To24CheckVersion = 24
 # Version that added project_repo_credentials.repo_url (security fix F1 / v25).
 $script:V25CheckVersion = 25
+# Version that added project_cache_paths (build-cache batch 2 / v26).
+$script:V26CheckVersion = 26
 $script:V21To24Tables = @(
     'project_repo_credentials', 'project_build_stages', 'build_stages',
     'project_artifact_paths', 'build_artifacts'
@@ -362,6 +369,39 @@ function Invoke-V25Checks {
     Add-CheckResult -Ok $ok -Message ("schema-v25 column project_repo_credentials.repo_url is NOT NULL text" + $(if (-not $ok) { $actual } else { '' }))
 }
 
+# Structural check for schema v26: the per-project build-cache glob table added
+# by the build-cache batch (project_cache_paths). Called only when the verified
+# schema version is >= 26. The table is pure configuration; the cache itself is
+# directory-only and is not part of the database schema.
+function Invoke-V26Checks {
+    Write-OpsStage 'v26 structures'
+    Write-OpsLog 'verifying the table added by migration v26'
+    $lines = @(Get-QueryLines -Sql "SELECT table_name || '|' || column_name || '|' || is_nullable || '|' || data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'project_cache_paths' ORDER BY ordinal_position")
+    $columns = @{}
+    foreach ($line in $lines) {
+        if ($line -match '^([a-z][a-z0-9_]*)\|([a-z][a-z0-9_]*)\|(YES|NO)\|([a-z0-9 ]+)$') {
+            $columns[$matches[2]] = [pscustomobject]@{ Nullable = $matches[3]; DataType = $matches[4] }
+        }
+    }
+    foreach ($expected in @(
+        [pscustomobject]@{ Column = 'project_id'; DataType = 'text' },
+        [pscustomobject]@{ Column = 'position'; DataType = 'integer' },
+        [pscustomobject]@{ Column = 'path'; DataType = 'text' }
+    )) {
+        $ok = ($columns.ContainsKey($expected.Column) -and $columns[$expected.Column].Nullable -eq 'NO' -and $columns[$expected.Column].DataType -eq $expected.DataType)
+        Add-CheckResult -Ok $ok -Message ("schema-v26 column project_cache_paths." + $expected.Column + ' is NOT NULL ' + $expected.DataType)
+    }
+    $constraintLines = @(Get-QueryLines -Sql "SELECT c.conname || '|' || c.contype::text || '|' || string_agg(a.attname, ',' ORDER BY k.ord) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum WHERE n.nspname = 'public' AND t.relname = 'project_cache_paths' AND c.contype IN ('p','u') GROUP BY c.conname, c.contype")
+    $primaryKeyOk = $false
+    foreach ($line in $constraintLines) {
+        if ($line -match '^[a-z0-9_]+\|p\|project_id,position$') { $primaryKeyOk = $true }
+    }
+    Add-CheckResult -Ok $primaryKeyOk -Message 'schema-v26 primary key project_cache_paths(project_id, position)'
+    $foreignKeyLines = @(Get-QueryLines -Sql "SELECT a.attname || '|' || r.relname || '|' || ra.attname || '|' || c.confdeltype::text FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum JOIN pg_class r ON r.oid = c.confrelid JOIN LATERAL unnest(c.confkey) WITH ORDINALITY AS rk(attnum, ord) ON rk.ord = k.ord JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = rk.attnum WHERE n.nspname = 'public' AND t.relname = 'project_cache_paths' AND c.contype = 'f'")
+    $foreignKeyOk = ($foreignKeyLines.Count -eq 1 -and $foreignKeyLines[0] -eq 'project_id|projects|id|c')
+    Add-CheckResult -Ok $foreignKeyOk -Message 'schema-v26 foreign key project_cache_paths.project_id -> projects(id) ON DELETE CASCADE'
+}
+
 function Invoke-VerifyMain {
     Assert-OpsDatabaseName -Name $Database -ParameterName 'Database'
     Assert-OpsConnectionSettings -DatabaseHost $DatabaseHost -Port $Port -UserName $User
@@ -455,15 +495,17 @@ function Invoke-VerifyMain {
     # -ExpectedVersion below the detected version caps the checks (the mismatch
     # itself fails above); a version below 24 only verifies the v19 baseline and
     # exits with code 2 after the checks, so a stale invocation cannot claim the
-    # v21-v25 objects were verified.
+    # v21-v26 objects were verified.
     $checkVersion = $schemaVersion
     if ($ExpectedVersion -gt 0 -and $ExpectedVersion -lt $checkVersion) { $checkVersion = $ExpectedVersion }
     $verifyV21To24 = ($checkVersion -ge $script:V21To24CheckVersion)
     $verifyV25 = ($checkVersion -ge $script:V25CheckVersion)
+    $verifyV26 = ($checkVersion -ge $script:V26CheckVersion)
     if ($checkVersion -gt 0) {
         $structureLabel = 'v19 baseline'
         if ($verifyV21To24) { $structureLabel += ' + v21-v24' }
         if ($verifyV25) { $structureLabel += ' + v25' }
+        if ($verifyV26) { $structureLabel += ' + v26' }
         Write-OpsLog "structure checks: $structureLabel (verified schema version $checkVersion)"
     }
 
@@ -556,22 +598,30 @@ function Invoke-VerifyMain {
         Add-CheckResult -Ok $ok -Message ("unique index '" + $expected.Name + "' exists on " + $expected.Table)
     }
 
-    # --- v21-v25 structures ------------------------------------------------
+    # --- v21-v26 structures ------------------------------------------------
     if ($verifyV21To24) {
         Invoke-V21To24Checks -PresentTables $presentTables
         if ($verifyV25) {
             Invoke-V25Checks
+            if ($verifyV26) {
+                Invoke-V26Checks
+            }
+            else {
+                Write-OpsStage 'v26 structures'
+                Write-OpsLog ("[SKIP] verified schema version $checkVersion is below v26: project_cache_paths was not checked")
+                Write-OpsLog '       the current release schema is v26; pass -ExpectedVersion 26 to gate a current-release database'
+            }
         }
         else {
             Write-OpsStage 'v25 structures'
             Write-OpsLog ("[SKIP] verified schema version $checkVersion is below v25: project_repo_credentials.repo_url was not checked")
-            Write-OpsLog '       the current release schema is v25; pass -ExpectedVersion 25 to gate a current-release database'
+            Write-OpsLog '       the current release schema is v26; pass -ExpectedVersion 26 to gate a current-release database'
         }
     }
     else {
-        Write-OpsStage 'v21-v25 structures'
-        Write-OpsLog ("[SKIP] verified schema version $checkVersion is below v24: only the v19 baseline structure was checked; v21-v25 tables/columns were NOT verified")
-        Write-OpsLog '       the current release schema is v25; pass -ExpectedVersion 25 after the upgrade'
+        Write-OpsStage 'v21-v26 structures'
+        Write-OpsLog ("[SKIP] verified schema version $checkVersion is below v24: only the v19 baseline structure was checked; v21-v26 tables/columns were NOT verified")
+        Write-OpsLog '       the current release schema is v26; pass -ExpectedVersion 26 after the upgrade'
         $script:Skipped = $true
     }
 
@@ -584,6 +634,7 @@ function Invoke-VerifyMain {
                 if ($presentTables -contains $table) { $countTables += $table }
             }
         }
+        if ($verifyV26 -and $presentTables -contains 'project_cache_paths') { $countTables += 'project_cache_paths' }
         $countSelects = @()
         foreach ($table in $countTables) {
             if ($table -eq 'schema_migrations') { continue }
@@ -615,7 +666,7 @@ function Invoke-VerifyMain {
     if ($script:Skipped) {
         Write-OpsLog ("checks passed: " + $script:PassCount + '/' + $script:CheckCount + ' (v19 baseline only)')
         if ($schemaVersion -gt 0) { Write-OpsLog "schema version: $schemaVersion" }
-        Write-OpsLog 'verify-schema: PARTIAL (v19 baseline verified; v21-v25 structures were NOT verified)'
+        Write-OpsLog 'verify-schema: PARTIAL (v19 baseline verified; v21-v26 structures were NOT verified)'
     }
     else {
         Write-OpsLog ("checks passed: " + $script:PassCount + '/' + $script:CheckCount)
@@ -623,6 +674,7 @@ function Invoke-VerifyMain {
         $structureLabel = 'v19 baseline'
         if ($verifyV21To24) { $structureLabel += ' + v21-v24' }
         if ($verifyV25) { $structureLabel += ' + v25' }
+        if ($verifyV26) { $structureLabel += ' + v26' }
         Write-OpsLog ("verify-schema: OK (" + $structureLabel + ')')
     }
 }
