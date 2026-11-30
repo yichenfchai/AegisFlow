@@ -392,6 +392,41 @@ func TestArtifactStorageStartupWiring(t *testing.T) {
 	}
 }
 
+// TestBuildWorkersStartupWiring proves cmd/server validates
+// AEGIS_BUILD_WORKERS before it touches any dependency and reports the
+// configured concurrency in its startup log: an invalid value fails closed and
+// names the switch, a valid one is logged. The process then exits for the
+// deliberately unreachable database, which is why only the lines written before
+// the connection attempt are inspected.
+func TestBuildWorkersStartupWiring(t *testing.T) {
+	bin := buildServer(t)
+	run := func(workers string) string {
+		cmd := exec.Command(bin)
+		cmd.Env = envWith(map[string]string{
+			"AEGIS_DATABASE_URL":  "postgres://user:pass@127.0.0.1:1/aegis?sslmode=disable",
+			"AEGIS_REDIS_URL":     "redis://127.0.0.1:1/0",
+			"AEGIS_JWT_SECRET":    strings.Repeat("s", 32),
+			"AEGIS_BUILD_WORKERS": workers,
+		})
+		var output bytes.Buffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		if err := cmd.Run(); err == nil {
+			t.Fatal("server started against an unreachable database")
+		}
+		return output.String()
+	}
+
+	out := run("3")
+	if !strings.Contains(out, "build workers configured") || !strings.Contains(out, `"workers":3`) {
+		t.Fatalf("startup output does not report the configured build workers: %s", out)
+	}
+	out = run("17")
+	if !strings.Contains(out, "AEGIS_BUILD_WORKERS") {
+		t.Fatalf("invalid build worker count output does not name the switch: %s", out)
+	}
+}
+
 // TestUnsupportedBuildSandboxFailsClosed proves the process refuses to start
 // when an isolation mode that is not implemented is requested. Accepting it
 // would let an operator believe builds are isolated when they are not.

@@ -18,33 +18,113 @@ import (
 	"unicode/utf8"
 )
 
-// run is the in-process worker loop: it waits for a wake signal (or a slow
-// poll), claims queued builds one at a time with FOR UPDATE SKIP LOCKED, and
-// executes them. Only the lease holder may call it (see RunWorker): a standby
-// replica must never claim or recover another replica's builds. Cancel the
-// context to stop; a running build is finalized as interrupted on shutdown.
+// Worker loop timing. A worker drains the queue before waiting, then wakes on
+// a trigger or this fallback poll (which also picks up builds created on a
+// replica whose trigger signal this instance never saw).
+const (
+	workerPollInterval = 2 * time.Second
+	// workerClaimRetry is the backoff after a claim error; a transient database
+	// problem must not spin the worker.
+	workerClaimRetry = time.Second
+	// defaultWorkerShutdownGrace bounds how long run waits for its execution
+	// goroutines after the context is cancelled. A cancelled execution kills its
+	// process tree and finalizes its build, which normally finishes well inside
+	// this window (command wait itself has a 10s WaitDelay). The Service field
+	// exists so tests can shrink it without touching global state.
+	defaultWorkerShutdownGrace = 15 * time.Second
+)
+
+// run is the in-process worker: it starts N execution goroutines (one by
+// default) inside the lease holder. Every goroutine waits for a wake signal (or
+// a slow poll), claims queued builds one at a time with FOR UPDATE SKIP LOCKED,
+// and executes them until the queue is empty. The deployment-wide lease (see
+// RunWorker) still allows only one replica to run these goroutines: concurrency
+// is per replica, never a second worker. The goroutines share only read-side
+// configuration and the wake channels; each build gets its own workspace, log
+// writer, contexts, watchdogs and output pipes (see execute), so builds cannot
+// interleave state or log lines.
+//
+// Cancel the context to stop: no worker claims another build, a running build
+// is interrupted and finalized by the existing execute path, and run waits for
+// every goroutine to exit before returning. A standby replica must never call
+// it (see RunWorker): a standby would recover another replica's builds.
 func (s *Service) run(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	workers, wakes := s.workerState()
+	var wait sync.WaitGroup
+	wait.Add(workers)
+	for index := 0; index < workers; index++ {
+		wake := wakes[index]
+		go func() {
+			defer wait.Done()
+			s.runWorker(ctx, wake)
+		}()
+	}
+	exited := make(chan struct{})
+	go func() {
+		wait.Wait()
+		close(exited)
+	}()
+	// Execution goroutines only end when the context is cancelled: a healthy
+	// worker waits here for the whole lifetime of the lease. The bounded grace
+	// starts only after the cancellation, so an idle worker is never mistaken
+	// for a stuck shutdown.
+	select {
+	case <-exited:
+		return
+	case <-ctx.Done():
+	}
+	grace := s.shutdownGrace
+	if grace <= 0 {
+		grace = defaultWorkerShutdownGrace
+	}
+	select {
+	case <-exited:
+	case <-time.After(grace):
+		// A command that ignores its kill for the full WaitDelay (or a wedged
+		// log flush) must not hold shutdown forever. The process is about to
+		// exit; any row still running is recovered as interrupted by the next
+		// lease holder, which is the existing crash semantics.
+		slog.Default().Error("build worker executions did not exit in time after shutdown", "workers", workers, "grace", grace)
+	}
+}
+
+// runWorker is one execution goroutine: claim, execute, repeat until the queue
+// is empty, then wait for a trigger, the fallback poll or shutdown. This is the
+// previous single-worker loop with a per-worker wake channel and with claim
+// errors logged and retried instead of ending the worker.
+func (s *Service) runWorker(ctx context.Context, wake <-chan struct{}) {
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.notify:
-		case <-ticker.C:
-		}
+		// Drain everything claimable before waiting. Starting with a drain also
+		// picks up builds queued before the worker started (or before a
+		// re-acquired lease), which a buffered wake could otherwise lose.
+		wait := workerPollInterval
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			build, err := s.claimNext(ctx)
 			if errors.Is(err, sql.ErrNoRows) {
 				break
 			}
 			if err != nil {
-				if ctx.Err() == nil {
-					time.Sleep(time.Second)
+				if ctx.Err() != nil {
+					return
 				}
+				// Failure isolation: one failed claim (a transient database
+				// error, a cancelled statement) must not end the worker; retry
+				// after a short backoff. execute reports its own failures: it
+				// always finalizes the build before returning.
+				slog.Default().Error("build claim failed; retrying", "error", err)
+				wait = workerClaimRetry
 				break
 			}
 			s.execute(ctx, build)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-time.After(wait):
 		}
 	}
 }
@@ -207,12 +287,30 @@ func (s *Service) execute(ctx context.Context, build *Build) {
 	defer writer.close()
 	writer.systemf("build #%d started (branch=%q)", build.BuildNumber, build.Branch)
 
+	// A shutdown that landed between the claim and this point must settle the
+	// claimed row as interrupted, not fail it on a cancelled bookkeeping read:
+	// the build never got to execute anything. With several workers claiming
+	// concurrently this window is no longer a single goroutine's millisecond
+	// race, so it is checked before the stage snapshot load too.
+	if ctx.Err() != nil {
+		writer.systemf("interrupted by server shutdown")
+		s.skipQueuedStages(build.ID)
+		s.finish(build, StatusInterrupted)
+		return
+	}
+
 	// Read the snapshot written by the trigger in the same transaction as the
 	// build row. A build created before schema v22 (for example one queued when
 	// the server was upgraded) has no rows; it runs as the implicit single stage
 	// derived from the legacy command snapshot.
 	stages, err := loadBuildStages(ctx, s.db, build.ID)
 	if err != nil {
+		if ctx.Err() != nil {
+			writer.systemf("interrupted by server shutdown")
+			s.skipQueuedStages(build.ID)
+			s.finish(build, StatusInterrupted)
+			return
+		}
 		writer.systemf("load build stages failed: %v", err)
 		s.skipQueuedStages(build.ID)
 		s.finish(build, StatusFailed)

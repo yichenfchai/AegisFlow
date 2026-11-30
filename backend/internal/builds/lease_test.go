@@ -51,16 +51,7 @@ func (r *logRecorder) waitFor(t *testing.T, substr string, timeout time.Duration
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		r.mu.Lock()
-		found := false
-		for _, message := range r.messages {
-			if strings.Contains(message, substr) {
-				found = true
-				break
-			}
-		}
-		r.mu.Unlock()
-		if found {
+		if r.contains(substr) {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -71,6 +62,18 @@ func (r *logRecorder) waitFor(t *testing.T, substr string, timeout time.Duration
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// contains reports whether any captured message contains substr.
+func (r *logRecorder) contains(substr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, message := range r.messages {
+		if strings.Contains(message, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestWorkerLeaseIsExclusiveAcrossInstances(t *testing.T) {
@@ -134,6 +137,73 @@ func TestStandbyDoesNotRecoverAnotherInstancesBuild(t *testing.T) {
 	lease.Release()
 	waitForStatus(t, first, build.ID, StatusInterrupted)
 	recorder.waitFor(t, "interrupted builds recovered", 5*time.Second)
+}
+
+// TestParallelWorkersStayBehindTheLease proves that per-replica concurrency does
+// not weaken the deployment-wide single-worker rule: the lease holder executes
+// queued builds in parallel while a second replica stays on stand-by (it never
+// takes the lease), and stopping the holder hands the lease to the standby.
+func TestParallelWorkersStayBehindTheLease(t *testing.T) {
+	first, second, registry := testTwoInstances(t)
+	first.WithWorkers(2)
+	holderCtx, stopHolder := context.WithCancel(context.Background())
+	defer stopHolder()
+	standbyCtx, stopStandby := context.WithCancel(context.Background())
+	defer stopStandby()
+
+	holderLog := &logRecorder{}
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		first.RunWorker(holderCtx, slog.New(holderLog))
+	}()
+	holderLog.waitFor(t, "lease acquired", 5*time.Second)
+
+	standbyLog := &logRecorder{}
+	standbyDone := make(chan struct{})
+	go func() {
+		defer close(standbyDone)
+		second.RunWorker(standbyCtx, slog.New(standbyLog))
+	}()
+	standbyLog.waitFor(t, "stand-by", 5*time.Second)
+
+	labels := []string{"lease-alpha", "lease-bravo"}
+	builds := make([]*Build, len(labels))
+	start := time.Now()
+	for index, label := range labels {
+		project := createProject(t, registry, label, labeledSleepCommand(label, 1))
+		build, err := first.Trigger(context.Background(), testActor, project.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds[index] = build
+	}
+	for _, build := range builds {
+		waitForStatus(t, first, build.ID, StatusSucceeded)
+	}
+	if elapsed := time.Since(start); elapsed >= 1900*time.Millisecond {
+		t.Fatalf("two 1s builds took %s under the lease holder; AEGIS_BUILD_WORKERS=2 did not run them concurrently", elapsed)
+	}
+	// Only one replica may execute builds: the standby must not have taken the
+	// lease while the holder kept it.
+	if standbyLog.contains("lease acquired") {
+		t.Fatal("standby replica acquired the build worker lease while the holder was running")
+	}
+
+	// Stopping the holder releases the lease; the waiting replica takes over.
+	stopHolder()
+	select {
+	case <-holderDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease holder worker did not return after cancellation")
+	}
+	standbyLog.waitFor(t, "lease acquired", 5*time.Second)
+	stopStandby()
+	select {
+	case <-standbyDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("standby worker did not return after cancellation")
+	}
 }
 
 // TestWorkerLeaseAlive is the P1-06 regression: holding the lease must expose

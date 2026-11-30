@@ -119,6 +119,16 @@ nginx -t && nginx -s reload
 - **none 仅开发**：以服务账号执行构建命令，启动时打印警告，不代表任何隔离。仅用于本地联调；生产不要使用默认值。
 - **后续选项（未实现）**：DinD（在独立容器内运行 dockerd，把构建流量与宿主 daemon 隔离）与专用 runner（把构建执行拆到独立服务/主机，通过队列或 API 通信）作为后续演进方向，当前版本只提供上述宿主 socket 方案，不包含这两种形态的实现或部署样例。
 
+## 构建容量与并发调优
+
+`AEGIS_BUILD_WORKERS`（1–16，默认 1）控制**持有 Build worker 租约的那个副本**内同时执行的构建数；租约本身不变（部署级仍只有一个副本执行构建，其余副本待命），默认 1 与升级前的串行行为一致。调大它是单副本吞吐手段，不是多副本并行方案。
+
+- **与 `AEGIS_DB_MAX_OPEN` 的关系（最重要）**：运行中构建会持续使用连接池——每个构建 300ms 一次状态看门狗读、500ms 一次日志批量写、阶段状态更新与终态写入；HTTP 请求、迁移、`cmd/tenant`、备份与监控也要用同一 PostgreSQL。`AEGIS_BUILD_WORKERS` 不改变连接池上限，只增加并发占用，因此必须明显小于 `AEGIS_DB_MAX_OPEN`：保守起点是单副本预留 `workers + 8` 个连接（例如 `AEGIS_DB_MAX_OPEN=20`、2 副本时 workers ≤ 4），并为 PostgreSQL `max_connections` 保留 20–30% 冗余给迁移/备份/监控/人工操作。不要用大幅提高 `AEGIS_DB_MAX_OPEN` 的方式换并发：连接是部署级稀缺资源，连接总预算仍是「副本数 × `AEGIS_DB_MAX_OPEN`」。
+- **CPU/内存**：`none`/`user` 模式每个并发构建是一条独立进程树；`container` 模式每个并发构建是一个一次性容器，同时占用 `AEGIS_BUILD_CPU`、`AEGIS_BUILD_MEMORY`、`AEGIS_BUILD_PIDS` 上限。按 `workers × (单构建上限 + 编译工具链/语言运行时开销)` 预留宿主 CPU 与内存；示例 compose 的默认 1 是有意保守值，单机建议从 2 起步观察，不要超过宿主实际核数。
+- **磁盘**：每个并发构建都有自己的临时工作区，大小上限是 `AEGIS_BUILD_DISK`（默认 2g，超限由看门狗取消构建），因此临时目录所在磁盘至少按 `workers × AEGIS_BUILD_DISK` 预留（clone 与生成文件同时存在）；构建产物另受 `AEGIS_ARTIFACT_MAX_BYTES`/`AEGIS_ARTIFACT_MAX_FILES` 限制，`AEGIS_ARTIFACT_DIR` 的容量按成功构建速率与保留策略单独规划（见「构建产物存储」）。
+- **关闭与接管**：worker ctx 取消后不再领取新构建，正在执行的构建按既有语义收尾（服务退出 → `interrupted`，阶段 running→cancelled、queued→skipped），构建 worker 有有界等待（执行协程 15s、进程退出前等待 10s）后才退出；`docker stop`/compose `stop_grace_period` 建议 ≥ 15s。进程被强杀时未收尾的 `running` 行由下一个持租约副本在启动时按既有 `RecoverInterrupted` 标记 `interrupted`，不会重复执行。
+- **观测**：启动日志 `build workers configured` 与租约日志 `build worker lease acquired` 都带 `workers` 字段；`AEGIS_METRICS_ADDR` 的 `aegisflow_builds{status="queued|running"}` 可观察队列水位。建议告警覆盖持续堆积（queued 上升且 running 长期不低于 workers）、构建超时率与失败率、构建临时目录磁盘水位与 PostgreSQL 连接使用率。
+
 ## 构建产物存储
 
 批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端目录，并只通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR` 时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。
@@ -139,10 +149,10 @@ nginx -t && nginx -s reload
 - 所有应用实例使用一致的 JWT 密钥、来源白名单、Cookie 与令牌期限配置、Redis namespace。JWT 密钥轮换需另行设计，不混用旧新密钥副本；密钥丢失会使全部会话失效（用户重新登录即可），因此必须与数据库备份分开保存。
 - PostgreSQL 与 Redis 均使用网络隔离、认证和 TLS。Compose 的 sslmode=disable、无 Redis 密码仅适用于隔离本地联调。
 - PostgreSQL 是用户、密码哈希、会话的权威来源；需要独立备份、恢复演练与高可用方案，见下文「备份与恢复」。Redis 中断会阻止新登录并使 readyz 返回503，不退回各副本自己的限流。
-- 连接预算 = 应用副本数 × AEGIS_DB_MAX_OPEN，须为迁移、管理和其他服务预留空间。应用不持有本地数据库文件。
+- 连接预算 = 应用副本数 × AEGIS_DB_MAX_OPEN，须为迁移、管理和其他服务预留空间。应用不持有本地数据库文件。构建并发（AEGIS_BUILD_WORKERS）不改变连接池上限，但每个运行中构建的状态看门狗/日志写入会持续占用池内连接，应明显小于 AEGIS_DB_MAX_OPEN，见「构建容量与并发调优」。
 - 迁移和 bootstrap 使用数据库事务 advisory 锁，版本迁移账本检查未知新版本。滚动升级要求 schema 变更遵循先扩展后收缩，见下文「滚动升级」；**带 NOT NULL 新列并回填的迁移（如 v19 的 `tenant_id`）不支持滚动升级，必须全停窗口**，见「生产化运维」→「升级步骤」。纯加法迁移（v20–v25）兼容新旧代码，但迁移启动时仍在一个事务内持锁（`deployments` ACCESS EXCLUSIVE、`projects`/`builds` SHARE ROW EXCLUSIVE，含非并发索引扫描），大表需低峰/维护窗口，见「滚动升级」→「迁移锁窗口」；已应用迁移后旧二进制不得重启（账本版本高于代码会拒绝启动）。
 - PostgreSQL/Redis/Nginx 在示例中各只有一个副本；扩容应用不等于消除依赖单点。生产需按可用性目标配置托管服务、主备或集群及告警。
-- 构建 worker 由 PostgreSQL 会话锁保证每个部署只有一个副本执行与恢复（不提供并行吞吐）；停止持锁副本时，其正在运行的构建会被标记为 `interrupted`（阶段状态同步为运行阶段 cancelled、未开始阶段 skipped），由下一个持锁副本接管恢复。多阶段构建（批次 H2）在同一 worker 内串行执行，不改变单副本吞吐模型。构建产物（批次 H3）的**收集**也只发生在持锁副本，但**下载可由任意副本提供**：多副本必须共享同一 `AEGIS_ARTIFACT_DIR`（单机挂同一个卷，跨主机用共享文件系统），否则下载可能落到没有文件的副本而 404。
+- 构建 worker 由 PostgreSQL 会话锁保证每个部署只有一个副本执行与恢复；该副本内的并发执行数由 `AEGIS_BUILD_WORKERS` 控制（默认 1 串行，1–16，见「构建容量与并发调优」），租约本身不提供跨副本并行。停止持锁副本时，其正在运行的构建会被标记为 `interrupted`（阶段状态同步为运行阶段 cancelled、未开始阶段 skipped），由下一个持锁副本接管恢复。多阶段构建（批次 H2）在同一 worker 内串行执行，不改变单副本吞吐模型。构建产物（批次 H3）的**收集**也只发生在持锁副本，但**下载可由任意副本提供**：多副本必须共享同一 `AEGIS_ARTIFACT_DIR`（单机挂同一个卷，跨主机用共享文件系统），否则下载可能落到没有文件的副本而 404。
 - 审批 Webhook 通知（可选）使用 PostgreSQL outbox 与独立 notifier；生产必须使用 HTTPS（仅回环测试允许 HTTP），配置 `AEGIS_APPROVAL_WEBHOOK_SECRET` 时接收方应校验 `X-AegisFlow-Signature`，并按 `X-AegisFlow-Delivery` 幂等处理。投递失败不会改变审批状态，失败行保留在 `approval_notifications` 供排查。同一通道自 P5-A E4 起同时投递 `review.*` 审查事件（`review_notifications` outbox，签名/重试语义相同），接收方需同时处理 `approval.*` 与 `review.*`。
 - 审查外部结果回写（可选，P5-A E4）：设置 `AEGIS_REVIEW_WEBHOOK_SECRET`（16–256 字节）后启用 `POST /api/v1/reviews/{id}/external-results`，第三方工具以 `X-AegisFlow-Timestamp`（±300s）、`X-AegisFlow-Signature`（HMAC-SHA256）与 `X-AegisFlow-Delivery`（幂等键）回写只读结果；未设置时该接口返回 503，读取接口仍可用。外部结果不改变审查状态或部署门禁。密钥未设置/非法不会影响出站审批与审查通知通道。
 - 扫描结果与防御事件回写（可选，P5 剩余模块批次 A）：设置 `AEGIS_INGEST_WEBHOOK_SECRET`（16–256 字节，与审查回写密钥独立）后启用 `POST /api/v1/projects/{id}/scans` 与 `POST /api/v1/security-events`，外部扫描/检测工具使用相同的 `X-AegisFlow-Timestamp`/`X-AegisFlow-Signature`/`X-AegisFlow-Delivery` 约定回写（delivery 幂等，`Content-Type: application/json`）；未设置时两个入站接口返回 503，扫描读取接口与防御事件 admin 读取/确认接口仍可用。平台不自研扫描或检测引擎，扫描结果按项目可见性只读展示，防御事件仅管理员可确认（同事务写审计）。

@@ -61,6 +61,12 @@ type Config struct {
 	// AuditRetention deletes audit rows older than this window; zero (the
 	// default) keeps them forever.
 	AuditRetention time.Duration
+	// BuildWorkers is how many builds one replica executes concurrently while
+	// it holds the deployment-wide build worker lease (AEGIS_BUILD_WORKERS,
+	// default 1, range 1-16). The lease still allows only one replica to
+	// execute builds at a time: the value is per-replica concurrency, and 1
+	// keeps the previous serial behavior.
+	BuildWorkers int
 	// MetricsAddr enables the unauthenticated Prometheus endpoint on a separate
 	// listener; empty (the default) disables it.
 	MetricsAddr string
@@ -378,6 +384,16 @@ func Load() (Config, error) {
 	}
 	if c.BuildTimeout > 24*time.Hour {
 		return c, errors.New("AEGIS_BUILD_TIMEOUT must be at most 24h")
+	}
+	// Build worker concurrency: how many builds a lease-holding replica runs at
+	// the same time. The deployment-wide advisory lease is unchanged (one
+	// executing replica), so the value is a per-replica resource budget rather
+	// than a second worker; the default 1 preserves the previous serial
+	// behavior. The upper bound keeps one replica from starting an unbounded
+	// number of sandboxes/processes and database sessions.
+	c.BuildWorkers, err = intInRange("AEGIS_BUILD_WORKERS", "1", 1, 16)
+	if err != nil {
+		return c, err
 	}
 	// Audit retention is opt-in deletion: unset or "0" keeps every row forever,
 	// because an audit trail should not lose evidence unless the operator asks.
