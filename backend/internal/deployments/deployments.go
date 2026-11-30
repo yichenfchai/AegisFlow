@@ -129,6 +129,22 @@ type Options struct {
 	// the configuration built once at startup from AEGIS_TLS_*; a caller-supplied
 	// HTTPClient keeps its own TLS settings.
 	TLSConfig *tls.Config
+	// ArtifactLinks supplies the signed download URL offered to a deployment
+	// target when the deployment carries a build-artifact snapshot (batch
+	// "产物分发"). Nil (or a disabled implementation) keeps the payload
+	// artifact-metadata-only, which is the documented behavior without
+	// AEGIS_ARTIFACT_DOWNLOAD_SECRET. The interface keeps this package
+	// independent of internal/builds.
+	ArtifactLinks ArtifactLinker
+}
+
+// ArtifactLinker signs the short-lived download URL of one live build artifact
+// for a deployment target. ok is false when signed distribution is disabled or
+// the artifact reference cannot be signed (for example a snapshot whose live
+// artifact row was cleaned up); the worker then sends metadata only. The URL is
+// a bearer capability until expiresAt and must never be logged or audited.
+type ArtifactLinker interface {
+	SignedArtifactDownload(buildID, artifactID string, now time.Time) (downloadURL string, expiresAt int64, ok bool)
 }
 
 // Target is the public view of a deployment target. Secret material is never
@@ -225,6 +241,9 @@ type Service struct {
 	// rekeyBeforeWrite is a test hook invoked before one rekey write, so a test
 	// can replace the ciphertext between the snapshot and the compare-and-swap.
 	rekeyBeforeWrite func(targetID string)
+	// artifactLinks signs the download URL included in a deploy payload for a
+	// deployment with an artifact snapshot. Nil keeps the payload metadata-only.
+	artifactLinks ArtifactLinker
 	// leaseRetry overrides the standby lease retry in tests.
 	leaseRetry time.Duration
 }
@@ -313,6 +332,7 @@ func New(db *sql.DB, opts Options) *Service {
 		healthInterval:         healthInterval,
 		notificationClaimLease: claimLease,
 		leaseRetry:             defaultLeaseRetry,
+		artifactLinks:          opts.ArtifactLinks,
 	}
 }
 
