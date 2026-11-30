@@ -16,14 +16,54 @@ import (
 
 // deployPayload is the JSON body of the deploy POST (design §4). For a rollback
 // deployment version and rollbackVersion are the version being restored;
-// otherwise rollback is false and rollbackVersion is empty.
+// otherwise rollback is false and rollbackVersion is empty. Artifact is only
+// present when the deployment carries a build-artifact snapshot (batch H4), so
+// the payload of a deployment without an artifact keeps its previous shape. Its
+// downloadUrl/expiresAt are signed for a short TTL and never logged.
 type deployPayload struct {
-	DeploymentID    string `json:"deploymentId"`
-	Project         string `json:"project"`
-	Version         string `json:"version"`
-	Environment     string `json:"environment"`
-	Rollback        bool   `json:"rollback"`
-	RollbackVersion string `json:"rollbackVersion"`
+	DeploymentID    string          `json:"deploymentId"`
+	Project         string          `json:"project"`
+	Version         string          `json:"version"`
+	Environment     string          `json:"environment"`
+	Rollback        bool            `json:"rollback"`
+	RollbackVersion string          `json:"rollbackVersion"`
+	Artifact        *deployArtifact `json:"artifact,omitempty"`
+}
+
+// deployArtifact describes the build artifact a deployment carries. Name, size
+// and sha256 always describe the deployment's snapshot; downloadUrl/expiresAt
+// are added only when signed distribution is configured and the snapshot still
+// has a live artifact row, so a target can fetch the exact bytes it was sent.
+type deployArtifact struct {
+	Name        string `json:"name"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	DownloadURL string `json:"downloadUrl,omitempty"`
+	ExpiresAt   int64  `json:"expiresAt,omitempty"`
+}
+
+// artifactPayloadFor builds the payload artifact block from the deployment's
+// snapshot. It returns nil when the deployment has no artifact so the payload
+// stays structurally identical to the pre-distribution contract. The signed URL
+// is generated at execution time (not at creation) so its TTL covers the
+// deployment, and a snapshot whose artifact row was cleaned up gets metadata
+// only: there is nothing left to download.
+func (s *Service) artifactPayloadFor(deployment Deployment, now time.Time) *deployArtifact {
+	if deployment.Artifact == nil {
+		return nil
+	}
+	artifact := &deployArtifact{
+		Name:   deployment.Artifact.Name,
+		Size:   deployment.Artifact.Size,
+		SHA256: deployment.Artifact.SHA256,
+	}
+	if s.artifactLinks != nil && deployment.Artifact.ID != "" && deployment.BuildID != "" {
+		if downloadURL, expiresAt, ok := s.artifactLinks.SignedArtifactDownload(deployment.BuildID, deployment.Artifact.ID, now); ok {
+			artifact.DownloadURL = downloadURL
+			artifact.ExpiresAt = expiresAt
+		}
+	}
+	return artifact
 }
 
 // executionTarget is the live target configuration used for one execution.
@@ -149,6 +189,7 @@ func (s *Service) execute(ctx context.Context, deployment Deployment) {
 		Version:      deployment.Version,
 		Environment:  deployment.TargetEnvironment,
 		Rollback:     deployment.RollbackOf != "",
+		Artifact:     s.artifactPayloadFor(deployment, time.Now()),
 	}
 	if payload.Rollback {
 		payload.RollbackVersion = deployment.Version

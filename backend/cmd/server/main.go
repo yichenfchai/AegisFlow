@@ -92,6 +92,14 @@ func run(logger *slog.Logger) error {
 	} else {
 		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
 	}
+	// Signed artifact distribution (batch "产物分发") is opt-in through its own
+	// secret. Only the presence and the TTL are logged; the secret and the public
+	// origin are never echoed.
+	if len(cfg.ArtifactDownloadSecret) > 0 {
+		logger.Info("signed artifact downloads enabled", "ttl", cfg.ArtifactDownloadTTL)
+	} else {
+		logger.Info("signed artifact downloads disabled (AEGIS_ARTIFACT_DOWNLOAD_SECRET is unset)")
+	}
 	// The per-project/branch build cache (batch 2) is opt-in through its own
 	// root: unset keeps restore/save disabled (the pre-cache behavior), and a
 	// configured root is only reported by its presence and limits, never by the
@@ -262,6 +270,9 @@ func run(logger *slog.Logger) error {
 		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
 		// the limits always carry their documented defaults.
 		WithArtifacts(cfg.ArtifactDir, cfg.ArtifactMaxBytes, cfg.ArtifactMaxFiles).
+		// An unset AEGIS_ARTIFACT_DOWNLOAD_SECRET keeps signed distribution off:
+		// no URL in deploy payloads and the public endpoint answers 503.
+		WithArtifactDistribution(cfg.ArtifactDownloadSecret, cfg.PublicBaseURL, cfg.ArtifactDownloadTTL).
 		// An unset AEGIS_BUILD_CACHE_DIR keeps restore and save disabled.
 		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles)
 	// OIDC single sign-on is opt-in and fail-closed: when AEGIS_OIDC_ISSUER is
@@ -312,6 +323,11 @@ func run(logger *slog.Logger) error {
 		// The same outbound TLS configuration covers target probes/deploys and
 		// the approval webhook, so a private CA is trusted consistently.
 		TLSConfig: cfg.TLS.ClientConfig,
+		// Signed artifact distribution (batch "产物分发"): the deployment worker
+		// asks the build service for a short-lived download URL when the
+		// deployment carries an artifact snapshot. The pipeline returns ok=false
+		// while the feature is unconfigured, so the payload stays metadata-only.
+		ArtifactLinks: pipeline,
 	})
 	// Metrics are opt-in and live on their own listener: the public API origin
 	// must not expose deployment-wide counters, and scraping needs no session.

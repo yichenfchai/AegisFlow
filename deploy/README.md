@@ -113,7 +113,7 @@ nginx -t && nginx -s reload
 - **socket 组权限**：socket 属主组在宿主上通常是 `docker`（Debian/Ubuntu）或 `root`，GID 因主机而异，不能写死在镜像里。用 `stat -c '%g' /var/run/docker.sock` 取得数字 GID，在 compose 里设置 `group_add: ['<GID>']`，或 `docker run --group-add "$(stat -c '%g' /var/run/docker.sock)"`。GID 变化（重装 Docker、换宿主）后要同步更新。
 - **fail-closed**：配置 `AEGIS_BUILD_SANDBOX=container` 后，启动时会探测 docker CLI 与 daemon；缺失 CLI、socket 未挂载/权限不足或 daemon 不可达都会拒绝启动，不会静默回落到 `none`。构建镜像默认 `alpine:3.20`（`AEGIS_BUILD_IMAGE`），首次使用由宿主 daemon 拉取，离线环境要提前 `docker pull`。
 - **镜像与资源上限**：每次构建是一个一次性容器：`--network none`、`--read-only`、`--cap-drop ALL`、`no-new-privileges`，只挂载构建目录，CPU/内存/进程数由 `AEGIS_BUILD_CPU`、`AEGIS_BUILD_MEMORY`、`AEGIS_BUILD_PIDS` 限制；超时或取消会显式 kill 容器。
-- **多阶段构建与超时（批次 H2）**：同一个构建的全部阶段在同一容器/工作区内**串行**执行（一个阶段一个一次性容器，容器名带阶段序号），因此 `AEGIS_BUILD_TIMEOUT` 是整次构建（所有阶段合计）的预算，而不是每阶段预算——请按“所有阶段合计的最坏耗时”设置，阶段之间也会检查截止时间；超时/取消会杀掉当前阶段的容器并把剩余阶段标记为 `skipped`。阶段之间共享工作区（后一阶段能看到前一阶段生成的文件），工作区在构建结束即删除；批次 H3 起可以在项目配置 `artifactPaths` 把匹配到的文件复制到产物存储（见下文「构建产物存储」），未配置时阶段产物仍不归档；批次 2 起可配置 `cachePaths` 在 clone 之后、执行阶段之前恢复构建缓存并在成功构建后保存（见下文「构建缓存存储」）——缓存只是加速，不改变阶段与产物语义。不要把秘密写进阶段命令（阶段命令原文与 `buildCommand` 一样会出现在项目/构建详情响应中，按项目可见性过滤）。磁盘看门狗（`AEGIS_BUILD_DISK`）按整个工作区统计，不区分阶段；失败即停，人工重试会从第一阶段重跑。
+- **多阶段构建与超时（批次 H2）**：同一个构建的全部阶段在同一容器/工作区内**串行**执行（一个阶段一个一次性容器，容器名带阶段序号），因此 `AEGIS_BUILD_TIMEOUT` 是整次构建（所有阶段合计）的预算，而不是每阶段预算——请按“所有阶段合计的最坏耗时”设置，阶段之间也会检查截止时间；超时/取消会杀掉当前阶段的容器并把剩余阶段标记为 `skipped`。阶段之间共享工作区（后一阶段能看到前一阶段生成的文件），工作区在构建结束即删除；批次 H3 起可以在项目配置 `artifactPaths` 把匹配到的文件复制到产物存储（见下文「构建产物存储、保留期与签名分发」），未配置时阶段产物仍不归档；批次 2 起可配置 `cachePaths` 在 clone 之后、执行阶段之前恢复构建缓存并在成功构建后保存（见下文「构建缓存存储」）——缓存只是加速，不改变阶段与产物语义。不要把秘密写进阶段命令（阶段命令原文与 `buildCommand` 一样会出现在项目/构建详情响应中，按项目可见性过滤）。磁盘看门狗（`AEGIS_BUILD_DISK`）按整个工作区统计，不区分阶段；失败即停，人工重试会从第一阶段重跑。
 - **clone 与私有仓库凭据**：`AEGIS_BUILD_CLONE=true` 时由 API 进程（运行在应用容器内）用 `git clone --depth 1 --single-branch` 浅克隆，构建命令在 clone 出的仓库目录执行；构建容器本身无网络。公共仓库直接克隆，含内联凭据的 URL 直接失败。**批次 H1 交付私有仓库凭据**：项目可保存一条 `https_token`（用户名可选 + token/密码），token 由 `AEGIS_SECRET_KEY` 以 AES-256-GCM 加密存储、任何接口都不回显；凭据**绑定保存时的项目仓库地址**（schema v25 的 `repo_url`），只有 https 或本机回环 http（localhost、127.0.0.0/8、::1）仓库可以保存凭据，非回环 `http://` 因明文传输被 400 拒绝。构建 worker 仅在 repoUrl 为 http(s) 且凭据绑定 URL 与该构建快照 repoUrl 一致时通过进程环境注入一次性 `http.extraHeader`（Basic 认证），命令行与日志不含 token；不一致/绑定为空时构建 fail-closed（不发送带凭据请求）。**修改项目 repoUrl 会自动清除已保存的凭据**（审计 `project.repo_credential.clear`，reason=repo_url_changed），之后需在项目编辑页重新保存凭据；未配置密钥时保存/清除返回 503，解密失败会以通用错误让构建失败，不会静默重试无凭据克隆。**SSH 私钥/部署密钥不在本批范围**（设置时 400）。`git@` SSH 地址仍需要 ssh 客户端与密钥/known_hosts，官方镜像未附带 SSH 客户端。接口与安全细节见 [后端文档](../backend/README.md) 与 [鉴权契约](../docs/auth-contract.md)。
 - **user 模式**：仅 Linux 裸机且服务以 root 启动时可用，通过 `setpriv` 把 clone 与构建命令降权到 `AEGIS_BUILD_USER` 指定的专用账号；官方镜像是非 root 运行，不满足该模式。需要时单独构建以 root 启动的镜像，并保证该账号存在、`setpriv` 可用。
 - **none 仅开发**：以服务账号执行构建命令，启动时打印警告，不代表任何隔离。仅用于本地联调；生产不要使用默认值。
@@ -125,23 +125,98 @@ nginx -t && nginx -s reload
 
 - **与 `AEGIS_DB_MAX_OPEN` 的关系（最重要）**：运行中构建会持续使用连接池——每个构建 300ms 一次状态看门狗读、500ms 一次日志批量写、阶段状态更新与终态写入；HTTP 请求、迁移、`cmd/tenant`、备份与监控也要用同一 PostgreSQL。`AEGIS_BUILD_WORKERS` 不改变连接池上限，只增加并发占用，因此必须明显小于 `AEGIS_DB_MAX_OPEN`：保守起点是单副本预留 `workers + 8` 个连接（例如 `AEGIS_DB_MAX_OPEN=20`、2 副本时 workers ≤ 4），并为 PostgreSQL `max_connections` 保留 20–30% 冗余给迁移/备份/监控/人工操作。不要用大幅提高 `AEGIS_DB_MAX_OPEN` 的方式换并发：连接是部署级稀缺资源，连接总预算仍是「副本数 × `AEGIS_DB_MAX_OPEN`」。
 - **CPU/内存**：`none`/`user` 模式每个并发构建是一条独立进程树；`container` 模式每个并发构建是一个一次性容器，同时占用 `AEGIS_BUILD_CPU`、`AEGIS_BUILD_MEMORY`、`AEGIS_BUILD_PIDS` 上限。按 `workers × (单构建上限 + 编译工具链/语言运行时开销)` 预留宿主 CPU 与内存；示例 compose 的默认 1 是有意保守值，单机建议从 2 起步观察，不要超过宿主实际核数。
-- **磁盘**：每个并发构建都有自己的临时工作区，大小上限是 `AEGIS_BUILD_DISK`（默认 2g，超限由看门狗取消构建），因此临时目录所在磁盘至少按 `workers × AEGIS_BUILD_DISK` 预留（clone 与生成文件同时存在）；构建产物另受 `AEGIS_ARTIFACT_MAX_BYTES`/`AEGIS_ARTIFACT_MAX_FILES` 限制，`AEGIS_ARTIFACT_DIR` 的容量按成功构建速率与保留策略单独规划（见「构建产物存储」）。构建缓存（批次 2）的容量按「项目/分支数 × 单缓存上限 `AEGIS_BUILD_CACHE_MAX_BYTES`」与保留策略规划：缓存目录与构建工作区通常在同一块共享盘上，恢复会额外占用最多一个缓存上限的空间（见「构建缓存存储」）。
+- **磁盘**：每个并发构建都有自己的临时工作区，大小上限是 `AEGIS_BUILD_DISK`（默认 2g，超限由看门狗取消构建），因此临时目录所在磁盘至少按 `workers × AEGIS_BUILD_DISK` 预留（clone 与生成文件同时存在）；构建产物另受 `AEGIS_ARTIFACT_MAX_BYTES`/`AEGIS_ARTIFACT_MAX_FILES` 限制，`AEGIS_ARTIFACT_DIR` 的容量按成功构建速率与保留策略单独规划（见「构建产物存储、保留期与签名分发」）。构建缓存（批次 2）的容量按「项目/分支数 × 单缓存上限 `AEGIS_BUILD_CACHE_MAX_BYTES`」与保留策略规划：缓存目录与构建工作区通常在同一块共享盘上，恢复会额外占用最多一个缓存上限的空间（见「构建缓存存储」）。
 - **连接**：开启构建缓存后，每次 restore/save 还会短暂占用一个**独立连接**持有 PostgreSQL 会话级 advisory lock（等待同一键的锁时也占着该连接，最多 30s）。连接预算在 `workers + 8` 之外再预留 `workers` 个连接（例如 `AEGIS_DB_MAX_OPEN=20`、workers=2 时共约 12 个），见「构建容量与并发调优」。
 - **关闭与接管**：worker ctx 取消后不再领取新构建，正在执行的构建按既有语义收尾（服务退出 → `interrupted`，阶段 running→cancelled、queued→skipped），构建 worker 有有界等待（执行协程 15s、进程退出前等待 10s）后才退出；`docker stop`/compose `stop_grace_period` 建议 ≥ 15s。进程被强杀时未收尾的 `running` 行由下一个持租约副本在启动时按既有 `RecoverInterrupted` 标记 `interrupted`，不会重复执行。
 - **观测**：启动日志 `build workers configured` 与租约日志 `build worker lease acquired` 都带 `workers` 字段；`AEGIS_METRICS_ADDR` 的 `aegisflow_builds{status="queued|running"}` 可观察队列水位。建议告警覆盖持续堆积（queued 上升且 running 长期不低于 workers）、构建超时率与失败率、构建临时目录磁盘水位与 PostgreSQL 连接使用率。
 
-## 构建产物存储
+## 构建产物存储、保留期与签名分发
 
-批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端目录，并只通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR` 时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。
+批次 H3 增加可选的构建产物：成功构建把项目 `artifactPaths` glob 匹配到的文件复制到服务端目录，并可通过 `GET /api/v1/builds/{id}/artifacts/{artifactId}`（Bearer）下载。**默认关闭**：不设置 `AEGIS_ARTIFACT_DIR` 时不收集也不提供下载，升级行为不变；设置后启动会创建目录（`0700`）并验证可写，失败即拒绝启动。增强批次 3 在此基础上增加**显式保留期 GC**（运维命令，默认 dry-run，服务端不自动删除）与**签名分发**（部署目标用短时签名 URL 拉取产物，未配置 secret 时保持关闭）。
 
 - **目录**：`AEGIS_ARTIFACT_DIR` 指向专用目录（示例 compose 为 `/var/lib/aegisflow/artifacts`，镜像已预建并由非 root 用户 `aegis` 持有）。不要指向系统目录、数据库数据目录或 Web 根目录；文件是服务端内部存储，只应通过 API 提供。单构建上限 `AEGIS_ARTIFACT_MAX_BYTES`（默认 512MiB，1MiB–10GiB）与 `AEGIS_ARTIFACT_MAX_FILES`（默认 1000，1–10000）用于限制一次构建可写出的量；注意产物复制发生在磁盘看门狗统计之外，这两个上限才是产物目录的保护。
 - **权限与安全**：根目录/构建目录 `0700`、文件 `0600`；只收集工作目录内普通文件（不跟随符号链接，校验路径不逃逸），复制先写临时文件再 rename 并流式计算 sha256，绝不执行产物内容。产物内容本身不做脱敏：不要把秘密写进构建输出文件。**终态原子性（修复批次 C）**：构建 succeeded 状态与产物行在同一事务内 CAS 提交（仅当构建仍为 running），取消/中断竞态不会留下可下载的产物行；收集失败或事务回滚会删除已复制文件。构建日志里的收集失败 system 行只保留相对产物路径与操作系统原因，宿主产物根目录/临时工作区以 `<artifact root>`/`<build workspace>` 占位，项目可见者（含 viewer）看不到宿主绝对路径；API 返回的产物名与 `Content-Disposition` 会过滤控制字符与 Unicode 双向/格式控制符。
 - **多副本**：构建收集只由持 worker 租约的副本执行，但**下载可能落到任意副本**。单机多副本（示例 compose）必须让所有副本挂载同一个可写共享卷；跨主机部署需要 NFS/共享文件系统（或后续对象存储），否则一部分下载会 404。单副本部署（或下载只经同一主机）无此要求。
-- **容量与清理**：本批**没有保留期/GC**。删除构建只级联删除数据库行，不会删除磁盘文件；需要按 `du -sh "$AEGIS_ARTIFACT_DIR"` 监控容量，并按组织策略做归档/清理（例如按构建时间删除 `<dir>/<buildId>/` 并在数据库中对应删除/保留说明）。清理前确认没有正在进行的构建；清理遗留文件后对应下载返回 404，接口不会 500。
-- **备份**：构建产物文件与 PostgreSQL 分开备份。可以用文件系统快照/对象存储同步备份整个根目录；`build_artifacts` 行在数据库备份中，但**没有文件时下载只能 404**，因此数据库与产物目录应尽量在同一备份时点。恢复后建议抽样下载验证。
-- **监控建议**：监控产物目录容量与 inode 数、构建失败日志中的 `build artifacts could not be collected`/`could not be recorded`、下载 404 率，以及 `AEGIS_ARTIFACT_MAX_BYTES` 触发频率（频繁触发说明项目 glob 或构建输出需要调整）。
-- **边界**：无压缩、无对象存储/分布式存储抽象、无 Range/断点续传约定、无保留期/GC；单文件上限即总上限；产物原样保存，不提供病毒扫描或内容类型校验。构建缓存是独立目录（见「构建缓存存储」），不与产物共用保留/备份策略。
-- **部署记录与产物关联（批次 H4）**：部署创建/回滚可选择性关联一条同项目成功构建收集到的产物（schema v24 在 `deployments` 上保存产物元数据快照）。这是**追溯记录**，不是分发通道：部署目标仍只收到版本/回滚信息，平台不会把产物文件推送给目标。产物行/磁盘文件被清理后，历史部署仍显示快照（`artifact.id` 为空、详情页提示「历史产物记录已清理」，下载 404），因此清理产物时应保留部署记录的可读性；备份时部署记录的产物快照随 PostgreSQL 一起备份，产物明文文件按上文单独备份。回滚会继承被回滚源部署的产物快照，但不会重新上传/分发产物文件。
+- **保留期与 GC（增强批次 3）**：`AEGIS_ARTIFACT_RETENTION_DAYS`（整数 0–3650，默认 0）只被维护命令读取，服务端本身**从不自动删除**；0 表示永久保留，此时 `cmd/artifact-gc` 拒绝运行。设置 1–3650 后，通过**显式调度**执行 `artifact-gc`：默认 dry-run 只打印统计（`would_delete_rows/would_delete_files/bytes/missing_files/skipped_referenced/failed`），确认后加 `-apply`；`-batch`（默认 1000，1–10000）控制每页读取行数，`-include-referenced` 允许删除仍被部署引用的产物，`-prune-orphans` 额外清理没有 DB 行的文件与空目录，`-timeout` 为整体截止时间。命令需要 `AEGIS_DATABASE_URL`、`AEGIS_ARTIFACT_DIR`（**必须已挂载且存在**；缺失/不是目录会直接失败，绝不会把“卷没挂上”当成文件都已丢失）与保留期变量，只打印 `<artifact root>` 占位符、不输出宿主路径。单行失败会打印错误并以非 0 退出，但不会中止整次清理；建议先在低峰跑一次 dry-run 评估数量，再开启定时任务。
+  - **被引用产物的语义**：默认**跳过**仍被 `deployments.artifact_id` 引用的产物（删除会让该部署的产物下载变成 404）；`-include-referenced` 时按保留期删除，行删除触发既有 `ON DELETE SET NULL`——部署记录里的 `artifact` 快照（name/path/size/sha256）仍保留、`artifact.id` 变空串、详情页提示「历史产物记录已清理」，但**下载返回 404**。需要保留可下载历史时不要加该 flag，或把保留期设得比部署保留期长。`-prune-orphans` 只清理数据库完全不知道的文件（含符号链接本身，不跟随目标）与清理后为空的目录；删除文件后空的 build 目录在 `-apply` 时自动清理。
+  - **cron 示例**（维护主机或后端容器内，先构建二进制 `go build -o /usr/local/bin/artifact-gc ./cmd/artifact-gc`）：
+    ```cron
+    # 每天 03:30 清理 30 天前的产物；dry-run 去掉 -apply 即可
+    30 3 * * * cd /srv/aegisflow/backend && \
+      AEGIS_DATABASE_URL='postgres://...' AEGIS_ARTIFACT_DIR=/var/lib/aegisflow/artifacts \
+      AEGIS_ARTIFACT_RETENTION_DAYS=30 \
+      /usr/local/bin/artifact-gc -apply -prune-orphans >> /var/log/aegisflow-artifact-gc.log 2>&1
+    ```
+  - **Kubernetes CronJob 示例**（镜像默认只构建 `server`；可自行构建包含 `artifact-gc` 的维护镜像，或用带 Go 工具链的镜像挂载源码执行 `go run ./cmd/artifact-gc`）：
+    ```yaml
+    apiVersion: batch/v1
+    kind: CronJob
+    metadata:
+      name: aegisflow-artifact-gc
+    spec:
+      schedule: "30 3 * * *"
+      concurrencyPolicy: Forbid
+      successfulJobsHistoryLimit: 3
+      failedJobsHistoryLimit: 3
+      jobTemplate:
+        spec:
+          backoffLimit: 1
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+                - name: artifact-gc
+                  image: <aegisflow-maintenance-image>
+                  command: ["/app/artifact-gc"]
+                  args: ["-apply", "-prune-orphans"]
+                  env:
+                    - name: AEGIS_DATABASE_URL
+                      valueFrom:
+                        secretKeyRef: { name: aegisflow-secrets, key: database-url }
+                    - name: AEGIS_ARTIFACT_DIR
+                      value: /var/lib/aegisflow/artifacts
+                    - name: AEGIS_ARTIFACT_RETENTION_DAYS
+                      value: "30"
+                  volumeMounts:
+                    - name: artifacts
+                      mountPath: /var/lib/aegisflow/artifacts
+              volumes:
+                - name: artifacts
+                  persistentVolumeClaim:
+                    claimName: aegisflow-artifacts
+    ```
+    多副本部署时建议只由**一个**调度入口执行（命令本身幂等、重复运行安全，但没有跨副本互斥锁；`-apply` 期间与正在执行的构建/下载并发是安全的：GC 只处理早于保留期的行，文件被删除后下载返回 404，Windows 上被占用文件会保留到下次重试）。**磁盘规划**：按「每日成功构建数 × 平均产物大小 × 保留天数」估算目录容量并额外留 inode 余量；产物不压缩、不去重，同一内容被多个构建收集时各存一份，GC 只释放保留期外的文件。
+- **备份**：构建产物文件与 PostgreSQL 分开备份。可以用文件系统快照/对象存储同步备份整个根目录；`build_artifacts` 行在数据库备份中，但**没有文件时下载只能 404**，因此数据库与产物目录应尽量在同一备份时点。恢复后建议抽样下载验证。若启用了保留期，恢复旧备份时注意 GC 可能已经删除了比备份更老的行/文件：按备份时点重建目录后再跑 dry-run 核对，不要直接对恢复库执行 `-apply` 直到确认保留策略。
+- **监控建议**：监控产物目录容量与 inode 数、构建失败日志中的 `build artifacts could not be collected`/`could not be recorded`、下载 404 率、`artifact-gc` 的退出码与 `failed=`/`skipped_referenced=` 统计，以及 `AEGIS_ARTIFACT_MAX_BYTES` 触发频率（频繁触发说明项目 glob 或构建输出需要调整）。
+- **边界**：无压缩、无对象存储/分布式存储抽象、无 Range/断点续传约定；单文件上限即总上限；产物原样保存，不提供病毒扫描或内容类型校验。GC 是显式运维命令，无自动调度、无对象存储后端、无多副本互斥锁。构建缓存是独立目录（见「构建缓存存储」），不与产物共用保留/备份策略。
+- **部署记录与产物关联（批次 H4）**：部署创建/回滚可选择性关联一条同项目成功构建收集到的产物（schema v24 在 `deployments` 上保存产物元数据快照）。这是**追溯记录**；增强批次 3 起，若配置了签名分发，部署 payload 会额外携带产物元数据与短时签名下载 URL（见下），由目标自行拉取，平台不主动推送内容。产物行/磁盘文件被清理后，历史部署仍显示快照（`artifact.id` 为空、详情页提示「历史产物记录已清理」，下载 404）；若用 `-include-referenced` 清理，即使部署行仍在也会进入该状态。备份时部署记录的产物快照随 PostgreSQL 一起备份，产物明文文件按上文单独备份。回滚会继承被回滚源部署的产物快照，但不会重新上传/分发产物文件（回滚部署的 payload 也会携带继承快照的元数据；快照的产物行已清理时没有 URL）。
+- **签名分发（增强批次 3，默认关闭）**：设置 `AEGIS_ARTIFACT_DOWNLOAD_SECRET`（16–256 字节，独立随机值）后，部署执行时会在 payload 的 `artifact` 块中追加 `downloadUrl` 与 `expiresAt`：
+  ```json
+  {
+    "deploymentId": "…", "project": "web", "version": "v1.2.3",
+    "environment": "production", "rollback": false, "rollbackVersion": "",
+    "artifact": {
+      "name": "release.bin", "size": 1024, "sha256": "…",
+      "downloadUrl": "https://aegis.example.com/api/v1/artifacts/download?buildId=…&artifactId=…&expires=…&signature=…",
+      "expiresAt": 1800000900
+    }
+  }
+  ```
+  公开端点 `GET /api/v1/artifacts/download` **不要求会话**（目标不是 AegisFlow 用户）：`signature = hex(HMAC-SHA256(secret, buildId + "\n" + artifactId + "\n" + expires))`，`expires` 为 Unix 秒且是该 token 的最后可用秒；缺参/被篡改/过期统一返回 401（同一消息），未知产物或文件已清理返回 404。响应头与 Bearer 下载一致（`application/octet-stream`、ASCII 安全 `Content-Disposition`、`Content-Length`、`ETag: "<sha256>"`、`Cache-Control: private, no-store`）。未配置 secret 时该端点返回 503、payload 只有 `{name,size,sha256}` 元数据（无 URL），无产物时 payload 不含 `artifact` 字段（保持旧结构兼容）。
+  - **目标侧拉取示例**（wget/curl，无需 AegisFlow 账号；下载后务必校验 sha256）：
+    ```bash
+    #!/bin/sh
+    set -eu
+    payload=/tmp/aegis-deploy.json   # 部署端点收到的 JSON（此处按目标端实际解析位置调整）
+    url=$(jq -r '.artifact.downloadUrl // empty' "$payload")
+    sha=$(jq -r '.artifact.sha256' "$payload")
+    [ -n "$url" ] || { echo "no artifact download URL in payload" >&2; exit 0; }
+    curl -fsS --retry 3 --retry-delay 2 -o /tmp/release.bin "$url"
+    echo "$sha  /tmp/release.bin" | sha256sum -c -
+    ```
+  - **secret 与 TTL**：`AEGIS_PUBLIC_BASE_URL`（必填，http(s)、无 userinfo/query/fragment、≤2048B，可含路径前缀）必须是**部署目标网络可达**的对外 origin；它不必等于浏览器入口，但通常共用同一反向代理/域名。`AEGIS_ARTIFACT_DOWNLOAD_TTL`（默认 15m，1m–60m）应覆盖“部署排队 + 执行 + 目标下载”的总时长；URL 在部署执行时按当前时间重新签名，所以排队不占用 TTL。**URL 是 bearer capability**：拿到即可在 TTL 内下载一次产物，目标侧访问日志、代理日志与 payload 日志都可能记录它，应把 URL 当秘密处理（不要把 payload 打到公开日志）。轮换 `AEGIS_ARTIFACT_DOWNLOAD_SECRET` 会立即使所有未过期 URL 失效（没有单条吊销），轮换后新部署自动使用新密钥；旧部署仍可能持有未过期旧 URL，可先等待 TTL 再停用旧密钥（与 `AEGIS_SECRET_KEY` 轮换不同，本批不支持同时配置新旧分发密钥）。
+  - **公网暴露与反向代理**：签名端点与 API 共用同一入口；反向代理必须**原样透传 query string**（`expires`/`signature` 不能被改写/丢弃）、不要对它做缓存（响应已是 `private, no-store`，但代理层也不要覆盖）、不要把 `/api/v1/artifacts/download` 单独限制为仅内网（除非目标也在同一内网）。入口必须使用 HTTPS：token 虽然短时但可被网络中间人截获；若 `AEGIS_PUBLIC_BASE_URL` 配成内网地址而目标在公网，payload 里的 URL 不可达。全局 Origin/`Sec-Fetch-Site` 中间件仍生效：目标应使用普通 HTTP 客户端（curl/wget/语言 SDK），浏览器跨站导航到该 URL 会被 403 拒绝。
+  - **未配置/部分配置**：不设置 secret 时功能完全关闭（端点 503、payload 无 URL）；`AEGIS_PUBLIC_BASE_URL` / `AEGIS_ARTIFACT_DOWNLOAD_TTL` 在 secret 为空时不生效（仍校验格式，便于保留 compose 默认 TTL 而不影响启动）。设置 secret 时 `AEGIS_PUBLIC_BASE_URL` 变为必填（缺失启动失败），二者都不回显在日志/错误里。
 
 ## 构建缓存存储
 
@@ -165,7 +240,7 @@ nginx -t && nginx -s reload
 - PostgreSQL 与 Redis 均使用网络隔离、认证和 TLS。Compose 的 sslmode=disable、无 Redis 密码仅适用于隔离本地联调。
 - PostgreSQL 是用户、密码哈希、会话的权威来源；需要独立备份、恢复演练与高可用方案，见下文「备份与恢复」。Redis 中断会阻止新登录并使 readyz 返回503，不退回各副本自己的限流。
 - 连接预算 = 应用副本数 × AEGIS_DB_MAX_OPEN，须为迁移、管理和其他服务预留空间。应用不持有本地数据库文件。构建并发（AEGIS_BUILD_WORKERS）不改变连接池上限，但每个运行中构建的状态看门狗/日志写入会持续占用池内连接，应明显小于 AEGIS_DB_MAX_OPEN，见「构建容量与并发调优」。
-- 迁移和 bootstrap 使用数据库事务 advisory 锁，版本迁移账本检查未知新版本。滚动升级要求 schema 变更遵循先扩展后收缩，见下文「滚动升级」；**带 NOT NULL 新列并回填的迁移（如 v19 的 `tenant_id`）不支持滚动升级，必须全停窗口**，见「生产化运维」→「升级步骤」。纯加法迁移（v20–v26）兼容新旧代码，但迁移启动时仍在一个事务内持锁（`deployments` ACCESS EXCLUSIVE、`projects`/`builds` SHARE ROW EXCLUSIVE，含非并发索引扫描），大表需低峰/维护窗口，见「滚动升级」→「迁移锁窗口」；已应用迁移后旧二进制不得重启（账本版本高于代码会拒绝启动）。
+- 迁移和 bootstrap 使用数据库事务 advisory 锁，版本迁移账本检查未知新版本。滚动升级要求 schema 变更遵循先扩展后收缩，见下文「滚动升级」；**带 NOT NULL 新列并回填的迁移（如 v19 的 `tenant_id`）不支持滚动升级，必须全停窗口**，见「生产化运维」→「升级步骤」。纯加法迁移（v20–v26）兼容新旧代码，增强批次 3（产物 GC + 签名分发）**不新增迁移**（schema 仍 v26），但迁移启动时仍在一个事务内持锁（`deployments` ACCESS EXCLUSIVE、`projects`/`builds` SHARE ROW EXCLUSIVE，含非并发索引扫描），大表需低峰/维护窗口，见「滚动升级」→「迁移锁窗口」；已应用迁移后旧二进制不得重启（账本版本高于代码会拒绝启动）。
 - PostgreSQL/Redis/Nginx 在示例中各只有一个副本；扩容应用不等于消除依赖单点。生产需按可用性目标配置托管服务、主备或集群及告警。
 - 构建 worker 由 PostgreSQL 会话锁保证每个部署只有一个副本执行与恢复；该副本内的并发执行数由 `AEGIS_BUILD_WORKERS` 控制（默认 1 串行，1–16，见「构建容量与并发调优」），租约本身不提供跨副本并行。停止持锁副本时，其正在运行的构建会被标记为 `interrupted`（阶段状态同步为运行阶段 cancelled、未开始阶段 skipped），由下一个持锁副本接管恢复。多阶段构建（批次 H2）在同一 worker 内串行执行，不改变单副本吞吐模型。构建产物（批次 H3）的**收集**也只发生在持锁副本，但**下载可由任意副本提供**：多副本必须共享同一 `AEGIS_ARTIFACT_DIR`（单机挂同一个卷，跨主机用共享文件系统），否则下载可能落到没有文件的副本而 404。构建缓存（批次 2）的 restore/save 在持锁副本内执行，但缓存目录也必须由所有副本共享同一 `AEGIS_BUILD_CACHE_DIR` 才能共享缓存；同一 (project, branch) 的并发 restore/save 由 PostgreSQL 会话级 advisory lock 串行化，不共享目录也不会互相破坏（各副本各自缓存）。
 - 审批 Webhook 通知（可选）使用 PostgreSQL outbox 与独立 notifier；生产必须使用 HTTPS（仅回环测试允许 HTTP），配置 `AEGIS_APPROVAL_WEBHOOK_SECRET` 时接收方应校验 `X-AegisFlow-Signature`，并按 `X-AegisFlow-Delivery` 幂等处理。投递失败不会改变审批状态，失败行保留在 `approval_notifications` 供排查。同一通道自 P5-A E4 起同时投递 `review.*` 审查事件（`review_notifications` outbox，签名/重试语义相同），接收方需同时处理 `approval.*` 与 `review.*`。
@@ -173,7 +248,7 @@ nginx -t && nginx -s reload
 - 扫描结果与防御事件回写（可选，P5 剩余模块批次 A）：设置 `AEGIS_INGEST_WEBHOOK_SECRET`（16–256 字节，与审查回写密钥独立）后启用 `POST /api/v1/projects/{id}/scans` 与 `POST /api/v1/security-events`，外部扫描/检测工具使用相同的 `X-AegisFlow-Timestamp`/`X-AegisFlow-Signature`/`X-AegisFlow-Delivery` 约定回写（delivery 幂等，`Content-Type: application/json`）；未设置时两个入站接口返回 503，扫描读取接口与防御事件 admin 读取/确认接口仍可用。平台不自研扫描或检测引擎，扫描结果按项目可见性只读展示，防御事件仅管理员可确认（同事务写审计）。
 - 部署审查门禁（可选，P5-A E2）：`AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 未设置或为空（默认）时不启用，部署创建/回滚行为与之前完全一致。用逗号分隔填写 `development`/`staging`/`production` 后，这些环境的部署创建与回滚必须引用**同一项目**已批准审查的 `reviewId`；缺失、跨项目或未批准统一返回 400 `validation_failed`，请求不会进入审批队列。审查门禁与 `AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS` **叠加**：先校验审查，再走审批状态机。部署行会快照 `deployments.review_id`（schema v12，可空），审计 detail 追加 `review=<id>`。启用前先确认全部副本都升级到包含 v13 的版本：迁移账本不允许数据库版本高于代码支持范围，因此**升级后不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。
 - 项目自动化策略（P5 剩余模块批次 C，schema v16）：策略是**数据库配置**，不新增环境变量；在项目「策略」页由全局 admin 或项目 maintainer 写入 `requireReview`/`requiredScanVerdict`。策略叠加在 `AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS` 之上，只会加严：`requireReview=true` 时任何目标环境都要求同项目已批准审查，`requiredScanVerdict=passed` 时项目最新一条扫描必须存在且结论为 passed；无策略行 = 默认关闭，既有部署行为不变。创建与回滚走同一套门禁（审查 → 最新扫描 → 审批），命中策略时审计 detail 追加 `policy=<projectId>`。与既有门禁一样，迁移账本不允许数据库版本高于代码支持范围：升级到包含 v16 的版本后**不能直接回退到旧二进制**，回退需同时恢复数据库备份（见「滚动升级」）。审计 CSV 导出（admin-only）只读 `auth_audit`，不改变任何部署状态，也不存在额外的数据面依赖。
-- 多租户（阶段 F1–F2 + 批次 G2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户开通有两种入口——运维 CLI `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`）与批次 G2 的平台控制台 HTTP API（仅 `is_platform_admin` 账号可用，前端 `/platform/tenants`）。平台控制台只做租户级元数据管理，不读取其他租户业务数据；租户停用/激活走 `PATCH`（停用自己所属租户被拒绝）。升级到 schema v26（当前发布版本，批次 2 的 `project_cache_paths` 构建缓存配置）后**不能直接回退旧二进制**（迁移账本高于旧代码支持范围，实测 exit 1），回退只有「恢复升级前备份 + 旧二进制」一条路径；**v18→v19 升级与回滚都必须全停窗口**（旧代码写入不兼容、旧二进制拒绝启动），**v19→v20、v20→v21、v21→v22、v22→v23、v23→v24、v24→v25 与 v25→v26 均为纯加法迁移**（v21 只新增 `project_repo_credentials`；v22 只新增 `project_build_stages` 与 `build_stages`；v23 只新增 `project_artifact_paths`、`build_artifacts` 与一个索引；v24 只给 `deployments` 增加可空 `artifact_id` 外键、四个产物快照列与一个部分索引；v25 只给 `project_repo_credentials` 增加 `repo_url TEXT NOT NULL DEFAULT ''` 并从 `projects.repo_url` 回填；v26 只新增 `project_cache_paths` 项目缓存 glob 表），代码兼容性上可逐副本替换；但迁移启动时由 `dbmigrate.Apply` 在**同一事务**内应用全部待执行版本并持锁到提交（`deployments` 为 ACCESS EXCLUSIVE、`projects`/`builds` 为 SHARE ROW EXCLUSIVE，含非并发 `CREATE INDEX` 扫描），大表需评估并安排低峰/维护窗口、确保没有长事务，迁移窗口内运行中的旧副本不得重启，详见「滚动升级」的「迁移锁窗口」；升级前排队/运行中的构建无需特殊处理——旧构建没有阶段行时 worker 会回退为单条隐式阶段，历史构建详情不返回 `stages`；v23 升级后既有项目 artifactPaths 为空、不收集产物，已成功的旧构建没有产物行；v24 升级后既有部署 `artifact:null`、行为不变；v25 升级后既有凭据获得 URL 绑定（项目 URL 已为空/非 http(s) 的历史行绑定为空串，构建会 fail-closed，需要重新保存凭据）；v26 升级后既有项目 cachePaths 为空、不使用构建缓存，磁盘缓存目录为空，不影响构建。`/t/{tenantSlug}` 租户路径深链已交付；子域/自定义域名路由、租户切换、每租户品牌、租户配额与计费仍为后续。其余业务对象级权限按 TODO 推进。
+- 多租户（阶段 F1–F2 + 批次 G2）：同一部署内的租户共享 PostgreSQL/Redis 与 worker，隔离由 `tenant_id` 与查询谓词保证（业务数据、审计、凭据互不可见，跨租户一律 404）；租户开通有两种入口——运维 CLI `backend/cmd/tenant`（复用 `AEGIS_DATABASE_URL`）与批次 G2 的平台控制台 HTTP API（仅 `is_platform_admin` 账号可用，前端 `/platform/tenants`）。平台控制台只做租户级元数据管理，不读取其他租户业务数据；租户停用/激活走 `PATCH`（停用自己所属租户被拒绝）。升级到 schema v26（当前发布版本，批次 2 的 `project_cache_paths` 构建缓存配置；增强批次 3 的产物 GC 与签名分发不新增迁移）后**不能直接回退旧二进制**（迁移账本高于旧代码支持范围，实测 exit 1），回退只有「恢复升级前备份 + 旧二进制」一条路径；**v18→v19 升级与回滚都必须全停窗口**（旧代码写入不兼容、旧二进制拒绝启动），**v19→v20、v20→v21、v21→v22、v22→v23、v23→v24、v24→v25 与 v25→v26 均为纯加法迁移**（v21 只新增 `project_repo_credentials`；v22 只新增 `project_build_stages` 与 `build_stages`；v23 只新增 `project_artifact_paths`、`build_artifacts` 与一个索引；v24 只给 `deployments` 增加可空 `artifact_id` 外键、四个产物快照列与一个部分索引；v25 只给 `project_repo_credentials` 增加 `repo_url TEXT NOT NULL DEFAULT ''` 并从 `projects.repo_url` 回填；v26 只新增 `project_cache_paths` 项目缓存 glob 表），代码兼容性上可逐副本替换；但迁移启动时由 `dbmigrate.Apply` 在**同一事务**内应用全部待执行版本并持锁到提交（`deployments` 为 ACCESS EXCLUSIVE、`projects`/`builds` 为 SHARE ROW EXCLUSIVE，含非并发 `CREATE INDEX` 扫描），大表需评估并安排低峰/维护窗口、确保没有长事务，迁移窗口内运行中的旧副本不得重启，详见「滚动升级」的「迁移锁窗口」；升级前排队/运行中的构建无需特殊处理——旧构建没有阶段行时 worker 会回退为单条隐式阶段，历史构建详情不返回 `stages`；v23 升级后既有项目 artifactPaths 为空、不收集产物，已成功的旧构建没有产物行；v24 升级后既有部署 `artifact:null`、行为不变；v25 升级后既有凭据获得 URL 绑定（项目 URL 已为空/非 http(s) 的历史行绑定为空串，构建会 fail-closed，需要重新保存凭据）；v26 升级后既有项目 cachePaths 为空、不使用构建缓存，磁盘缓存目录为空，不影响构建。`/t/{tenantSlug}` 租户路径深链已交付；子域/自定义域名路由、租户切换、每租户品牌、租户配额与计费仍为后续。其余业务对象级权限按 TODO 推进。
 - 部署目标 endpoint 由 admin 配置，admin 是可信配置者，目标 endpoint 属于受信配置面：允许私网/回环（自托管内网场景），拒绝 link-local 与云元数据地址（169.254.0.0/16、fe80::/10、100.100.100.200、fd00:ec2::254）；创建/更新返回 400，运行时在连接建立前按解析后的 IP 再校验一次（防 DNS rebinding）。
 
 ## 备份与恢复
@@ -183,7 +258,7 @@ nginx -t && nginx -s reload
 | 对象 | 说明 | 丢失的后果 |
 | --- | --- | --- |
 | PostgreSQL 数据 | 用户、密码哈希、会话/refresh 哈希、项目（含多阶段构建配置 `project_build_stages`、构建产物 glob `project_artifact_paths` 与构建缓存 glob `project_cache_paths`）、构建与构建日志（含阶段快照 `build_stages`）、构建产物行（`build_artifacts`，文件在磁盘上）、部署目标（含密文 `secret_cipher`）、部署任务（含 schema v24 的产物关联快照 `artifact_id/artifact_name/artifact_path/artifact_size/artifact_sha256`）与部署事件、审批、审批通知 outbox、审查记录与部署的审查引用（`deployments.review_id`）、审查外部结果与审查通知 outbox、项目自动化策略（`project_policies`）、项目私有仓库凭据（`project_repo_credentials`，密文）、审计 | 无法恢复账号、历史、审查记录与待处理审批；未投递的通知事件丢失（审批/审查状态本身在各自业务表）；项目策略丢失后该项目回到默认关闭门禁（部署不再被策略拦截）；仓库凭据丢失后私有仓库构建失败，需重新保存 token；阶段配置/快照丢失后已触发构建无法展示阶段时间线（但仍按快照执行），需从备份恢复；产物行丢失后即使文件还在也无法通过接口下载，需从备份恢复；构建缓存配置丢失后项目不再恢复/保存缓存（构建仍正确，只是变慢），磁盘缓存文件可丢弃重建；部署的产物关联快照丢失后历史部署不再显示关联产物（`artifact:null`），需从备份恢复 |
-| 构建产物文件 | `AEGIS_ARTIFACT_DIR` 下的 `<buildId>/<sha256[:12]>-<name>` 文件（构建产物内容，见「构建产物存储」） | 数据库行仍在但下载返回 404；需要重新构建或从文件备份恢复。与数据库备份放在同一时点并分开存放介质 |
+| 构建产物文件 | `AEGIS_ARTIFACT_DIR` 下的 `<buildId>/<sha256[:12]>-<name>` 文件（构建产物内容，见「构建产物存储、保留期与签名分发」） | 数据库行仍在但下载返回 404；需要重新构建或从文件备份恢复。与数据库备份放在同一时点并分开存放介质；若配置了 `AEGIS_ARTIFACT_RETENTION_DAYS` 定时 GC，旧备份恢复后可能已缺少 GC 删除的行/文件，恢复演练要以 dry-run 核对而不是直接 `-apply` |
 | 构建缓存文件（通常不必备份） | `AEGIS_BUILD_CACHE_DIR` 下的 `<projectID>/<branchHash>/current/`（可丢弃的构建加速数据，见「构建缓存存储」） | 无数据损失：下一次构建会重新生成；只是首批构建变慢。若需要保留热缓存，可在低峰对目录做文件系统快照，无需与数据库备份同一时点 |
 | `AEGIS_SECRET_KEY` | 部署目标凭据、独立密钥库与项目私有仓库凭据共用的 AES-256-GCM 当前密钥（base64 恰好 32 字节） | `deployment_targets.secret_cipher` 永久不可解密（受影响目标需重新录入凭据）；`secrets` 历史密文不可解析（无读取路径，影响有限）；`project_repo_credentials.ciphertext` 永久不可解密，相关项目的私有仓库构建失败，需在项目编辑页重新保存凭据 |
 | `AEGIS_SECRET_KEY_PREVIOUS` | 密钥轮换期间只用于解密旧密文的退役密钥 | 轮换未完成时旧密文同样不可解密，`rekey` 无法迁移；轮换完成并移除后可不备份 |
@@ -369,7 +444,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/backup-postg
 
 单个租户迁移不搬整库、不迁移会话：用 `export-tenant.ps1` 导出该租户 **26 张表**的全部业务数据（schema v26：含 `secrets`/`deployment_targets`/`project_repo_credentials` 密文与凭据 URL 绑定、`project_build_stages`/`project_artifact_paths` 阶段与产物 glob 配置、`project_cache_paths` 构建缓存 glob 配置、`build_stages` 阶段快照、`build_artifacts` 产物行、`deployments` 的产物关联快照列，以及 `project_members` 项目成员），在目标库用 `import-tenant.ps1` 单事务导入。
 
-- **产物文件不在导出包内**：`build_artifacts` 只导出数据库行，`AEGIS_ARTIFACT_DIR` 下的产物文件需要按「构建产物存储」单独备份/同步；只导入数据库行会让下载返回 404。部署记录里的产物快照随数据库行一起迁移。
+- **产物文件不在导出包内**：`build_artifacts` 只导出数据库行，`AEGIS_ARTIFACT_DIR` 下的产物文件需要按「构建产物存储、保留期与签名分发」单独备份/同步；只导入数据库行会让下载返回 404。部署记录里的产物快照随数据库行一起迁移。
 - **凭据绑定**：`project_repo_credentials.ciphertext` 由源部署的 `AEGIS_SECRET_KEY` 密封，导入后必须使用同一密钥；`repo_url`（v25）记录凭据保存时的项目仓库地址。v21–v25 新表都通过父项目/构建行归属租户（无独立 `tenant_id`），导出/导入按父行过滤，不会跨租户搬运。
 - **版本要求**：导出/导入要求 schema >= 23（v21–v23 引入上述新表；当前发布 v26）。更旧的源库先由当前 server 启动完成迁移再导出；更旧的导出包（20 表清单）会被导入脚本拒绝，需重新导出；把 v24 及更早的导出包导入 v25+ 目标库时，导入脚本会像 v25 迁移一样用 `projects.repo_url` 回填凭据行的 `repo_url`。
 

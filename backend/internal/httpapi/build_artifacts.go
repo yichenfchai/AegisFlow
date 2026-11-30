@@ -3,10 +3,13 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/yichenfchai/AegisFlow/backend/internal/builds"
 )
 
 // listBuildArtifacts returns the collected artifacts of one build, oldest first.
@@ -45,18 +48,28 @@ func (s *Server) downloadBuildArtifact(c *gin.Context) {
 		return
 	}
 	defer file.Close()
+	s.streamArtifact(c, buildID, artifact, file)
+}
+
+// streamArtifact writes one opened artifact with the shared download contract:
+// Content-Type is always application/octet-stream, the file name is an ASCII-safe
+// base name, ETag is the content SHA-256 and caching is explicitly
+// private/no-store. A file whose size disagrees with the database row is served
+// with the actual length and a path-free warning (the file is what gets served;
+// the row is only the reporting source of truth). The write deadline is cleared
+// because a large download may outlive the server's global WriteTimeout.
+func (s *Server) streamArtifact(c *gin.Context, buildID string, artifact *builds.Artifact, file *os.File) {
 	info, err := file.Stat()
 	if err != nil {
-		s.logger.ErrorContext(c.Request.Context(), "build artifact stat failed", "requestId", requestID(c), "buildId", buildID, "artifactId", artifactID, "error", err)
+		s.logger.ErrorContext(c.Request.Context(), "build artifact stat failed", "requestId", requestID(c),
+			"buildId", buildID, "artifactId", artifact.ID, "error", err)
 		s.fail(c, 404, "not_found", "resource not found")
 		return
 	}
 	length := info.Size()
 	if artifact.Size != length {
-		// The database row is the reporting source of truth, but the stored file
-		// is what gets served: report a mismatch without leaking the path.
 		s.logger.WarnContext(c.Request.Context(), "build artifact size mismatch; serving the file's actual length",
-			"requestId", requestID(c), "buildId", buildID, "artifactId", artifactID,
+			"requestId", requestID(c), "buildId", buildID, "artifactId", artifact.ID,
 			"recordedSize", artifact.Size, "actualSize", length)
 	}
 	// A large download may outlive the server's global WriteTimeout; the same

@@ -148,21 +148,9 @@ func (s *Service) OpenArtifact(ctx context.Context, actor auth.Actor, buildID, a
 	if !s.artifactsEnabled() {
 		return nil, nil, ErrNotFound
 	}
-	target := filepath.Join(s.artifactRoot, filepath.FromSlash(artifact.StorageKey))
-	if err = ensureWithinRoot(s.artifactRoot, target); err != nil {
-		return nil, nil, fmt.Errorf("artifact storage key is invalid: %w", err)
-	}
-	file, err := os.Open(target)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil, ErrNotFound
-	}
+	file, err := s.openStoredArtifact(artifact)
 	if err != nil {
 		return nil, nil, err
-	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, nil, ErrNotFound
 	}
 	return artifact, file, nil
 }

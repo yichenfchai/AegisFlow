@@ -309,6 +309,12 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	buildRoutes.GET("/:id/artifacts/:artifactId", s.downloadBuildArtifact)
 	buildRoutes.POST("/:id/cancel", s.requireRole("admin", "member"), s.cancelBuild)
 	buildRoutes.POST("/:id/retry", s.requireRole("admin", "member"), s.retryBuild)
+	// Signed artifact distribution (batch "产物分发"): a public machine endpoint
+	// outside every session group. The HMAC-signed query token is the
+	// authorization (short TTL, one artifact) and the route answers 503 while
+	// AEGIS_ARTIFACT_DOWNLOAD_SECRET is unconfigured. It is deliberately separate
+	// from the Bearer-authenticated download above, which is unchanged.
+	api.GET("/artifacts/download", s.downloadPublicArtifact)
 	// Deployment targets and approvals are global administrative objects; the
 	// deploy tasks below them are authorized per project by the service.
 	// Deployment targets are admin-managed, but the active target options are

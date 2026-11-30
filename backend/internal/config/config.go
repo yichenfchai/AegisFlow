@@ -58,6 +58,26 @@ type Config struct {
 	// ArtifactMaxFiles caps the number of files collected from one build
 	// (default 1000, 1-10000).
 	ArtifactMaxFiles int
+	// ArtifactRetentionDays is the artifact retention window in whole days
+	// (AEGIS_ARTIFACT_RETENTION_DAYS, 0-3650). Zero (the default) keeps every
+	// artifact forever; the server itself never deletes artifacts, cmd/artifact-gc
+	// reads this value (with -retention-days as an override) and refuses to run
+	// while it is zero.
+	ArtifactRetentionDays int
+	// ArtifactDownloadSecret enables the signed, session-less artifact download
+	// URLs (AEGIS_ARTIFACT_DOWNLOAD_SECRET, 16-256 bytes). Empty (the default)
+	// keeps the feature disabled: the public endpoint answers 503 and deployment
+	// payloads carry artifact metadata without a download URL. The value is never
+	// logged or echoed in a startup error.
+	ArtifactDownloadSecret []byte
+	// PublicBaseURL is the absolute public origin used to build the signed
+	// download URLs (AEGIS_PUBLIC_BASE_URL, for example
+	// https://aegis.example.com). Required when ArtifactDownloadSecret is set;
+	// the URL has no userinfo, query or fragment and is never logged.
+	PublicBaseURL string
+	// ArtifactDownloadTTL bounds one signed download URL
+	// (AEGIS_ARTIFACT_DOWNLOAD_TTL, default 15m, 1m-60m).
+	ArtifactDownloadTTL time.Duration
 	// BuildCacheDir is the per-project/branch build-cache storage root
 	// (AEGIS_BUILD_CACHE_DIR). It is validated and created at startup; empty
 	// (the default) disables cache restore/save entirely, so an upgrade changes
@@ -686,6 +706,19 @@ func Load() (Config, error) {
 	if err = loadArtifacts(&c); err != nil {
 		return c, err
 	}
+	// The artifact retention window (batch "产物 GC") is only read by the
+	// maintenance command; the server keeps every artifact unless the operator
+	// runs cmd/artifact-gc with -apply. It is validated here so cmd/server and a
+	// future schedule share exactly one rule.
+	if err = loadArtifactRetention(&c); err != nil {
+		return c, err
+	}
+	// Signed artifact distribution (batch "产物分发") is opt-in through its own
+	// secret: without it the existing authenticated download is unchanged and the
+	// public endpoint stays closed (503).
+	if err = loadArtifactDownloads(&c); err != nil {
+		return c, err
+	}
 	// The build cache (batch "构建缓存") is opt-in through its storage root for
 	// the same reason: an unset directory disables restore/save entirely, and a
 	// configured root is created and probed at startup so a bad mount fails here
@@ -840,6 +873,112 @@ func loadArtifacts(c *Config) error {
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+// MaxArtifactRetentionDays is the documented upper bound of
+// AEGIS_ARTIFACT_RETENTION_DAYS (ten years). It is shared with cmd/artifact-gc
+// so the CLI and the server validate the same range.
+const MaxArtifactRetentionDays = 3650
+
+// artifactRetentionDays parses AEGIS_ARTIFACT_RETENTION_DAYS (0-3650, default
+// 0). Zero is a valid configuration that disables automatic deletion; the GC
+// command refuses to run in that mode instead of deleting everything.
+func artifactRetentionDays() (int, error) {
+	days, err := intInRange("AEGIS_ARTIFACT_RETENTION_DAYS", "0", 0, MaxArtifactRetentionDays)
+	if err != nil {
+		return 0, fmt.Errorf("AEGIS_ARTIFACT_RETENTION_DAYS must be an integer between 0 and %d", MaxArtifactRetentionDays)
+	}
+	return days, nil
+}
+
+// loadArtifactRetention parses the optional artifact retention window. The
+// server never acts on it; it fails startup on an invalid value so a scheduled
+// GC command never has to interpret two different validation rules.
+func loadArtifactRetention(c *Config) error {
+	days, err := artifactRetentionDays()
+	if err != nil {
+		return err
+	}
+	c.ArtifactRetentionDays = days
+	return nil
+}
+
+// ArtifactStorage returns the artifact storage root and retention window for
+// maintenance commands (cmd/artifact-gc). It validates the same variables as
+// Load without requiring the server's unrelated secrets (JWT, Redis, ...), so
+// the GC command runs with exactly AEGIS_DATABASE_URL, AEGIS_ARTIFACT_DIR and
+// AEGIS_ARTIFACT_RETENTION_DAYS. The root must already exist and be a
+// directory: a GC pass with the storage mount missing must not treat every
+// stored file as already gone and delete the rows that point at it.
+func ArtifactStorage() (root string, retentionDays int, err error) {
+	raw := strings.TrimSpace(os.Getenv("AEGIS_ARTIFACT_DIR"))
+	if raw == "" {
+		return "", 0, errors.New("AEGIS_ARTIFACT_DIR is required for artifact maintenance")
+	}
+	if len(raw) > 4096 || !utf8.ValidString(raw) || strings.IndexFunc(raw, unicode.IsControl) >= 0 {
+		return "", 0, errors.New("AEGIS_ARTIFACT_DIR must be a directory path of at most 4096 UTF-8 bytes without control characters")
+	}
+	info, statErr := os.Stat(raw)
+	if statErr != nil || !info.IsDir() {
+		return "", 0, errors.New("AEGIS_ARTIFACT_DIR must name an existing directory")
+	}
+	days, err := artifactRetentionDays()
+	if err != nil {
+		return "", 0, err
+	}
+	return raw, days, nil
+}
+
+// DefaultArtifactDownloadTTL is the documented default lifetime of a signed
+// artifact download URL (AEGIS_ARTIFACT_DOWNLOAD_TTL).
+const DefaultArtifactDownloadTTL = 15 * time.Minute
+
+// loadArtifactDownloads parses the optional signed artifact-distribution
+// settings. The secret is the master switch: unset (the default) keeps the
+// public endpoint closed and deployment payloads URL-free, so an upgrade
+// without the variables changes no behavior. The origin and TTL are still
+// syntax-checked when present (a typo should not surface only on the day the
+// secret is enabled), but they are inert without the secret; only the secret
+// requires the origin, and no error ever echoes the secret or the configured
+// origin.
+func loadArtifactDownloads(c *Config) error {
+	secret := os.Getenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET")
+	rawBaseURL := strings.TrimSpace(os.Getenv("AEGIS_PUBLIC_BASE_URL"))
+	var err error
+	c.ArtifactDownloadTTL = DefaultArtifactDownloadTTL
+	if ttl := os.Getenv("AEGIS_ARTIFACT_DOWNLOAD_TTL"); ttl != "" {
+		c.ArtifactDownloadTTL, err = duration("AEGIS_ARTIFACT_DOWNLOAD_TTL", ttl)
+		if err != nil {
+			return err
+		}
+	}
+	if c.ArtifactDownloadTTL < time.Minute || c.ArtifactDownloadTTL > time.Hour {
+		return errors.New("AEGIS_ARTIFACT_DOWNLOAD_TTL must be between 1m and 60m")
+	}
+	if rawBaseURL != "" {
+		if len(rawBaseURL) > 2048 || !utf8.ValidString(rawBaseURL) || strings.IndexFunc(rawBaseURL, unicode.IsControl) >= 0 || strings.ContainsAny(rawBaseURL, " \t") {
+			return errors.New("AEGIS_PUBLIC_BASE_URL must be a single-line absolute URL of at most 2048 bytes")
+		}
+		parsed, parseErr := url.Parse(rawBaseURL)
+		if parseErr != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+			parsed.User != nil || parsed.Fragment != "" || parsed.RawQuery != "" {
+			return errors.New("AEGIS_PUBLIC_BASE_URL must be an absolute http(s) URL without userinfo, query or fragment")
+		}
+		// Normalize only the trailing slash so joining the fixed download path never
+		// produces a double slash regardless of how the operator spelled the origin.
+		c.PublicBaseURL = strings.TrimRight(rawBaseURL, "/")
+	}
+	if secret == "" {
+		return nil
+	}
+	if len(secret) < 16 || len(secret) > 256 {
+		return errors.New("AEGIS_ARTIFACT_DOWNLOAD_SECRET must contain 16-256 bytes")
+	}
+	if c.PublicBaseURL == "" {
+		return errors.New("AEGIS_PUBLIC_BASE_URL is required when AEGIS_ARTIFACT_DOWNLOAD_SECRET is set")
+	}
+	c.ArtifactDownloadSecret = []byte(secret)
 	return nil
 }
 

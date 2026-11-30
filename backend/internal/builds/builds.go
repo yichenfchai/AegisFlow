@@ -161,6 +161,13 @@ type Service struct {
 	artifactRoot     string
 	artifactMaxBytes int64
 	artifactMaxFiles int
+	// Signed artifact distribution (batch "产物分发"). The secret is the master
+	// switch: without it no URL is generated, deployment payloads stay
+	// URL-free and the public download endpoint answers 503, so the existing
+	// authenticated download is completely unchanged.
+	artifactDownloadSecret []byte
+	artifactPublicBaseURL  string
+	artifactDownloadTTL    time.Duration
 	// Build-cache storage (batch 2). buildCacheRoot empty disables restore and
 	// save entirely; the per-entry limits always have the documented defaults.
 	// cacheLockTimeout/cacheLockRetry are zero in production (the documented

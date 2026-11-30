@@ -36,7 +36,7 @@ func unsetEnv(t *testing.T, key string) {
 
 func setup(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
+	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT"} {
 		t.Setenv(key, "")
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
@@ -1302,6 +1302,153 @@ func TestOutboundTLSInsecureAndMinVersion(t *testing.T) {
 		}
 		if c.TLS.InsecureSkipVerify != (value == "true") {
 			t.Fatalf("boolean %q parsed as %v", value, c.TLS.InsecureSkipVerify)
+		}
+	}
+}
+
+func TestArtifactRetentionConfig(t *testing.T) {
+	// Default: 0 keeps every artifact forever; the GC command refuses to run.
+	setup(t)
+	if c, err := Load(); err != nil || c.ArtifactRetentionDays != 0 {
+		t.Fatalf("default artifact retention = %d, err=%v", c.ArtifactRetentionDays, err)
+	}
+	for _, value := range []string{"1", "30", "3650"} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", value)
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("retention %q rejected: %v", value, err)
+		}
+		if got := c.ArtifactRetentionDays; got == 0 {
+			t.Fatalf("retention %q parsed as %d", value, got)
+		}
+	}
+	for _, value := range []string{"-1", "3651", "ten", "1.5", " 30"} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", value)
+		if _, err := Load(); err == nil {
+			t.Fatalf("retention %q accepted", value)
+		}
+	}
+	// ArtifactStorage is the maintenance-command view: it validates the same
+	// variables without the server's unrelated secrets and requires the root to
+	// exist (a missing storage mount must not be mistaken for deleted files).
+	root := t.TempDir()
+	t.Setenv("AEGIS_ARTIFACT_DIR", root)
+	t.Setenv("AEGIS_ARTIFACT_RETENTION_DAYS", "7")
+	gotRoot, gotDays, err := ArtifactStorage()
+	if err != nil || gotRoot != root || gotDays != 7 {
+		t.Fatalf("ArtifactStorage = %q, %d, %v", gotRoot, gotDays, err)
+	}
+	t.Setenv("AEGIS_ARTIFACT_DIR", "")
+	if _, _, err = ArtifactStorage(); err == nil {
+		t.Fatal("missing artifact dir accepted by ArtifactStorage")
+	}
+	missing := filepath.Join(t.TempDir(), "not-there")
+	t.Setenv("AEGIS_ARTIFACT_DIR", missing)
+	if _, _, err = ArtifactStorage(); err == nil {
+		t.Fatal("missing artifact directory accepted by ArtifactStorage")
+	}
+	file := filepath.Join(t.TempDir(), "a-file")
+	if err = os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AEGIS_ARTIFACT_DIR", file)
+	if _, _, err = ArtifactStorage(); err == nil {
+		t.Fatal("artifact dir naming a file accepted by ArtifactStorage")
+	}
+}
+
+func TestArtifactDownloadConfig(t *testing.T) {
+	// Default: the feature is off and every related variable is unused.
+	setup(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ArtifactDownloadSecret) != 0 || c.PublicBaseURL != "" || c.ArtifactDownloadTTL != DefaultArtifactDownloadTTL {
+		t.Fatalf("default distribution config = %+v", c)
+	}
+	// A complete configuration is accepted and normalizes only the trailing slash.
+	setup(t)
+	t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET", strings.Repeat("d", 32))
+	t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://aegis.example.com/")
+	t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_TTL", "20m")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(c.ArtifactDownloadSecret) != strings.Repeat("d", 32) || c.PublicBaseURL != "https://aegis.example.com" || c.ArtifactDownloadTTL != 20*time.Minute {
+		t.Fatalf("distribution config = %+v", c)
+	}
+	// A public origin or TTL without the secret is inert but accepted (the secret
+	// is the master switch; compose/env files often carry the TTL by default).
+	// Syntax is still validated so a typo cannot hide until enablement.
+	setup(t)
+	t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://aegis.example.com")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ArtifactDownloadSecret) != 0 || c.PublicBaseURL != "https://aegis.example.com" || c.ArtifactDownloadTTL != DefaultArtifactDownloadTTL {
+		t.Fatalf("origin without secret config = %+v", c)
+	}
+	setup(t)
+	t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_TTL", "20m")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ArtifactDownloadSecret) != 0 || c.ArtifactDownloadTTL != 20*time.Minute {
+		t.Fatalf("TTL without secret config = %+v", c)
+	}
+	setup(t)
+	t.Setenv("AEGIS_PUBLIC_BASE_URL", "ftp://aegis.example.com")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid origin accepted without secret")
+	}
+	setup(t)
+	t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_TTL", "61m")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid TTL accepted without secret")
+	}
+	// The secret without the required origin fails closed.
+	setup(t)
+	t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET", strings.Repeat("s", 32))
+	if _, err := Load(); err == nil {
+		t.Fatal("secret without public base URL accepted")
+	}
+	// The secret must be 16-256 bytes and is never echoed in the error.
+	for _, secret := range []string{strings.Repeat("s", 15), strings.Repeat("s", 257)} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET", secret)
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://aegis.example.com")
+		_, err := Load()
+		if err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("secret length %d: err=%v", len(secret), err)
+		}
+	}
+	// The origin must be an absolute http(s) URL without userinfo/query/fragment.
+	for _, origin := range []string{
+		"ftp://aegis.example.com", "aegis.example.com", "https://user:pass@aegis.example.com",
+		"https://aegis.example.com/?token=1", "https://aegis.example.com/#frag",
+		"//aegis.example.com", "http://", "https://aegis.example.com/with space",
+	} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET", strings.Repeat("s", 32))
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", origin)
+		if _, err := Load(); err == nil {
+			t.Fatalf("origin %q accepted", origin)
+		}
+	}
+	// TTL range: 1m-60m.
+	for _, value := range []string{"59s", "61m", "0s", "ten"} {
+		setup(t)
+		t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_SECRET", strings.Repeat("s", 32))
+		t.Setenv("AEGIS_PUBLIC_BASE_URL", "https://aegis.example.com")
+		t.Setenv("AEGIS_ARTIFACT_DOWNLOAD_TTL", value)
+		if _, err := Load(); err == nil {
+			t.Fatalf("TTL %q accepted", value)
 		}
 	}
 }
