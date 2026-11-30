@@ -102,6 +102,244 @@ func overlongOutputCommand(t *testing.T) string {
 		"i=0; while [ $i -lt 700 ]; do echo " + flood + "; i=$((i+1)); done; echo after-long-line"
 }
 
+// startWorkerTracked is startWorker plus a done channel: shutdown tests need to
+// observe that every execution goroutine has exited, not just that the loop
+// stopped claiming.
+func startWorkerTracked(t *testing.T, s *Service) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.run(ctx)
+	}()
+	t.Cleanup(cancel)
+	return cancel, done
+}
+
+// waitForStageRunning waits until the worker has actually started the build's
+// first command. The build row turns running at claim time, before execute has
+// read the snapshot, so tests that must interrupt/cancel an executing build have
+// to wait one step further than waitForStatus.
+func waitForStageRunning(t *testing.T, s *Service, buildID string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	var status string
+	for {
+		err := s.db.QueryRow(`SELECT status FROM build_stages WHERE build_id=$1 ORDER BY position LIMIT 1`, buildID).Scan(&status)
+		if err == nil && status == StageRunning {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("build %s never reached a running stage (status=%q err=%v)", buildID, status, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestWorkerRunsBuildsConcurrently proves AEGIS_BUILD_WORKERS>1 actually
+// executes queued builds at the same time: three ~1s builds must finish well
+// inside the serial ~3s, each build succeeds, and each build log holds exactly
+// its own output (no writer or state interleaving between concurrent builds).
+func TestWorkerRunsBuildsConcurrently(t *testing.T) {
+	s, registry := testService(t)
+	s.WithWorkers(3)
+	startWorker(t, s)
+
+	labels := []string{"parallel-alpha", "parallel-bravo", "parallel-charlie"}
+	builds := make([]*Build, len(labels))
+	start := time.Now()
+	for index, label := range labels {
+		project := createProject(t, registry, label, labeledSleepCommand(label, 1))
+		build, err := s.Trigger(context.Background(), testActor, project.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds[index] = build
+	}
+	for _, build := range builds {
+		waitForStatus(t, s, build.ID, StatusSucceeded)
+	}
+	if elapsed := time.Since(start); elapsed >= 2500*time.Millisecond {
+		t.Fatalf("three 1s builds took %s; AEGIS_BUILD_WORKERS=3 did not run them concurrently (serial is about 3s)", elapsed)
+	}
+	for index, build := range builds {
+		text := waitForLog(t, s, build.ID, "build succeeded")
+		if !strings.Contains(text, labels[index]) {
+			t.Fatalf("build log lost its own output %q: %s", labels[index], text)
+		}
+		for otherIndex, other := range labels {
+			if otherIndex != index && strings.Contains(text, other) {
+				t.Fatalf("build log for %q contains another build's output %q: %s", labels[index], other, text)
+			}
+		}
+	}
+}
+
+// TestCancelOneOfConcurrentBuilds is the isolation regression for the cancel
+// path: cancelling one of three concurrently running builds must stop only that
+// build (cancelled, its own log) while the other two run to success.
+func TestCancelOneOfConcurrentBuilds(t *testing.T) {
+	s, registry := testService(t)
+	s.WithWorkers(3)
+	startWorker(t, s)
+
+	labels := []string{"cancel-alpha", "cancel-bravo", "cancel-charlie"}
+	builds := make([]*Build, len(labels))
+	for index, label := range labels {
+		project := createProject(t, registry, label, labeledSleepCommand(label, 3))
+		build, err := s.Trigger(context.Background(), testActor, project.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds[index] = build
+	}
+	// All three must be executing before one is cancelled: otherwise the test
+	// could pass on a serial worker that simply cancelled a queued build.
+	for _, build := range builds {
+		waitForStatus(t, s, build.ID, StatusRunning)
+		waitForStageRunning(t, s, build.ID)
+	}
+	cancelled, err := s.Cancel(context.Background(), testActor, builds[1].ID)
+	if err != nil || cancelled.Status != StatusCancelled {
+		t.Fatalf("cancel = %+v err=%v", cancelled, err)
+	}
+	waitForStatus(t, s, builds[1].ID, StatusCancelled)
+	waitForStatus(t, s, builds[0].ID, StatusSucceeded)
+	waitForStatus(t, s, builds[2].ID, StatusSucceeded)
+
+	cancelledText := waitForLog(t, s, builds[1].ID, "build cancelled")
+	if strings.Contains(cancelledText, "build succeeded") {
+		t.Fatalf("cancelled build logged success: %s", cancelledText)
+	}
+	for index, build := range builds {
+		if index == 1 {
+			continue
+		}
+		text := waitForLog(t, s, build.ID, "build succeeded")
+		if !strings.Contains(text, labels[index]) {
+			t.Fatalf("surviving build lost its own output %q: %s", labels[index], text)
+		}
+		if strings.Contains(text, labels[1]) {
+			t.Fatalf("cancelling one build leaked its output into another build: %s", text)
+		}
+	}
+}
+
+// TestWorkerStaysAliveUntilCancelled is the regression for a graceful-wait
+// timeout that used to fire on a healthy, idle worker: run must wait for the
+// context (no matter how long the lease lasts) and only bound the drain after
+// the cancellation.
+func TestWorkerStaysAliveUntilCancelled(t *testing.T) {
+	s, _ := testService(t)
+	// A short grace makes the regression observable: before the fix the
+	// timeout fired on a healthy idle worker, so run returned after exactly
+	// this long instead of waiting for the context.
+	s.shutdownGrace = 100 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.run(ctx)
+	}()
+	select {
+	case <-done:
+		t.Fatal("worker returned while its context was still active")
+	case <-time.After(600 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not return after cancellation")
+	}
+}
+
+// TestWorkerShutdownSettlesConcurrentBuilds proves the graceful-stop contract
+// with several executions in flight: cancelling the worker context makes every
+// execution goroutine exit, each running build is finalized as interrupted once
+// (stage cancelled, no success line), and a later RecoverInterrupted finds
+// nothing left to recover (no duplicate finalize).
+func TestWorkerShutdownSettlesConcurrentBuilds(t *testing.T) {
+	s, registry := testService(t)
+	s.WithWorkers(3)
+	stop, done := startWorkerTracked(t, s)
+
+	labels := []string{"shutdown-alpha", "shutdown-bravo", "shutdown-charlie"}
+	builds := make([]*Build, len(labels))
+	for index, label := range labels {
+		project := createProject(t, registry, label, labeledSleepCommand(label, 30))
+		build, err := s.Trigger(context.Background(), testActor, project.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		builds[index] = build
+	}
+	for _, build := range builds {
+		waitForStatus(t, s, build.ID, StatusRunning)
+		waitForStageRunning(t, s, build.ID)
+	}
+
+	stop()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("worker goroutines did not exit after the worker context was cancelled")
+	}
+
+	for _, build := range builds {
+		got, err := s.Get(context.Background(), testActor, build.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != StatusInterrupted {
+			t.Fatalf("build after shutdown = %s, want %s", got.Status, StatusInterrupted)
+		}
+		if got.FinishedAt < got.StartedAt || got.StartedAt == 0 {
+			t.Fatalf("build timestamps after shutdown = started %d finished %d", got.StartedAt, got.FinishedAt)
+		}
+		var shutdownLines, successLines int
+		if err := s.db.QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FILTER (WHERE message='interrupted by server shutdown'),
+			        COUNT(*) FILTER (WHERE message='build succeeded')
+			   FROM build_log_events WHERE build_id=$1`, build.ID).Scan(&shutdownLines, &successLines); err != nil {
+			t.Fatal(err)
+		}
+		if shutdownLines != 1 || successLines != 0 {
+			t.Fatalf("shutdown log lines = %d, success lines = %d, want 1/0", shutdownLines, successLines)
+		}
+		var stageStatus string
+		if err := s.db.QueryRowContext(context.Background(),
+			`SELECT status FROM build_stages WHERE build_id=$1 AND position=0`, build.ID).Scan(&stageStatus); err != nil {
+			t.Fatal(err)
+		}
+		if stageStatus != StageCancelled {
+			t.Fatalf("stage after shutdown = %q, want %q", stageStatus, StageCancelled)
+		}
+	}
+	// A later recovery finds nothing: every running row was already settled by
+	// the shutdown path, so a second holder must not finalize it again.
+	recovered, err := s.RecoverInterrupted(context.Background())
+	if err != nil || recovered != 0 {
+		t.Fatalf("RecoverInterrupted after shutdown = %d, %v; want 0", recovered, err)
+	}
+	// Give any stray watchdog a chance to write a second terminal line; none of
+	// the builds may change status or log again.
+	time.Sleep(300 * time.Millisecond)
+	for _, build := range builds {
+		var shutdownLines int
+		if err := s.db.QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM build_log_events WHERE build_id=$1 AND message='interrupted by server shutdown'`,
+			build.ID).Scan(&shutdownLines); err != nil {
+			t.Fatal(err)
+		}
+		if shutdownLines != 1 {
+			t.Fatalf("build %s shut down %d times, want exactly 1", build.ID, shutdownLines)
+		}
+	}
+}
+
 // TestBuildKeepsReadingAfterOverlongLine is the end-to-end regression: before
 // the fix the build timed out with the later output lost.
 func TestBuildKeepsReadingAfterOverlongLine(t *testing.T) {

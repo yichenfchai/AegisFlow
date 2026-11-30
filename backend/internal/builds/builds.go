@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
@@ -116,6 +117,10 @@ const (
 	maxLogEvents = 5000
 	// Upper bound of a single logs response.
 	maxLogPageSize = 1000
+	// maxBuildWorkers caps concurrent build executions per replica. The
+	// configuration layer validates the same range so a typo fails startup
+	// instead of being clamped silently.
+	maxBuildWorkers = 16
 )
 
 type Service struct {
@@ -123,9 +128,24 @@ type Service struct {
 	projects   *projects.Service
 	timeout    time.Duration
 	maxEvents  int
-	notify     chan struct{}
 	leaseRetry time.Duration
 	sandbox    Sandbox
+	// workers is how many build executions this replica runs concurrently while
+	// it holds the deployment-wide worker lease (AEGIS_BUILD_WORKERS, default
+	// 1). The lease still allows only one replica to execute builds at a time:
+	// this is per-replica concurrency, not a second worker. workerMu guards it
+	// together with the per-worker wake channels below.
+	workers  int
+	workerMu sync.Mutex
+	// wakes holds one buffered wake channel per execution goroutine. A trigger
+	// nudges every worker at once so N queued builds can start immediately;
+	// each worker drains its channel before it sleeps again, so a wake that
+	// arrives while the worker is busy is not lost.
+	wakes []chan struct{}
+	// shutdownGrace bounds how long run waits for its executions after their
+	// context is cancelled; zero uses defaultWorkerShutdownGrace. Tests shrink
+	// it; production never changes it.
+	shutdownGrace time.Duration
 	// Source policy and workspace cap; zero values mean "no clone, no cap",
 	// which keeps the test helpers on the pre-④c path.
 	cloneEnabled   bool
@@ -196,8 +216,61 @@ func (s *Service) WithTimeout(timeout time.Duration) *Service {
 	return s
 }
 
+// WithWorkers sets how many builds this replica executes concurrently while it
+// holds the deployment-wide worker lease (AEGIS_BUILD_WORKERS, default 1). The
+// lease keeps the "one replica executes builds at a time" rule; the value only
+// adds concurrency inside the lease holder. A non-positive value keeps the
+// current setting (the serial default) and a value above maxBuildWorkers is
+// clamped there; the configuration layer already rejects both so this setter
+// only protects other callers. It must be called before the worker starts.
+func (s *Service) WithWorkers(workers int) *Service {
+	if workers < 1 {
+		return s
+	}
+	if workers > maxBuildWorkers {
+		workers = maxBuildWorkers
+	}
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	s.workers = workers
+	s.wakes = newWakeChannels(workers)
+	return s
+}
+
+// workerState snapshots the configured concurrency and its wake channels for
+// one worker run. The channels are rebuilt if a caller changed the setting
+// between runs; WithWorkers is documented as pre-start configuration, so no
+// channel is closed and no wake is lost in a way the initial drain cannot fix.
+func (s *Service) workerState() (int, []chan struct{}) {
+	s.workerMu.Lock()
+	defer s.workerMu.Unlock()
+	if s.workers < 1 {
+		s.workers = 1
+	}
+	if len(s.wakes) != s.workers {
+		s.wakes = newWakeChannels(s.workers)
+	}
+	return s.workers, s.wakes
+}
+
+// workerCount reports the configured per-replica build concurrency. It is safe
+// to call while the worker runs and is used for the lease log line.
+func (s *Service) workerCount() int {
+	workers, _ := s.workerState()
+	return workers
+}
+
+// newWakeChannels creates one buffered wake channel per execution goroutine.
+func newWakeChannels(workers int) []chan struct{} {
+	wakes := make([]chan struct{}, workers)
+	for index := range wakes {
+		wakes[index] = make(chan struct{}, 1)
+	}
+	return wakes
+}
+
 func newWithLimits(db *sql.DB, projectRegistry *projects.Service, timeout time.Duration, maxEvents int) *Service {
-	return &Service{db: db, projects: projectRegistry, timeout: timeout, maxEvents: maxEvents, notify: make(chan struct{}, 1), leaseRetry: defaultLeaseRetry}
+	return &Service{db: db, projects: projectRegistry, timeout: timeout, maxEvents: maxEvents, workers: 1, wakes: newWakeChannels(1), shutdownGrace: defaultWorkerShutdownGrace, leaseRetry: defaultLeaseRetry}
 }
 
 const buildColumns = `id,tenant_id,project_id,build_number,status,branch,command,repo_url,triggered_by,created_at,started_at,finished_at`
@@ -438,11 +511,18 @@ func (s *Service) enqueue(ctx context.Context, actor auth.Actor, projectID, bran
 	return build, nil
 }
 
-// wake nudges the worker loop without blocking the request path.
+// wake nudges every build worker without blocking the request path. Each
+// worker has its own buffered channel so one trigger can start as many queued
+// builds as there are workers; an already-pending wake is coalesced.
 func (s *Service) wake() {
-	select {
-	case s.notify <- struct{}{}:
-	default:
+	s.workerMu.Lock()
+	wakes := s.wakes
+	s.workerMu.Unlock()
+	for _, wake := range wakes {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 }
 

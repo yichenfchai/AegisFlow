@@ -45,6 +45,39 @@ func sleepCommand(seconds int) string {
 	return fmt.Sprintf("sleep %d", seconds)
 }
 
+// labeledSleepCommand prints the caller's label and then stays busy for the
+// given seconds. Parallel-worker tests give every concurrently executing build
+// its own label so a log line written by another build is observable.
+func labeledSleepCommand(label string, seconds int) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("echo %s & ping -n %d 127.0.0.1 >nul", label, seconds+1)
+	}
+	return fmt.Sprintf("echo %s; sleep %d", label, seconds)
+}
+
+// TestWithWorkersConfiguresConcurrency pins the setter contract used by
+// cmd/server: the serial default stays, a non-positive value does not erase it,
+// and the per-replica cap is enforced for callers that bypass configuration.
+func TestWithWorkersConfiguresConcurrency(t *testing.T) {
+	s := newWithLimits(nil, nil, time.Minute, maxLogEvents)
+	if workers, wakes := s.workerState(); workers != 1 || len(wakes) != 1 {
+		t.Fatalf("default workers = %d (wakes %d), want 1", workers, len(wakes))
+	}
+	s.WithWorkers(0)
+	s.WithWorkers(-3)
+	if workers, _ := s.workerState(); workers != 1 {
+		t.Fatalf("non-positive WithWorkers changed the default to %d", workers)
+	}
+	s.WithWorkers(3)
+	if workers, wakes := s.workerState(); workers != 3 || len(wakes) != 3 {
+		t.Fatalf("configured workers = %d (wakes %d), want 3", workers, len(wakes))
+	}
+	s.WithWorkers(1000)
+	if workers, _ := s.workerState(); workers != maxBuildWorkers {
+		t.Fatalf("oversized WithWorkers = %d, want cap %d", workers, maxBuildWorkers)
+	}
+}
+
 // floodCommand prints numbered lines. A fast, chatty process is the case where
 // reaping it before draining its pipes used to lose buffered output.
 func floodCommand(lines int) string {

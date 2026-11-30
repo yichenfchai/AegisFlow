@@ -92,6 +92,10 @@ func run(logger *slog.Logger) error {
 	} else {
 		logger.Info("build artifact storage disabled (AEGIS_ARTIFACT_DIR is unset)")
 	}
+	// Build concurrency is per replica and takes effect only while this replica
+	// holds the worker lease; every replica logs the configured value so a
+	// misconfiguration is visible even on stand-by instances.
+	logger.Info("build workers configured", "workers", cfg.BuildWorkers)
 	db, err := sql.Open("pgx", cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("invalid PostgreSQL connection configuration")
@@ -241,6 +245,7 @@ func run(logger *slog.Logger) error {
 		Pids:   cfg.BuildPids,
 		User:   cfg.BuildUser,
 	}).WithSource(cfg.BuildClone, cfg.BuildAllowLocalRepo).WithDiskLimit(cfg.BuildDisk).WithTimeout(cfg.BuildTimeout).
+		WithWorkers(cfg.BuildWorkers).
 		WithRepoCredentials(buildRepoCredentials{service: repoCredentials}).
 		// An unset AEGIS_ARTIFACT_DIR keeps collection and download disabled;
 		// the limits always carry their documented defaults.
@@ -346,7 +351,25 @@ func run(logger *slog.Logger) error {
 	// builds and executes queued ones; the others stand by and take over when
 	// the holder stops (see builds.RunWorker). The deployment worker uses a
 	// separate lease key so both pipelines run on every replica independently.
-	go pipeline.RunWorker(workerCtx, logger)
+	buildWorkerDone := make(chan struct{})
+	go func() {
+		defer close(buildWorkerDone)
+		pipeline.RunWorker(workerCtx, logger)
+	}()
+	// A graceful stop must not exit the process before the build execution
+	// goroutines have finalized their in-flight builds: a truncated finalize
+	// would leave rows running until the next lease holder recovers them as
+	// interrupted. RunWorker returns only after the executions stopped claiming
+	// and settled (or its own grace elapsed), so wait for it with a bounded
+	// budget independent of whether the stop came from a signal or an error.
+	defer func() {
+		stopWorker()
+		select {
+		case <-buildWorkerDone:
+		case <-time.After(10 * time.Second):
+			logger.Warn("build worker did not stop within the shutdown deadline")
+		}
+	}()
 	go deploymentsService.RunWorker(workerCtx, logger)
 	// The notifier is independent of the deployment lease: every replica may
 	// claim distinct outbox rows, and a slow webhook must not delay executions.

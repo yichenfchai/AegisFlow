@@ -37,9 +37,11 @@ const leaseProbeTimeout = 3 * time.Second
 // lives on one dedicated connection, so it disappears with the process or the
 // connection and a standby replica can take over; no lease table or heartbeat
 // is needed. The holder periodically verifies that connection (Alive) and
-// returns to stand-by when it fails. It does not make execution idempotent: a
-// build that survives a connection loss is killed by the holder's status
-// watchdog once the row is recovered by the next holder.
+// returns to stand-by when it fails. The lock is per replica, not per build:
+// the holder may execute several builds in parallel (AEGIS_BUILD_WORKERS), but
+// the deployment still has exactly one executing replica at a time. It does not
+// make execution idempotent: a build that survives a connection loss is killed
+// by the holder's status watchdog once the row is recovered by the next holder.
 type WorkerLease struct {
 	conn *sql.Conn
 	once sync.Once
@@ -120,7 +122,7 @@ func (s *Service) RunWorker(ctx context.Context, logger *slog.Logger) {
 			}
 		case held:
 			standbyLogged = false
-			logger.Info("build worker lease acquired")
+			logger.Info("build worker lease acquired", "workers", s.workerCount())
 			s.runAsLeaseHolder(ctx, lease, logger)
 		default:
 			if !standbyLogged {
@@ -138,6 +140,10 @@ func (s *Service) RunWorker(ctx context.Context, logger *slog.Logger) {
 
 // runAsLeaseHolder recovers interrupted builds and then runs the worker until
 // ctx is cancelled or the lease connection dies, always returning the lease.
+// s.run shares its context with every execution goroutine, so a lost lease
+// cancels all of them at once: no worker claims a build after the probe fails
+// and a running build is interrupted and finalized before the lease is
+// released.
 func (s *Service) runAsLeaseHolder(ctx context.Context, lease *WorkerLease, logger *slog.Logger) {
 	defer lease.Release()
 	recovered, err := s.RecoverInterrupted(ctx)

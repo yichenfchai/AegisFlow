@@ -69,6 +69,14 @@ x-api: &api
     AEGIS_BUILD_MEMORY: ${AEGIS_BUILD_MEMORY:-2g}
     AEGIS_BUILD_PIDS: ${AEGIS_BUILD_PIDS:-512}
     AEGIS_BUILD_TIMEOUT: ${AEGIS_BUILD_TIMEOUT:-10m}
+    # Builds executed concurrently inside the lease-holding replica (1-16,
+    # default 1 keeps the previous serial behavior). The lease still allows only
+    # one executing replica at a time. Size it for the host CPU/memory and the
+    # per-build disk workspace, and keep it well below AEGIS_DB_MAX_OPEN because
+    # running builds poll status and flush logs through the same pool; see
+    # deploy/README.md "构建容量与并发调优". Each replica accepts this value;
+    # only the lease holder executes builds.
+    AEGIS_BUILD_WORKERS: ${AEGIS_BUILD_WORKERS:-1}
     AEGIS_BUILD_DISK: ${AEGIS_BUILD_DISK:-2g}
     AEGIS_BUILD_CLONE: ${AEGIS_BUILD_CLONE:-false}
     # Local-path clone is a development escape hatch; never enable it in
