@@ -4,7 +4,7 @@ import type { LogLine } from '@/api/types'
 
 export type { LogLine }
 
-/** 日志流查看器：虚拟行渲染、自动滚屏开关、行锚点 */
+/** 日志流查看器：全量渲染（服务端上限 5000 条）、自动滚屏开关、行锚点 */
 export function LogViewer({
   lines,
   running,
