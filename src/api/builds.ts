@@ -36,6 +36,26 @@ export interface Build {
   finishedAt: number
   /** 阶段快照，按 position 排序；仅详情/触发/重试响应包含，列表页省略 */
   stages?: BuildStage[]
+  /** 已生成的 AI 诊断；未请求过时缺省 */
+  aiDiagnosis?: BuildDiagnosis
+}
+
+/** AI 诊断引用的日志行：seq 一定对应本构建的真实日志事件。 */
+export interface BuildDiagnosisAnchor {
+  seq: number
+  reason: string
+}
+
+/** 构建失败的 AI 诊断。只是建议，不改变构建状态。 */
+export interface BuildDiagnosis {
+  summary: string
+  likelyCause: string
+  confidence: 'low' | 'medium' | 'high'
+  suggestions: string[]
+  anchors: BuildDiagnosisAnchor[]
+  model?: string
+  promptVersion?: string
+  createdAt?: number
 }
 
 export interface LogEvent {
@@ -111,6 +131,15 @@ export const buildsAPI = {
   /** 构建产物列表（成功构建可见；不可见项目/租户 404）。 */
   artifacts: (id: string) =>
     apiRequest<{ items: BuildArtifact[] }>(`/builds/${encodeURIComponent(id)}/artifacts`),
+  /** 读取已缓存的 AI 诊断；未生成过时为 404。 */
+  diagnosis: (id: string) =>
+    apiRequest<BuildDiagnosis>(`/builds/${encodeURIComponent(id)}/diagnosis`),
+  /** 生成或刷新 AI 诊断；只能用于失败/取消/中断的构建。 */
+  diagnose: (id: string, refresh = false) =>
+    apiRequest<BuildDiagnosis>(`/builds/${encodeURIComponent(id)}/diagnosis`, {
+      method: 'POST',
+      body: JSON.stringify(refresh ? { refresh: true } : {}),
+    }),
   /**
    * 带 Authorization 的产物下载：fetch 成 Blob 后再由浏览器保存，token 永不进入
    * URL（与审计 CSV 导出同一范式）。失败时仍归一为带中文文案的 ApiError。

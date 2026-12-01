@@ -4,9 +4,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Field, PageHeader, Select } from '@/components/ui/DataTable'
 import { projectsAPI } from '@/api/projects'
 import {
+  AI_MODE_TEXT,
   policiesAPI,
   policyGateHints,
   REQUIRED_SCAN_VERDICT_TEXT,
+  type AIMode,
   type PolicyInput,
   type ProjectPolicy,
   type RequiredScanVerdict,
@@ -18,7 +20,7 @@ import { fmtRel } from '@/api/format'
 
 function policySaveError(cause: unknown): string {
   if (cause instanceof ApiError) {
-    if (cause.status === 400) return '保存失败：策略参数不合法；扫描结论只能是「不要求」或「必须通过」'
+    if (cause.status === 400) return '保存失败：策略参数不合法；扫描结论只能是「不要求」或「必须通过」，AI 模式只能是关闭/建议/门禁'
     if (cause.status === 403) return '保存失败：只有项目维护者或全局管理员可以修改自动化策略'
     if (cause.status === 404) return '保存失败：项目不存在或对你不可见'
   }
@@ -133,13 +135,16 @@ function PolicyForm({
   const [requiredScanVerdict, setRequiredScanVerdict] = useState<RequiredScanVerdict>(
     policy.requiredScanVerdict,
   )
+  const [aiMode, setAIMode] = useState<AIMode>(policy.aiMode)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const nav = useNavigate()
 
   const unchanged =
-    requireReview === policy.requireReview && requiredScanVerdict === policy.requiredScanVerdict
-  const hints = policyGateHints({ requireReview, requiredScanVerdict })
+    requireReview === policy.requireReview &&
+    requiredScanVerdict === policy.requiredScanVerdict &&
+    aiMode === policy.aiMode
+  const hints = policyGateHints({ requireReview, requiredScanVerdict, aiMode })
   const stored = policy.updatedAt > 0
 
   const submit = async (e?: React.FormEvent) => {
@@ -148,7 +153,7 @@ function PolicyForm({
     setError('')
     setBusy(true)
     try {
-      const input: PolicyInput = { requireReview, requiredScanVerdict }
+      const input: PolicyInput = { requireReview, requiredScanVerdict, aiMode }
       const updated = await policiesAPI.update(projectId, input)
       await onSaved(updated)
     } catch (cause) {
@@ -199,6 +204,10 @@ function PolicyForm({
               {REQUIRED_SCAN_VERDICT_TEXT[policy.requiredScanVerdict]}
             </dd>
           </div>
+          <div>
+            <dt className="text-outline">AI 部署评估</dt>
+            <dd className="font-medium">{AI_MODE_TEXT[policy.aiMode]}</dd>
+          </div>
         </dl>
       </div>
       <form onSubmit={submit} className="max-w-[640px] space-y-space-xl" aria-busy={busy}>
@@ -236,6 +245,24 @@ function PolicyForm({
           >
             <option value="none">不要求</option>
             <option value="passed">最新扫描必须通过</option>
+          </Select>
+        </Field>
+        <Field
+          label="AI 部署评估"
+          hint="关闭：不调用模型。仅建议：记录并展示风险评估，不阻断部署。自动门禁：高风险拒绝部署；模型不可用时同样拒绝（fail-closed）。"
+          htmlFor="policy-ai-mode"
+        >
+          <Select
+            id="policy-ai-mode"
+            value={aiMode}
+            onChange={(e) => {
+              setAIMode(e.target.value as AIMode)
+            }}
+            disabled={busy || !canEdit}
+          >
+            <option value="off">关闭</option>
+            <option value="advisory">仅建议</option>
+            <option value="gate">自动门禁</option>
           </Select>
         </Field>
         {hints.length > 0 && (

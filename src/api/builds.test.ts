@@ -66,6 +66,28 @@ describe('buildsAPI build detail', () => {
   })
 })
 
+describe('buildsAPI AI diagnosis', () => {
+  it('reads the cached diagnosis and can force a refresh', async () => {
+    const diagnosis = {
+      summary: '编译失败',
+      likelyCause: '缺少依赖',
+      confidence: 'high' as const,
+      suggestions: ['安装依赖'],
+      anchors: [{ seq: 7, reason: '模块解析错误' }],
+    }
+    apiRequestMock.mockResolvedValueOnce(diagnosis)
+    await expect(buildsAPI.diagnosis('build/1')).resolves.toEqual(diagnosis)
+    expect(apiRequestMock).toHaveBeenCalledWith('/builds/build%2F1/diagnosis')
+
+    apiRequestMock.mockResolvedValueOnce(diagnosis)
+    await buildsAPI.diagnose('build/1', true)
+    expect(apiRequestMock).toHaveBeenLastCalledWith('/builds/build%2F1/diagnosis', {
+      method: 'POST',
+      body: JSON.stringify({ refresh: true }),
+    })
+  })
+})
+
 describe('build stage status labels', () => {
   it('localizes every stage status', () => {
     expect(BUILD_STAGE_STATUS_TEXT).toEqual({

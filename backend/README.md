@@ -103,6 +103,24 @@ go test ./cmd/server -run TestRealProcessLifecycle -count=1
 
 CI 在 Linux 上跑真实 PostgreSQL + Redis 的 `go test -race ./...`，另有 `frontend`、`e2e`、`windows`、`security`（`govulncheck`）与 `infra`（镜像构建、compose 插值、Nginx 语法）任务。测试因缺少数据库而 Skip 不算通过。
 
+## AI 诊断（可选）
+
+配置 `AEGIS_AI_BASE_URL` 与 `AEGIS_AI_MODEL` 后，失败、取消或中断的构建可以生成诊断：
+
+- `POST /api/v1/builds/{id}/diagnosis` 生成或返回缓存，`{"refresh":true}` 强制重新生成；
+- `GET /api/v1/builds/{id}/diagnosis` 只读缓存，未生成时 404；
+- 结果包含摘要、可能原因、置信度、建议和日志锚点；锚点只引用真实日志事件。
+
+provider 只收到构建元数据和已脱敏的日志尾部，不收到构建命令、环境变量或项目凭据。诊断只是建议，不改变构建状态。未配置 provider 时两个路由返回 503，功能完全关闭。`AEGIS_AI_TIMEOUT` 默认 30s，`AEGIS_AI_MAX_INPUT_BYTES` 默认 65536；两者都在启动时校验。
+
+项目的自动化策略另有 `aiMode`：
+
+- `off`（默认）：不调用模型，行为与引入 AI 前一致。
+- `advisory`：创建/回滚部署时生成一次风险评估并存到 `deployments.ai_assessment`，部署详情返回 `aiAssessment`；评估失败只记录警告，不阻断。
+- `gate`：同上，但 `riskLevel=high` 返回 400 `ai_gate_blocked` 并拒绝部署；模型不可用返回 503，fail-closed，不放行。
+
+策略写接口的 `aiMode` 可选（旧客户端省略时为 `off`），取值只能是 `off`/`advisory`/`gate`。
+
 ## 架构
 
 - `cmd/server`：配置、连接池、迁移、HTTP 服务与 worker 生命周期。

@@ -167,6 +167,9 @@ type Config struct {
 	// AEGIS_LDAP_URL is the master switch: the zero value keeps the feature
 	// completely disabled, so an upgrade without the variable changes nothing.
 	LDAP LDAPConfig
+	// AI is the optional OpenAI-compatible provider for build diagnosis and
+	// deployment assessment. The zero value disables it completely.
+	AI AIConfig
 	// TLS is the deployment-wide outbound TLS configuration (phase G3). Every
 	// outbound TLS client built by cmd/server (deployment probe/deploy,
 	// approval/review webhooks, OIDC discovery/JWKS/token and LDAP
@@ -294,6 +297,29 @@ type OIDCConfig struct {
 // is disabled, so a deployment that sets none of the AEGIS_OIDC_* variables
 // keeps exactly the previous password-only surface.
 func (c OIDCConfig) Enabled() bool { return c.Issuer != "" }
+
+// AIConfig is the optional OpenAI-compatible provider used for build diagnosis
+// and deployment risk assessment. BaseURL is the master switch: an empty value
+// disables the feature completely, and every other AEGIS_AI_* variable then
+// fails startup instead of being silently ignored.
+type AIConfig struct {
+	// BaseURL is the provider root (for example https://api.example.com/v1 or
+	// http://127.0.0.1:11434/v1 for a local server). Plain http is accepted
+	// only for a loopback host.
+	BaseURL string
+	// APIKey is optional: local servers usually need none, cloud gateways
+	// usually do.
+	APIKey string
+	// Model is the exact model id sent in every request.
+	Model string
+	// Timeout bounds one completion (default 30s, 5s-2m).
+	Timeout time.Duration
+	// MaxInputBytes bounds the serialized prompt (default 64 KiB).
+	MaxInputBytes int
+}
+
+// Enabled reports whether the AI provider is configured.
+func (c AIConfig) Enabled() bool { return c.BaseURL != "" }
 
 // LDAPConfig is the optional LDAP directory authentication configuration
 // (phase G). URL is the master switch: an empty URL disables the feature
@@ -868,6 +894,11 @@ func Load() (Config, error) {
 	// the already validated AEGIS_PUBLIC_BASE_URL. The IdP metadata and the SP
 	// certificate pair are loaded by cmd/server before the listener opens.
 	if err = loadSAML(&c); err != nil {
+		return c, err
+	}
+	// The AI provider is opt-in through AEGIS_AI_BASE_URL. It has no default
+	// endpoint: enabling model calls must be an explicit deployment decision.
+	if err = loadAI(&c); err != nil {
 		return c, err
 	}
 	return c, nil

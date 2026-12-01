@@ -358,6 +358,10 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	// build detail; the download streams the stored file for the same audience.
 	buildRoutes.GET("/:id/artifacts", s.listBuildArtifacts)
 	buildRoutes.GET("/:id/artifacts/:artifactId", s.downloadBuildArtifact)
+	// AI build diagnosis (optional). The provider is opt-in; without it the
+	// routes answer 503 and the build pipeline is untouched.
+	buildRoutes.GET("/:id/diagnosis", s.getBuildDiagnosis)
+	buildRoutes.POST("/:id/diagnosis", s.diagnoseBuild)
 	buildRoutes.POST("/:id/cancel", s.requireRole("admin", "member"), s.cancelBuild)
 	buildRoutes.POST("/:id/retry", s.requireRole("admin", "member"), s.retryBuild)
 	// Signed artifact distribution (batch "产物分发"): a public machine endpoint
@@ -1059,6 +1063,11 @@ func (s *Server) buildError(c *gin.Context, err error) {
 		s.fail(c, 403, "forbidden", "only a project maintainer can start or cancel builds of a private project")
 	case errors.Is(err, builds.ErrNotFound):
 		s.fail(c, 404, "not_found", "resource not found")
+	case errors.Is(err, builds.ErrAIDisabled):
+		s.fail(c, 503, "ai_not_configured", "AI provider is not configured")
+	case errors.Is(err, builds.ErrAIUnavailable):
+		s.logger.ErrorContext(c.Request.Context(), "ai diagnosis failed", "requestId", requestID(c), "error", err)
+		s.fail(c, 503, "ai_unavailable", "AI provider is unavailable")
 	default:
 		s.logger.ErrorContext(c.Request.Context(), "build request failed", "requestId", requestID(c), "error", err)
 		s.fail(c, 500, "internal_error", "internal server error")
@@ -1112,6 +1121,45 @@ func (s *Server) getBuild(c *gin.Context) {
 		return
 	}
 	s.respond(c, 200, build)
+}
+
+// diagnoseBuild generates (or returns the cached) AI diagnosis for one
+// terminal build. The request body is {"refresh":true} to force regeneration.
+func (s *Server) diagnoseBuild(c *gin.Context) {
+	if s.builds == nil {
+		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
+		return
+	}
+	var input struct {
+		Refresh bool `json:"refresh"`
+	}
+	if !s.decode(c, &input) {
+		return
+	}
+	diagnosis, err := s.builds.Diagnose(c.Request.Context(), actorFrom(c), c.Param("id"), input.Refresh)
+	if err != nil {
+		if errors.Is(err, builds.ErrValidation) {
+			s.fail(c, 400, "validation_failed", "only failed, cancelled or interrupted builds can be diagnosed")
+			return
+		}
+		s.buildError(c, err)
+		return
+	}
+	s.respond(c, 200, diagnosis)
+}
+
+// getBuildDiagnosis returns the cached diagnosis without calling the provider.
+func (s *Server) getBuildDiagnosis(c *gin.Context) {
+	if s.builds == nil {
+		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
+		return
+	}
+	diagnosis, err := s.builds.GetDiagnosis(c.Request.Context(), actorFrom(c), c.Param("id"))
+	if err != nil {
+		s.buildError(c, err)
+		return
+	}
+	s.respond(c, 200, diagnosis)
 }
 
 func (s *Server) getBuildLogs(c *gin.Context) {
@@ -1546,6 +1594,13 @@ func (s *Server) deploymentError(c *gin.Context, err error) {
 		s.fail(c, 404, "not_found", "resource not found")
 	case errors.Is(err, deployments.ErrForbidden):
 		s.fail(c, 403, "forbidden", "the caller may see this project but not deploy to it")
+	case errors.Is(err, deployments.ErrAIGateBlocked):
+		// The model's reasons are advisory text, not secrets: the gate error
+		// already limits them to three short lines.
+		s.fail(c, 400, "ai_gate_blocked", err.Error())
+	case errors.Is(err, deployments.ErrAIUnavailable):
+		s.logger.ErrorContext(c.Request.Context(), "ai deployment assessment failed", "requestId", requestID(c), "error", err)
+		s.fail(c, 503, "ai_unavailable", "AI risk assessment is unavailable")
 	default:
 		s.logger.ErrorContext(c.Request.Context(), "deployment request failed", "requestId", requestID(c), "error", err)
 		s.fail(c, 500, "internal_error", "internal server error")

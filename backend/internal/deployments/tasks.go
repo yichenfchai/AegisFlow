@@ -3,11 +3,13 @@ package deployments
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"time"
 
+	"github.com/yichenfchai/AegisFlow/backend/internal/ai"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 )
@@ -81,6 +83,9 @@ type Deployment struct {
 	// Artifact is the build-artifact snapshot linked at creation time; nil
 	// serializes as null when the deployment has no associated artifact.
 	Artifact *DeploymentArtifact `json:"artifact"`
+	// AIAssessment is the validated risk assessment stored when the project's
+	// aiMode is advisory or gate. Nil means no assessment was requested.
+	AIAssessment *ai.Assessment `json:"aiAssessment,omitempty"`
 }
 
 // DeployInput creates a deployment. BuildID is optional; when present it must
@@ -108,7 +113,7 @@ type DeploymentEvent struct {
 	CreatedAt    int64  `json:"createdAt"`
 }
 
-const deploymentColumns = `id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,started_at,finished_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256`
+const deploymentColumns = `id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,started_at,finished_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256,ai_assessment`
 
 func scanDeployment(row rowScanner) (Deployment, error) {
 	var d Deployment
@@ -116,10 +121,11 @@ func scanDeployment(row rowScanner) (Deployment, error) {
 	var artifactID sql.NullString
 	var artifactName, artifactPath, artifactSHA256 string
 	var artifactSize int64
+	var assessmentJSON []byte
 	if err := row.Scan(&d.ID, &d.TenantID, &d.ProjectID, &d.TargetID, &d.TargetName, &d.TargetEndpoint, &d.TargetEnvironment,
 		&d.DeploymentNumber, &d.Status, &d.Version, &d.BuildID, &d.RollbackOf, &d.ApprovalID, &reviewID, &d.TriggeredBy,
 		&d.Detail, &d.CreatedAt, &d.StartedAt, &d.FinishedAt,
-		&artifactID, &artifactName, &artifactPath, &artifactSize, &artifactSHA256); err != nil {
+		&artifactID, &artifactName, &artifactPath, &artifactSize, &artifactSHA256, &assessmentJSON); err != nil {
 		return Deployment{}, err
 	}
 	if reviewID.Valid {
@@ -134,6 +140,13 @@ func scanDeployment(row rowScanner) (Deployment, error) {
 			artifact.ID = artifactID.String
 		}
 		d.Artifact = artifact
+	}
+	if len(assessmentJSON) > 0 {
+		var assessment ai.Assessment
+		if err := json.Unmarshal(assessmentJSON, &assessment); err != nil {
+			return Deployment{}, err
+		}
+		d.AIAssessment = &assessment
 	}
 	return d, nil
 }
@@ -357,11 +370,15 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 	// supplied review must already be approved, so a deployment can never be
 	// enqueued (or await approval) without its change review. The project policy
 	// is part of the same check and can only add requirements.
-	policyApplied, err := s.applyDeploymentGates(ctx, tx, projectID, target.Environment, input.ReviewID)
+	policyApplied, aiMode, scanVerdict, err := s.applyDeploymentGates(ctx, tx, projectID, target.Environment, input.ReviewID)
 	if err != nil {
 		return Deployment{}, err
 	}
-	deployment, err := s.enqueueDeployment(ctx, tx, actor, projectID, target, input.Version, buildID, input.ReviewID, "", artifact, policyApplied, ActionDeployCreate)
+	assessment, err := s.assessDeployment(ctx, tx, actor, projectID, target.Environment, input.Version, buildID, input.ReviewID, scanVerdict, aiMode)
+	if err != nil {
+		return Deployment{}, err
+	}
+	deployment, err := s.enqueueDeployment(ctx, tx, actor, projectID, target, input.Version, buildID, input.ReviewID, "", artifact, assessment, policyApplied, ActionDeployCreate)
 	if err != nil {
 		return Deployment{}, err
 	}
@@ -389,7 +406,7 @@ func (s *Service) CreateDeployment(ctx context.Context, actor auth.Actor, projec
 // artifact=<id> when an artifact is linked and policy=<projectId> when the
 // project policy applied.
 func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.Actor, projectID string, target targetSnapshot,
-	version, buildID, reviewID, rollbackOf string, artifact *artifactSnapshot, policyApplied bool, action string) (Deployment, error) {
+	version, buildID, reviewID, rollbackOf string, artifact *artifactSnapshot, assessment *ai.Assessment, policyApplied bool, action string) (Deployment, error) {
 	var count int64
 	var projectStatus, projectTenantID string
 	err := tx.QueryRowContext(ctx, `SELECT deploy_count,status,tenant_id FROM projects WHERE id=$1 AND tenant_id=$2 FOR UPDATE`, projectID, actor.TenantID).Scan(&count, &projectStatus, &projectTenantID)
@@ -434,6 +451,7 @@ func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.
 		TargetEndpoint: target.Endpoint, TargetEnvironment: target.Environment, DeploymentNumber: count + 1,
 		Status: status, Version: version, BuildID: buildID, RollbackOf: rollbackOf, ApprovalID: approvalID,
 		ReviewID: reviewID, TriggeredBy: actor.ID, CreatedAt: now, Artifact: artifact.deploymentArtifact(),
+		AIAssessment: assessment,
 	}
 	// review_id and artifact_id are nullable: an ungated/unsourced row stores
 	// NULL rather than an empty string, which would violate the foreign keys.
@@ -450,11 +468,19 @@ func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.
 	if artifact != nil {
 		artifactName, artifactPath, artifactSize, artifactSHA256 = artifact.Name, artifact.Path, artifact.Size, artifact.SHA256
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256)
-	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'',$16,$17,$18,$19,$20,$21)`,
+	var assessmentValue any
+	if assessment != nil {
+		raw, marshalErr := json.Marshal(assessment)
+		if marshalErr != nil {
+			return Deployment{}, marshalErr
+		}
+		assessmentValue = raw
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO deployments(id,tenant_id,project_id,target_id,target_name,target_endpoint,target_environment,deployment_number,status,version,build_id,rollback_of,approval_id,review_id,triggered_by,detail,created_at,artifact_id,artifact_name,artifact_path,artifact_size,artifact_sha256,ai_assessment)
+	 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'',$16,$17,$18,$19,$20,$21,$22)`,
 		deployment.ID, projectTenantID, projectID, deployment.TargetID, deployment.TargetName, deployment.TargetEndpoint, deployment.TargetEnvironment,
 		deployment.DeploymentNumber, status, version, buildID, rollbackOf, approvalID, reviewValue, actor.ID, now,
-		artifactValue, artifactName, artifactPath, artifactSize, artifactSHA256); err != nil {
+		artifactValue, artifactName, artifactPath, artifactSize, artifactSHA256, assessmentValue); err != nil {
 		return Deployment{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE projects SET deploy_count=$2 WHERE id=$1 AND tenant_id=$3`, projectID, deployment.DeploymentNumber, projectTenantID); err != nil {
@@ -482,6 +508,9 @@ func (s *Service) enqueueDeployment(ctx context.Context, tx *sql.Tx, actor auth.
 	}
 	if policyApplied {
 		detail += " policy=" + projectID
+	}
+	if assessment != nil {
+		detail += " ai=" + assessment.RiskLevel
 	}
 	if err = writeAuditObject(ctx, tx, actor, action, "deployment", deployment.ID, detail); err != nil {
 		return Deployment{}, err
@@ -754,11 +783,15 @@ func (s *Service) RollbackDeployment(ctx context.Context, actor auth.Actor, id, 
 	// A rollback is a second deploy attempt of the same project, so it passes
 	// the same review and project-policy gates as a fresh deployment before the
 	// approval machine.
-	policyApplied, err := s.applyDeploymentGates(ctx, tx, source.ProjectID, target.Environment, reviewID)
+	policyApplied, aiMode, scanVerdict, err := s.applyDeploymentGates(ctx, tx, source.ProjectID, target.Environment, reviewID)
 	if err != nil {
 		return Deployment{}, err
 	}
-	deployment, err := s.enqueueDeployment(ctx, tx, actor, source.ProjectID, target, version, buildID, reviewID, source.ID, artifact, policyApplied, ActionDeployRollback)
+	assessment, err := s.assessDeployment(ctx, tx, actor, source.ProjectID, target.Environment, version, buildID, reviewID, scanVerdict, aiMode)
+	if err != nil {
+		return Deployment{}, err
+	}
+	deployment, err := s.enqueueDeployment(ctx, tx, actor, source.ProjectID, target, version, buildID, reviewID, source.ID, artifact, assessment, policyApplied, ActionDeployRollback)
 	if err != nil {
 		return Deployment{}, err
 	}
