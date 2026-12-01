@@ -8,7 +8,7 @@
 
 官方镜像 [backend/Dockerfile](../backend/Dockerfile) 的运行阶段包含 `git`（仓库 clone）、`openssh-client`（SSH deploy key clone 使用 `ssh`）与 `docker-cli`（container 构建沙箱），以非 root 用户 `aegis` 运行，默认监听容器内 `0.0.0.0:8080`（宿主暴露仍由 compose 网络与 gateway 端口决定），并内置 `wget /healthz` 健康检查。compose 给两个 api 副本配置了 healthcheck，gateway 等 `service_healthy` 后才启动。
 
-PowerShell 设置 AEGIS_POSTGRES_PASSWORD、AEGIS_JWT_SECRET、AEGIS_BOOTSTRAP_USERNAME、AEGIS_BOOTSTRAP_PASSWORD 后，在仓库根目录运行：
+PowerShell 设置 AEGIS_POSTGRES_PASSWORD、AEGIS_JWT_SECRET、AEGIS_BOOTSTRAP_USERNAME、AEGIS_BOOTSTRAP_PASSWORD、AEGIS_BUILD_SANDBOX（本地样例用 `none`，生产用 `container`）后，在仓库根目录运行：
 
 ```powershell
 docker compose up --build -d
@@ -16,7 +16,7 @@ docker compose up --build -d
 
 变量不要提交仓库。数据库密码在连接 URL 中需要 URL 编码；为简化样例，建议本地使用足够长的字母数字密码。首次初始化后去掉 bootstrap 配置并重建应用容器。前端仍通过 npm run dev 访问 localhost:5173，其 /api 代理到这个 8080 入口。
 
-compose 还透传了部署目标凭据与私有仓库凭据共用的密钥（`AEGIS_SECRET_KEY`、`AEGIS_SECRET_KEY_PREVIOUS`，base64 恰好 32 字节，留空表示禁用凭据存储；生成用 `openssl rand -base64 32`）、审批环境（默认 production）、构建相关开关（`AEGIS_BUILD_*`，沙箱默认 none）与独立监听地址 `AEGIS_METRICS_ADDR`（留空关闭）。要在本地验收 P4 的凭据加密与 rekey 或私有仓库凭据（HTTPS Token 与增强批次 4 的 SSH 私钥），至少设置 `AEGIS_SECRET_KEY`；SSH deploy key 还需要 API 容器内有 `ssh` 客户端（官方镜像已包含）。变量含义见 [后端文档](../backend/README.md)。container 构建沙箱需要额外挂载宿主 Docker socket，compose 末尾以注释给出可选覆盖片段，安全边界见下文「构建沙箱部署」，默认不启用。
+compose 还透传了部署目标凭据与私有仓库凭据共用的密钥（`AEGIS_SECRET_KEY`、`AEGIS_SECRET_KEY_PREVIOUS`，base64 恰好 32 字节，留空表示禁用凭据存储；生成用 `openssl rand -base64 32`）、审批环境（默认 production）、构建相关开关（`AEGIS_BUILD_*`；沙箱模式必填，本地样例用 `none`，生产用 `container`）与独立监听地址 `AEGIS_METRICS_ADDR`（留空关闭）。要在本地验收 P4 的凭据加密与 rekey 或私有仓库凭据（HTTPS Token 与增强批次 4 的 SSH 私钥），至少设置 `AEGIS_SECRET_KEY`；SSH deploy key 还需要 API 容器内有 `ssh` 客户端（官方镜像已包含）。变量含义见 [后端文档](../backend/README.md)。container 构建沙箱需要额外挂载宿主 Docker socket，compose 末尾以注释给出可选覆盖片段，安全边界见下文「构建沙箱部署」，默认不启用。
 
 Nginx 仅信任固定地址 172.30.88.10/32，对传入 X-Forwarded-For 进行覆盖；如网段冲突，需同时调整 compose 网络、gateway 地址与 AEGIS_TRUSTED_PROXIES。网关不自动重试鉴权写请求，避免 refresh 在上游已提交后被再次执行。不能把 0.0.0.0/0 当作可信代理。本地样例的 gateway 配置同样带构建日志 SSE 专用 location（关闭缓冲、11 分钟读超时），与 TLS 样例一致。
 
@@ -157,7 +157,7 @@ nginx -t && nginx -s reload
 
 ## 构建沙箱部署
 
-生产推荐 `AEGIS_BUILD_SANDBOX=container` + 宿主 Docker socket（单机或受控内网自托管）。官方镜像已包含 `git` 与 `docker-cli`，镜像内仍以非 root 用户 `aegis` 运行；compose 末尾的注释片段给出启用方式（挂载 `/var/run/docker.sock`、设置 `AEGIS_BUILD_SANDBOX=container` 和 `group_add`），默认不启用。
+生产推荐 `AEGIS_BUILD_SANDBOX=container` + 宿主 Docker socket（单机或受控内网自托管）。该变量没有默认值：未设置时服务拒绝启动，避免把 `none` 当成隐式回退。官方镜像已包含 `git` 与 `docker-cli`，镜像内仍以非 root 用户 `aegis` 运行；compose 末尾的注释片段给出启用方式（挂载 `/var/run/docker.sock`、设置 `AEGIS_BUILD_SANDBOX=container` 和 `group_add`），默认不启用。
 
 - **socket 的安全边界**：把 `/var/run/docker.sock` 挂进应用容器等价于把宿主 Docker daemon 的控制权交给应用容器——可以启动特权容器、挂载宿主目录，实际上接近宿主 root。只允许受信任管理员部署，不要用于多租户或不可信构建来源；构建命令来自项目配置，本身即可执行任意代码。可选的加固：用只读 Docker socket 代理限制可调用的 API、把构建镜像固定为内部仓库、对宿主 daemon 做审计。
 - **socket 组权限**：socket 属主组在宿主上通常是 `docker`（Debian/Ubuntu）或 `root`，GID 因主机而异，不能写死在镜像里。用 `stat -c '%g' /var/run/docker.sock` 取得数字 GID，在 compose 里设置 `group_add: ['<GID>']`，或 `docker run --group-add "$(stat -c '%g' /var/run/docker.sock)"`。GID 变化（重装 Docker、换宿主）后要同步更新。
@@ -167,7 +167,7 @@ nginx -t && nginx -s reload
 - **clone 与私有仓库凭据**：`AEGIS_BUILD_CLONE=true` 时由 API 进程（运行在应用容器内）用 `git clone --depth 1 --single-branch` 浅克隆，构建命令在 clone 出的仓库目录执行；构建容器本身无网络。公共仓库直接克隆，含内联凭据的 URL 直接失败。**私有仓库凭据支持两种类型**：`https_token`（用户名可选 + token/密码）与增强批次 4 的 `ssh_key`（**无口令** OpenSSH/PEM 私钥 deploy key + known_hosts，用于 `ssh://host[:port]/path` 或 `git@host:path`）。两类凭据都由 `AEGIS_SECRET_KEY` 以 AES-256-GCM 加密存储、任何接口都不回显；凭据**绑定保存时的项目仓库地址**（schema v25 的 `repo_url`），HTTPS Token 只允许 https 或本机回环 http（localhost、127.0.0.0/8、::1），SSH 私钥只允许 SSH 地址，kind 与仓库传输不匹配时保存 400。构建 worker 仅在凭据绑定 URL 与该构建快照 repoUrl 一致且 kind 匹配时注入：HTTPS 走一次性 `http.extraHeader`（Basic 认证），SSH 在构建工作区临时写 `.aegis-ssh/id_key`（0600）与 `known_hosts`（0600）并通过 `GIT_SSH_COMMAND`（`StrictHostKeyChecking=yes`、`IdentitiesOnly=yes`、`BatchMode=yes`、`UserKnownHostsFile` 指向临时文件）使用，clone 结束（成功或失败）立即删除；命令行与日志不含 token、私钥或密钥路径。**修改项目 repoUrl 会自动清除已保存的凭据**（审计 `project.repo_credential.clear`，reason=repo_url_changed），之后需在项目编辑页重新保存；未配置密钥时保存/清除返回 503，解密失败会以通用错误让构建失败，不会静默重试无凭据克隆。**SSH 运维要求**：官方镜像已包含 `openssh-client`（提供 `ssh`）；clone 在 API 容器内执行，容器必须能出网访问 SSH 端口（22 或 URL 中显式端口），`known_hosts` 由项目凭据提供（不会自动 ssh-keyscan、永不首次信任）。有口令私钥、多密钥管理与自动 known_hosts 维护不在本批范围。接口与安全细节见 [后端文档](../backend/README.md) 与 [鉴权契约](../docs/auth-contract.md)。
 - **SSH deploy key 运维（增强批次 4）**：为每个私有仓库项目生成**专用、无口令**的 deploy key（`ssh-keygen -t ed25519 -N "" -f deploy_key -C "aegisflow-<project>"`），把 `deploy_key.pub` 以只读 deploy key 权限添加到 GitHub/GitLab/自建 git 的仓库设置中，私钥只粘贴到项目编辑页的「SSH 私钥」字段（write-only，保存后不可再查看）。known_hosts 通过受信任渠道获取（推荐 `ssh-keyscan -H <host>` 后在受控终端核对主机指纹），作为「known_hosts」字段保存；**不会自动 ssh-keyscan，也不会首次信任**，主机密钥轮换后需要重新保存 known_hosts。密钥轮换=重新保存凭据（无历史版本）；旧私钥在宿主侧撤销前仍可能被旧构建使用。修改项目 repoUrl 会自动清除凭据。轮换 `AEGIS_SECRET_KEY` 会使两种凭据都不可解密，构建以通用错误失败，需要重新保存。多副本部署时只有持 build worker 租约的副本执行 clone，凭据与 known_hosts 都存在数据库，不需要在副本间分发文件；每个副本都需安装 `ssh` 客户端（官方镜像已包含），并允许出网访问仓库的 SSH 端口。
 - **user 模式**：仅 Linux 裸机且服务以 root 启动时可用，通过 `setpriv` 把 clone 与构建命令降权到 `AEGIS_BUILD_USER` 指定的专用账号；官方镜像是非 root 运行，不满足该模式。需要时单独构建以 root 启动的镜像，并保证该账号存在、`setpriv` 可用。
-- **none 仅开发**：以服务账号执行构建命令，启动时打印警告，不代表任何隔离。仅用于本地联调；生产不要使用默认值。
+- **none 仅开发**：以服务账号执行构建命令，启动时打印警告，不代表任何隔离。仅用于本地联调；该模式必须显式设置 `AEGIS_BUILD_SANDBOX=none`，服务不提供隐式默认值。
 - **后续选项（未实现）**：DinD（在独立容器内运行 dockerd，把构建流量与宿主 daemon 隔离）与专用 runner（把构建执行拆到独立服务/主机，通过队列或 API 通信）作为后续演进方向，当前版本只提供上述宿主 socket 方案，不包含这两种形态的实现或部署样例。
 
 ## 构建容量与并发调优

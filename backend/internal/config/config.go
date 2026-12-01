@@ -776,9 +776,14 @@ func Load() (Config, error) {
 	// Build isolation switch (build execution design, local-only). "container"
 	// runs each build in a one-shot container; "user" drops each build to a
 	// dedicated OS account (Linux, service must start as root); "none" is the
-	// developer path that runs commands as the service account.
+	// developer path that runs commands as the service account. There is
+	// deliberately no default: "none" executes tenant-supplied commands with the
+	// service identity (same uid, same files, same network), so the mode must be
+	// an explicit operator decision instead of an implicit fallback.
 	switch value := BuildSandbox(os.Getenv("AEGIS_BUILD_SANDBOX")); value {
-	case "", BuildSandboxNone:
+	case "":
+		return c, errors.New("AEGIS_BUILD_SANDBOX must be set explicitly to container (recommended for any shared deployment), user or none (development only); none runs tenant build commands as the service account")
+	case BuildSandboxNone:
 		c.BuildSandbox = BuildSandboxNone
 	case BuildSandboxContainer:
 		c.BuildSandbox = BuildSandboxContainer

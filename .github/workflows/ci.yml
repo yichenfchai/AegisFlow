@@ -264,6 +264,9 @@ jobs:
     env:
       AEGIS_POSTGRES_PASSWORD: ci-placeholder-postgres-password
       AEGIS_JWT_SECRET: ci-placeholder-jwt-secret
+      # The server has no sandbox default, so compose interpolation requires
+      # this variable even though no service is started in this job.
+      AEGIS_BUILD_SANDBOX: none
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Builds the production image from backend/Dockerfile so a broken

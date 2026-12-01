@@ -41,6 +41,9 @@ func setup(t *testing.T) {
 	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
 	t.Setenv("AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS", "")
+	// The sandbox mode has no default: tests opt into the developer mode
+	// explicitly, exactly like every deployment now must.
+	t.Setenv("AEGIS_BUILD_SANDBOX", "none")
 	t.Setenv("AEGIS_JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "")
 	t.Setenv("AEGIS_DATABASE_URL", "postgres://test:test@localhost:5432/aegis_test?sslmode=disable")
@@ -134,7 +137,7 @@ func TestBuildSandboxConfig(t *testing.T) {
 		want    BuildSandbox
 		invalid bool
 	}{
-		{"", BuildSandboxNone, false},
+		{"", "", true}, // no implicit developer fallback
 		{"none", BuildSandboxNone, false},
 		{"user", "", true}, // AEGIS_BUILD_USER is required, covered below
 		{"container", BuildSandboxContainer, false},
@@ -154,6 +157,17 @@ func TestBuildSandboxConfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestBuildSandboxRequiresExplicitMode pins the security default: a deployment
+// that never chose a sandbox must not start rather than silently running
+// tenant-supplied commands with the service identity.
+func TestBuildSandboxRequiresExplicitMode(t *testing.T) {
+	setup(t)
+	unsetEnv(t, "AEGIS_BUILD_SANDBOX")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_BUILD_SANDBOX") {
+		t.Fatalf("unset AEGIS_BUILD_SANDBOX accepted: err=%v", err)
 	}
 }
 
