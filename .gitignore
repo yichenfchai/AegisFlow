@@ -25,6 +25,8 @@ dist-ssr
 
 # Backend runtime data and local credentials
 backend/data/
+# Local DSH skills and workspace metadata
+.dsh/
 backend/.env
 backend/server
 backend/server.exe

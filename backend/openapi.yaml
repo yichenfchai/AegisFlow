@@ -1864,6 +1864,232 @@ paths:
                   requestId: { $ref: '#/components/schemas/RequestID' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts:
+    get:
+      tags: [Hosts]
+      operationId: listHosts
+      summary: List managed hosts (admin only)
+      description: |
+        Hosts are tenant-scoped and ordered newest first. online is computed from
+        the last heartbeat (90 seconds). metrics and inventory are bounded JSON
+        snapshots reported by the agent and never contain credentials.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Host list
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Host' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/enrollment-tokens:
+    post:
+      tags: [Hosts]
+      operationId: createHostEnrollmentToken
+      summary: Mint a one-time host enrollment token (admin only)
+      description: |
+        The token is returned once and expires after ttlSeconds (default 3600,
+        60–86400). The agent exchanges it for a per-host Bearer token at
+        POST /api/v1/agent/enroll; replaying an enrollment token returns 401.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostEnrollmentTokenInput' }
+      responses:
+        '201':
+          description: Enrollment token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostEnrollmentToken' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/{hostId}:
+    get:
+      tags: [Hosts]
+      operationId: getHost
+      summary: Read a managed host (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: hostId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Host detail
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/Host' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/{hostId}/commands:
+    get:
+      tags: [Hosts]
+      operationId: listHostCommands
+      summary: List commands queued for a host (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: hostId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Command history, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/HostCommand' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/enroll:
+    post:
+      tags: [Agent]
+      operationId: enrollHost
+      summary: Exchange a one-time enrollment token for a host agent token
+      description: |
+        The one-time enrollment token is the credential (no user session). The
+        response contains the per-host agent token exactly once; only its SHA-256
+        hash is stored. Replaying the same enrollment token returns 401.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostEnrollInput' }
+      responses:
+        '201':
+          description: Host enrolled
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostEnrollResult' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/heartbeat:
+    post:
+      tags: [Agent]
+      operationId: hostHeartbeat
+      summary: Agent heartbeat with metrics and inventory
+      description: |
+        The Bearer token is the per-host agent token issued by enrollment, not a
+        user session. The response also carries pending commands, which move to
+        running on this call and must be completed through the result route.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostHeartbeatInput' }
+      responses:
+        '200':
+          description: Heartbeat accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostHeartbeatResult' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/commands/{commandId}/result:
+    post:
+      tags: [Agent]
+      operationId: completeHostCommand
+      summary: Report a host command result
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: commandId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostCommandResultInput' }
+      responses:
+        '200':
+          description: Result recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status: { type: string, enum: [ok] }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/deployment-targets:
     get:
       tags: [DeploymentTargets]
@@ -4584,6 +4810,103 @@ components:
         name: { type: string }
         environment: { type: string, enum: [development, staging, production] }
         endpoint: { type: string }
+    Host:
+      type: object
+      additionalProperties: false
+      required: [id, name, hostname, os, arch, agentVersion, address, online, lastSeenAt, metrics, inventory, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, maxLength: 128 }
+        hostname: { type: string, maxLength: 255 }
+        os: { type: string, maxLength: 64 }
+        arch: { type: string, maxLength: 64 }
+        agentVersion: { type: string, maxLength: 64 }
+        address: { type: string, maxLength: 128 }
+        online: { type: boolean, description: True when the last heartbeat is within 90 seconds }
+        lastSeenAt: { type: integer, format: int64, description: Unix seconds; 0 before the first heartbeat }
+        metrics: { type: object, additionalProperties: true, description: Bounded agent-reported snapshot; never credentials }
+        inventory: { type: object, additionalProperties: true, description: Bounded agent-reported inventory snapshot; never credentials }
+        createdAt: { type: integer, format: int64 }
+        updatedAt: { type: integer, format: int64 }
+    HostEnrollmentTokenInput:
+      type: object
+      additionalProperties: false
+      properties:
+        ttlSeconds:
+          type: integer
+          format: int64
+          minimum: 60
+          maximum: 86400
+          default: 3600
+          description: Lifetime of the one-time enrollment token
+    HostEnrollmentToken:
+      type: object
+      additionalProperties: false
+      required: [id, token, expiresAt]
+      properties:
+        id: { type: string }
+        token: { type: string, description: Plaintext enrollment token, returned exactly once }
+        expiresAt: { type: integer, format: int64, description: Unix seconds }
+    HostEnrollInput:
+      type: object
+      additionalProperties: false
+      required: [token, name]
+      properties:
+        token: { type: string, minLength: 20, maxLength: 200 }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        hostname: { type: string, maxLength: 255 }
+        os: { type: string, maxLength: 64 }
+        arch: { type: string, maxLength: 64 }
+        agentVersion: { type: string, maxLength: 64 }
+        address: { type: string, maxLength: 128 }
+    HostEnrollResult:
+      type: object
+      additionalProperties: false
+      required: [hostId, agentToken, heartbeatIntervalSeconds]
+      properties:
+        hostId: { type: string }
+        agentToken: { type: string, description: Per-host Bearer token, returned exactly once }
+        heartbeatIntervalSeconds: { type: integer, minimum: 1 }
+    HostHeartbeatInput:
+      type: object
+      additionalProperties: false
+      required: [agentVersion]
+      properties:
+        agentVersion: { type: string, maxLength: 64 }
+        metrics: { type: object, additionalProperties: true, maxProperties: 256 }
+        inventory: { type: object, additionalProperties: true, maxProperties: 512 }
+    HostHeartbeatResult:
+      type: object
+      additionalProperties: false
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/HostCommand' }
+    HostCommand:
+      type: object
+      additionalProperties: false
+      required: [id, kind, payload, status, createdAt, startedAt, finishedAt, expiresAt]
+      properties:
+        id: { type: string }
+        kind: { type: string, description: Allowlisted action kind; unknown kinds are rejected by the agent }
+        payload: { type: object, additionalProperties: true }
+        status: { type: string, enum: [pending, running, succeeded, failed, expired] }
+        result: { type: object, additionalProperties: true }
+        error: { type: string, maxLength: 500 }
+        createdAt: { type: integer, format: int64 }
+        startedAt: { type: integer, format: int64 }
+        finishedAt: { type: integer, format: int64 }
+        expiresAt: { type: integer, format: int64 }
+    HostCommandResultInput:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [succeeded, failed] }
+        result: { type: object, additionalProperties: true }
+        error: { type: string, maxLength: 500 }
     DeploymentTarget:
       type: object
       additionalProperties: false
@@ -5085,7 +5408,7 @@ components:
         createdAt: { type: integer, format: int64, description: Unix seconds }
         actorId: { type: string, description: Empty for system rows }
         actorUsername: { type: string }
-        action: { type: string, enum: [auth.login, user.create, user.password_change, user.password_reset, user.disable, user.enable, user.role_change, session.revoke, session.revoke_all, project.create, project.update, project.archive, project.unarchive, project.member_add, project.member_update, project.member_remove, project.repo_credential.set, project.repo_credential.clear, build.trigger, build.cancel, build.retry, deployment_target.create, deployment_target.update, deployment_target.remove, deployment_target.check, deployment.create, deployment.cancel, deployment.rollback, approval.request, approval.approve, approval.reject, approval.expire, review.request, review.approve, review.reject, review.cancel, security_event.ack, knowledge.create, knowledge.update, knowledge.delete, secret.create, secret.update, secret.delete, policy.update] }
+        action: { type: string, enum: [auth.login, user.create, user.password_change, user.password_reset, user.disable, user.enable, user.role_change, session.revoke, session.revoke_all, project.create, project.update, project.archive, project.unarchive, project.member_add, project.member_update, project.member_remove, project.repo_credential.set, project.repo_credential.clear, build.trigger, build.cancel, build.retry, deployment_target.create, deployment_target.update, deployment_target.remove, deployment_target.check, deployment.create, deployment.cancel, deployment.rollback, approval.request, approval.approve, approval.reject, approval.expire, review.request, review.approve, review.reject, review.cancel, security_event.ack, knowledge.create, knowledge.update, knowledge.delete, secret.create, secret.update, secret.delete, policy.update, host.enrollment_token.create, host.enroll, host.command.complete] }
         objectType: { type: string, enum: [user, session, project, build, deployment_target, deployment, approval, review, security_event, knowledge_doc, secret, policy] }
         objectId: { type: string }
         result: { type: string, enum: [success, failure] }

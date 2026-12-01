@@ -434,6 +434,16 @@ accessToken 仅存页面内存，不放 localStorage/sessionStorage。refresh to
 | LDAP 自动开通新账号（`AEGIS_LDAP_AUTO_PROVISION=true`） | —（不自动创建 admin） | 仅 member，永不 admin/viewer | — | 已实现（阶段 G）：仅当目录返回合法邮箱时在指定租户或默认租户创建 member，随机不可用密码、用户名冲突加后缀；无邮箱拒绝开通。批次 G1：组映射不放宽开通权限，创建当次恒为 member 并在 `user.create` 审计说明被忽略的映射；需 admin 时本地账号必须事先存在 |
 后续对象涉及具体项目时，需在服务端查询对象所属项目并校验访问权限。不要根据客户端提交的 role 或隐藏按钮决定授权。
 
+## 主机 Agent 身份（Phase 1）
+
+主机 Agent 不是用户会话，不能调用任何 `/api/v1` 用户接口：
+
+- 注册：`POST /api/v1/agent/enroll` 由一次性注册令牌授权；令牌由管理员通过 `POST /api/v1/hosts/enrollment-tokens` 生成，只显示一次，默认 1 小时过期，使用后立即失效。
+- 心跳/命令结果：`/api/v1/agent/heartbeat` 与 `/api/v1/agent/commands/{id}/result` 只接受 `Authorization: Bearer <agent token>`；agent token 每主机独立，服务端只保存 SHA-256 哈希。
+- Agent 身份固定绑定自己的主机和租户，不能读写其他主机；所有主机管理接口（列表、详情、注册令牌、命令记录）仅管理员可用。
+- Agent 只出站连接，不开放入站端口；Phase 1 不接受任意 shell，未知命令动作会被拒绝并回报失败。
+- 注册、主机纳管与命令完成写入 `auth_audit`，detail 只包含主机名/命令 kind/状态，不包含令牌、指标原文或命令输出。
+
 ## 开发模式和验收
 
 前端不再提供业务演示数据或演示开关：项目、构建、部署、审查、安全扫描、防御事件、知识库、密钥管理、项目自动化策略、账号与审计、OIDC 单点登录、LDAP 目录认证始终调用真实接口，未接入模块恒定显示未实现声明，不用演示数据冒充业务结果。登录与鉴权没有 mock 回退。

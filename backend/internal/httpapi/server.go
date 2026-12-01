@@ -21,6 +21,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/builds"
 	"github.com/yichenfchai/AegisFlow/backend/internal/deployments"
+	"github.com/yichenfchai/AegisFlow/backend/internal/hosts"
 	"github.com/yichenfchai/AegisFlow/backend/internal/knowledge"
 	"github.com/yichenfchai/AegisFlow/backend/internal/metrics"
 	"github.com/yichenfchai/AegisFlow/backend/internal/oidc"
@@ -66,6 +67,10 @@ type Server struct {
 	// knowledge is the knowledge-base registry: reads for every authenticated
 	// role, writes admin-only.
 	knowledge *knowledge.Service
+	// hosts is the agent-managed host inventory. Listing, enrollment-token
+	// creation and command history are admin-only; agent routes authenticate
+	// with a per-host bearer token instead of a user session.
+	hosts *hosts.Service
 	// secrets is the admin-only write-only secret store; values are never
 	// returned by any handler.
 	secrets *secrets.Service
@@ -159,6 +164,9 @@ type Options struct {
 	SecurityEvents *securityevents.Service
 	// Knowledge enables the knowledge-base routes; nil fails closed with 503.
 	Knowledge *knowledge.Service
+	// Hosts enables the admin host inventory and the agent enrollment,
+	// heartbeat and command-result routes; nil fails closed with 503.
+	Hosts *hosts.Service
 	// Secrets enables the admin-only secret-store routes; nil fails closed with
 	// 503. A non-nil store without an encryption key still serves metadata and
 	// answers 503 secrets_not_configured on create/rotate.
@@ -233,7 +241,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		defaultTenantID = tenants.DefaultID
 	}
 	s := &Server{auth: service, projects: opts.Projects, builds: opts.Builds, deployments: opts.Deployments, reviews: opts.Reviews,
-		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
+		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, hosts: opts.Hosts, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
 		saml:     opts.SAML,
@@ -366,6 +374,18 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	// AEGIS_ARTIFACT_DOWNLOAD_SECRET is unconfigured. It is deliberately separate
 	// from the Bearer-authenticated download above, which is unchanged.
 	api.GET("/artifacts/download", s.downloadPublicArtifact)
+	// Host inventory: administrators read hosts and mint one-time enrollment
+	// tokens. Agents are a separate machine identity: /agent/enroll consumes the
+	// one-time token, then every other agent call uses the per-host bearer token.
+	hostRoutes := api.Group("/hosts", s.authenticate(), s.requireAdmin())
+	hostRoutes.GET("", s.listHosts)
+	hostRoutes.POST("/enrollment-tokens", s.createHostEnrollmentToken)
+	hostRoutes.GET("/:id", s.getHost)
+	hostRoutes.GET("/:id/commands", s.listHostCommands)
+	agentRoutes := api.Group("/agent")
+	agentRoutes.POST("/enroll", s.enrollHost)
+	agentRoutes.POST("/heartbeat", s.agentAuthenticate(), s.heartbeatHost)
+	agentRoutes.POST("/commands/:id/result", s.agentAuthenticate(), s.completeHostCommand)
 	// Deployment targets and approvals are global administrative objects; the
 	// deploy tasks below them are authorized per project by the service.
 	// Deployment targets are admin-managed, but the active target options are

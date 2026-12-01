@@ -9,6 +9,7 @@
 ### Added
 
 - 待发布变更记录在此节；发布 PR 必须把本节内容移入新的 `## [X.Y.Z]` 版本节后再打 tag。
+- **主机管理 Phase 1**：新增 Agent 模式的主机纳管（schema v28）：一次性注册令牌、每主机 Bearer token（仅存哈希）、心跳与指标/清单上报、90 秒在线判定、管理员只读主机列表/详情/命令记录，以及 Linux/Windows Agent 骨架。Agent 只出站连接、不开放入站端口、不提供远程 shell；systemd/Windows 服务、进程、Docker 与 K8s 动作在后续阶段按白名单开放。新增 `/hosts` 管理页与 `aegis-agent` 命令。
 
 ## [1.0.0] - 2026-11-30
 

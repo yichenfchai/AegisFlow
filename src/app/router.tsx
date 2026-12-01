@@ -29,6 +29,8 @@ import { DeploymentTargetWizardPage } from '@/features/deployments/DeploymentTar
 import { DeploymentTargetDetailPage } from '@/features/deployments/DeploymentTargetDetailPage'
 import { PlatformTenantsPage } from '@/features/platform/PlatformTenantsPage'
 import { TenantDeepLinkPage } from '@/features/platform/TenantDeepLinkPage'
+import { HostsPage } from '@/features/hosts/HostsPage'
+import { HostDetailPage } from '@/features/hosts/HostDetailPage'
 
 /**
  * 真实页面（项目、构建、部署、审批、审查、安全扫描、攻击防御、知识库、密钥管理、账号、
@@ -80,6 +82,8 @@ export const router = createBrowserRouter([
       {
         element: <SessionGate adminOnly />,
         children: [
+          { path: '/hosts', element: <HostsPage /> },
+          { path: '/hosts/:id', element: <HostDetailPage /> },
           { path: '/deploy-targets', element: <DeploymentTargetsPage /> },
           { path: '/deploy-targets/new', element: <DeploymentTargetWizardPage /> },
           { path: '/deploy-targets/:id', element: <DeploymentTargetDetailPage /> },

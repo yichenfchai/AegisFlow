@@ -756,6 +756,58 @@ var Migrations = [][]string{{
 	// it, so this is a rolling-upgrade-safe additive migration.
 	`ALTER TABLE project_repo_credentials DROP CONSTRAINT IF EXISTS project_repo_credentials_kind_check`,
 	`ALTER TABLE project_repo_credentials ADD CONSTRAINT project_repo_credentials_kind_check CHECK(kind IN ('https_token','ssh_key'))`,
+}, {
+	// Host management (phase 1): hosts, one-time enrollment tokens and agent
+	// commands. Agents authenticate with a per-host bearer token whose SHA-256
+	// hash is stored here; the plaintext token is returned only once at
+	// enrollment. Metrics and inventory are bounded JSON snapshots, never
+	// credentials or command output.
+	`CREATE TABLE hosts (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+	 name TEXT NOT NULL,
+	 hostname TEXT NOT NULL DEFAULT '',
+	 os TEXT NOT NULL DEFAULT '',
+	 arch TEXT NOT NULL DEFAULT '',
+	 agent_version TEXT NOT NULL DEFAULT '',
+	 address TEXT NOT NULL DEFAULT '',
+	 metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 inventory JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 last_seen_at BIGINT NOT NULL DEFAULT 0,
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 updated_at BIGINT NOT NULL)`,
+	`CREATE INDEX hosts_tenant_created_idx ON hosts(tenant_id, created_at, id)`,
+	`CREATE TABLE host_enrollment_tokens (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	 token_hash TEXT NOT NULL UNIQUE,
+	 expires_at BIGINT NOT NULL,
+	 used_at BIGINT NOT NULL DEFAULT 0,
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL)`,
+	`CREATE INDEX host_enrollment_tenant_idx ON host_enrollment_tokens(tenant_id, created_at, id)`,
+	`CREATE TABLE host_agents (
+	 host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+	 token_hash TEXT NOT NULL UNIQUE,
+	 created_at BIGINT NOT NULL,
+	 last_used_at BIGINT NOT NULL DEFAULT 0)`,
+	`CREATE TABLE host_commands (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	 host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	 kind TEXT NOT NULL,
+	 payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 status TEXT NOT NULL CHECK(status IN ('pending','running','succeeded','failed','expired')),
+	 result JSONB,
+	 error TEXT NOT NULL DEFAULT '',
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 started_at BIGINT NOT NULL DEFAULT 0,
+	 finished_at BIGINT NOT NULL DEFAULT 0,
+	 expires_at BIGINT NOT NULL)`,
+	`CREATE INDEX host_commands_host_status_idx ON host_commands(host_id, status, created_at, id)`,
+	`CREATE INDEX host_commands_tenant_created_idx ON host_commands(tenant_id, created_at, id)`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

@@ -59,6 +59,10 @@ var publicOperations = map[string]bool{
 	"POST /api/v1/reviews/{reviewId}/external-results": true,
 	"POST /api/v1/projects/{projectId}/scans":          true,
 	"POST /api/v1/security-events":                     true,
+	// The one-time enrollment token authenticates this machine endpoint; every
+	// later agent call uses the per-host Bearer token and is documented with
+	// bearerAuth.
+	"POST /api/v1/agent/enroll": true,
 	// The signed artifact-download endpoint is a machine-to-machine capability
 	// URL: the HMAC signature over buildId/artifactId/expires (not a session)
 	// authorizes exactly one artifact until it expires.
