@@ -41,6 +41,7 @@ test-results/
 TODO.md
 HANDOFF.md
 docs/*-design.md
+# 已评审并入库的设计放 docs/design/（上面的草稿规则只匹配 docs 根目录）
 
 # 本地审查报告：只读过程产物，不入库
 reports/
