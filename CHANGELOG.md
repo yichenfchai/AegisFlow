@@ -9,11 +9,19 @@
 ### Added
 
 - 待发布变更记录在此节；发布 PR 必须把本节内容移入新的 `## [X.Y.Z]` 版本节后再打 tag。
-- **主机管理 Phase 1**：新增 Agent 模式的主机纳管（schema v28）：一次性注册令牌、每主机 Bearer token（仅存哈希）、心跳与指标/清单上报、90 秒在线判定、管理员只读主机列表/详情/命令记录，以及 Linux/Windows Agent 骨架。Agent 只出站连接、不开放入站端口、不提供远程 shell；systemd/Windows 服务、进程、Docker 与 K8s 动作在后续阶段按白名单开放。新增 `/hosts` 管理页与 `aegis-agent` 命令。
+- **主机管理 Phase 1**：新增 Agent 模式的主机纳管（schema v29）：一次性注册令牌、每主机 Bearer token（仅存哈希）、心跳与指标/清单上报、90 秒在线判定、管理员只读主机列表/详情/命令记录，以及 Linux/Windows Agent 骨架。Agent 只出站连接、不开放入站端口、不提供远程 shell；systemd/Windows 服务、进程、Docker 与 K8s 动作在后续阶段按白名单开放。新增 `/hosts` 管理页与 `aegis-agent` 命令。
+- **可选 AI 构建诊断与部署风险评估**：配置 OpenAI 兼容 provider（本地模型或云 API）后，失败、取消或中断的构建可生成原因、建议与日志锚点；项目策略新增 `aiMode`（off/advisory/gate），advisory 展示部署风险评估，gate 拦截高风险部署并在模型不可用时 fail-closed。默认关闭；只发送构建/部署元数据与已脱敏日志尾部，不发送命令/环境变量/凭据；诊断只做建议，不改变构建状态。
+
+### Changed
+
+- **构建沙箱模式改为必填**：`AEGIS_BUILD_SANDBOX` 不再有默认值，未设置时 `cmd/server` 拒绝启动；
+  可选 `container`（生产推荐）、`user`（仅 Linux）或 `none`（仅开发，以服务账号执行租户命令）。
+  现有部署必须显式设置该变量，本地样例使用 `none`；`compose.yaml` 同步改为 `${AEGIS_BUILD_SANDBOX:?…}`。
+  根目录及子目录的 `.env` 一并加入 `.gitignore`，避免 Compose/Vite 自动加载的本地密钥文件被提交。
 
 ## [1.0.0] - 2026-11-30
 
-首个正式发布版本，汇总当前 main 上已交付的能力。产物与校验方式见 [RELEASING.md](RELEASING.md)，
+首个正式发布版本，汇总 1.0.0 包含的能力。产物与校验方式见 [RELEASING.md](RELEASING.md)，
 部署与升级见 [deploy/README.md](deploy/README.md)。
 
 ### Added

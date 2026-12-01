@@ -52,6 +52,18 @@ export interface Deployment {
   finishedAt: number
   /** 关联的构建产物快照；未关联时为 null（字段始终存在）。 */
   artifact: DeploymentArtifact | null
+  /** AI 风险评估；项目 aiMode=off 或评估失败时缺省。 */
+  aiAssessment?: AIAssessment
+}
+
+/** AI 部署风险评估（只读建议；gate 模式会据此拒绝高风险部署）。 */
+export interface AIAssessment {
+  riskLevel: 'low' | 'medium' | 'high'
+  reasons: string[]
+  missingEvidence: string[]
+  model?: string
+  promptVersion?: string
+  createdAt?: number
 }
 
 export interface DeploymentEvent {

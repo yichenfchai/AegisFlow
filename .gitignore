@@ -28,6 +28,10 @@ backend/data/
 # Local DSH skills and workspace metadata
 .dsh/
 backend/.env
+# Local environment files at every level: docker compose auto-loads a root .env
+# and Vite loads one too, so a real secret file must never be committable.
+# The committed templates stay as .env.example.
+.env
 backend/server
 backend/server.exe
 backend/coverage.out
@@ -40,6 +44,7 @@ test-results/
 TODO.md
 HANDOFF.md
 docs/*-design.md
+# 已评审并入库的设计放 docs/design/（上面的草稿规则只匹配 docs 根目录）
 
 # 本地审查报告：只读过程产物，不入库
 reports/

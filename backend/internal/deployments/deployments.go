@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/yichenfchai/AegisFlow/backend/internal/ai"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 )
@@ -221,7 +222,10 @@ type Service struct {
 	reviewEnvironments map[string]bool
 	// policyGate reads the per-project automation policy and the latest scan
 	// verdict inside the deployment transaction. Nil disables the gate.
-	policyGate  PolicyGate
+	policyGate PolicyGate
+	// aiClient is the optional risk-assessment provider. Nil means aiMode=gate
+	// fails closed and advisory mode silently skips the assessment.
+	aiClient    *ai.Client
 	approvalTTL time.Duration
 	// Approval notifications use a transactional outbox stored in
 	// approval_notifications; an empty webhookURL disables enqueueing.

@@ -30,6 +30,13 @@ import (
 const (
 	RequiredScanVerdictNone   = "none"
 	RequiredScanVerdictPassed = "passed"
+
+	// AIMode values control the optional deployment risk assessment. off keeps
+	// the previous behavior; advisory only displays the assessment; gate blocks
+	// a high-risk deployment and fails closed when the provider is unavailable.
+	AIModeOff      = "off"
+	AIModeAdvisory = "advisory"
+	AIModeGate     = "gate"
 )
 
 // ActionUpdate is the audited action of a policy write.
@@ -50,6 +57,7 @@ type Policy struct {
 	ProjectID           string `json:"projectId"`
 	RequireReview       bool   `json:"requireReview"`
 	RequiredScanVerdict string `json:"requiredScanVerdict"`
+	AIMode              string `json:"aiMode"`
 	UpdatedBy           string `json:"updatedBy"`
 	// UpdatedByName resolves the stored actor id to a username for display; it
 	// is empty when the actor row no longer exists or no policy row is stored.
@@ -63,6 +71,7 @@ type Policy struct {
 type Input struct {
 	RequireReview       bool
 	RequiredScanVerdict string
+	AIMode              string
 }
 
 // Service reads and writes policies against PostgreSQL. The project registry
@@ -82,7 +91,7 @@ func New(db *sql.DB, registry *projects.Service) *Service {
 
 // defaultPolicy is the gate-off policy used when no row is stored.
 func defaultPolicy(projectID string) Policy {
-	return Policy{ProjectID: projectID, RequiredScanVerdict: RequiredScanVerdictNone}
+	return Policy{ProjectID: projectID, RequiredScanVerdict: RequiredScanVerdictNone, AIMode: AIModeOff}
 }
 
 // validateProjectID rejects a malformed id before any query.
@@ -93,13 +102,18 @@ func validateProjectID(projectID string) error {
 	return nil
 }
 
-// validateInput checks the enum; the boolean needs no validation.
+// validateInput checks the enums; the boolean needs no validation.
 func validateInput(input Input) error {
 	switch input.RequiredScanVerdict {
 	case RequiredScanVerdictNone, RequiredScanVerdictPassed:
-		return nil
 	default:
 		return fmt.Errorf("%w: requiredScanVerdict must be none or passed", ErrValidation)
+	}
+	switch input.AIMode {
+	case AIModeOff, AIModeAdvisory, AIModeGate:
+		return nil
+	default:
+		return fmt.Errorf("%w: aiMode must be off, advisory or gate", ErrValidation)
 	}
 }
 
@@ -156,8 +170,8 @@ func writeAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, projectID str
 	if err != nil {
 		return err
 	}
-	detail := fmt.Sprintf("projectId=%s requireReview=%t requiredScanVerdict=%s",
-		projectID, input.RequireReview, input.RequiredScanVerdict)
+	detail := fmt.Sprintf("projectId=%s requireReview=%t requiredScanVerdict=%s aiMode=%s",
+		projectID, input.RequireReview, input.RequiredScanVerdict, input.AIMode)
 	_, err = tx.ExecContext(ctx, `INSERT INTO auth_audit(id,tenant_id,created_at,actor_id,actor_username,action,object_type,object_id,result,detail,request_id)
 	 VALUES($1,$2,$3,$4,$5,$6,'policy',$7,'success',$8,$9)`,
 		id, actor.TenantID, time.Now().Unix(), actor.ID, actor.Username, ActionUpdate, projectID, detail, actor.RequestID)
@@ -192,10 +206,10 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, projectID string) (
 func readPolicy(ctx context.Context, q projects.RowQuerier, tenantID, projectID string) (Policy, error) {
 	policy := defaultPolicy(projectID)
 	var updatedByName sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT pp.require_review,pp.required_scan_verdict,pp.updated_by,u.username,pp.updated_at
+	err := q.QueryRowContext(ctx, `SELECT pp.require_review,pp.required_scan_verdict,pp.ai_mode,pp.updated_by,u.username,pp.updated_at
 	 FROM project_policies pp LEFT JOIN auth_users u ON u.id=pp.updated_by AND u.tenant_id=pp.tenant_id
 	 WHERE pp.project_id=$1 AND pp.tenant_id=$2`, projectID, tenantID).Scan(
-		&policy.RequireReview, &policy.RequiredScanVerdict, &policy.UpdatedBy, &updatedByName, &policy.UpdatedAt)
+		&policy.RequireReview, &policy.RequiredScanVerdict, &policy.AIMode, &policy.UpdatedBy, &updatedByName, &policy.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return policy, nil
 	}
@@ -211,6 +225,9 @@ func readPolicy(ctx context.Context, q projects.RowQuerier, tenantID, projectID 
 // row commit in the same transaction; the stored row is returned with the
 // updater's username so the client can render the last change.
 func (s *Service) Upsert(ctx context.Context, actor auth.Actor, projectID string, input Input) (Policy, error) {
+	if input.AIMode == "" {
+		input.AIMode = AIModeOff
+	}
 	if err := validateProjectID(projectID); err != nil {
 		return Policy{}, err
 	}
@@ -229,11 +246,11 @@ func (s *Service) Upsert(ctx context.Context, actor auth.Actor, projectID string
 		return Policy{}, err
 	}
 	now := time.Now().Unix()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO project_policies(project_id,tenant_id,require_review,required_scan_verdict,updated_by,updated_at)
-	 VALUES($1,$2,$3,$4,$5,$6)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO project_policies(project_id,tenant_id,require_review,required_scan_verdict,ai_mode,updated_by,updated_at)
+	 VALUES($1,$2,$3,$4,$5,$6,$7)
 	 ON CONFLICT (project_id) DO UPDATE SET require_review=EXCLUDED.require_review,
-	 required_scan_verdict=EXCLUDED.required_scan_verdict, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`,
-		projectID, actor.TenantID, input.RequireReview, input.RequiredScanVerdict, actor.ID, now); err != nil {
+	 required_scan_verdict=EXCLUDED.required_scan_verdict, ai_mode=EXCLUDED.ai_mode, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at`,
+		projectID, actor.TenantID, input.RequireReview, input.RequiredScanVerdict, input.AIMode, actor.ID, now); err != nil {
 		return Policy{}, err
 	}
 	if err = writeAudit(ctx, tx, actor, projectID, input); err != nil {
@@ -246,6 +263,7 @@ func (s *Service) Upsert(ctx context.Context, actor auth.Actor, projectID string
 		ProjectID:           projectID,
 		RequireReview:       input.RequireReview,
 		RequiredScanVerdict: input.RequiredScanVerdict,
+		AIMode:              input.AIMode,
 		UpdatedBy:           actor.ID,
 		UpdatedByName:       actor.Username,
 		UpdatedAt:           now,

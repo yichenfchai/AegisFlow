@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// SandboxMode mirrors the AEGIS_BUILD_SANDBOX switch from the build execution
-// design (maintained locally, not committed).
+// SandboxMode mirrors the AEGIS_BUILD_SANDBOX switch; the design and threat
+// model live in docs/design/build-execution.md.
 type SandboxMode string
 
 const (

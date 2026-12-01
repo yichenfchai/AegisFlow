@@ -56,7 +56,7 @@ export const router = createBrowserRouter([
       // 真实构建闭环：列表、详情、取消；AI 诊断尚未接入
       { path: '/builds', element: <BuildListPage /> },
       { path: '/builds/:id', element: <BuildDetailPage /> },
-      { path: '/builds/:id/diagnosis', element: <UnimplementedPage title="AI 诊断" /> },
+      { path: '/builds/:id/diagnosis', element: <BuildDetailPage diagnosisOpen /> },
 
       // 真实账号能力（所有角色）
       { path: '/account', element: <AccountSecurityPage /> },

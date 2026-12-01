@@ -207,6 +207,77 @@ function DeploymentArtifactCard({ deployment }: { deployment: Deployment }) {
   )
 }
 
+const AI_RISK_TEXT: Record<'low' | 'medium' | 'high', string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+}
+
+/**
+ * AI 风险评估卡片：只展示项目 aiMode=advisory 或 gate 时模型给出的结论，
+ * 不提供任何“放行/拒绝”操作；gate 的拒绝发生在创建部署时，由表单错误提示。
+ */
+function DeploymentAIAssessmentCard({ deployment }: { deployment: Deployment }) {
+  const assessment = deployment.aiAssessment
+  if (!assessment) return null
+  return (
+    <section
+      aria-labelledby="deployment-ai-heading"
+      data-testid="deployment-ai-assessment"
+      className="mb-space-lg rounded-lg border border-surface-container-highest bg-surface-container p-space-xl"
+    >
+      <div className="mb-space-md flex flex-wrap items-center justify-between gap-space-md">
+        <div className="flex items-center gap-space-sm">
+          <h2 id="deployment-ai-heading" className="text-title-md font-semibold">
+            AI 风险评估
+          </h2>
+          <span className="rounded-full bg-surface-container-highest px-space-sm py-0.5 text-label-sm text-outline">
+            仅供参考
+          </span>
+        </div>
+        <span
+          data-testid="deployment-ai-risk"
+          className={`rounded-full px-space-md py-0.5 text-label-md font-semibold ${
+            assessment.riskLevel === 'high'
+              ? 'bg-error/10 text-error'
+              : assessment.riskLevel === 'medium'
+                ? 'bg-warning/10 text-warning'
+                : 'bg-success/10 text-success'
+          }`}
+        >
+          风险 {AI_RISK_TEXT[assessment.riskLevel]}
+        </span>
+      </div>
+      {assessment.reasons.length > 0 && (
+        <div className="mb-space-md">
+          <p className="mb-space-xs text-label-sm text-outline">理由</p>
+          <ul className="list-disc space-y-1 pl-space-lg text-body-sm text-on-surface">
+            {assessment.reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {assessment.missingEvidence.length > 0 && (
+        <div className="mb-space-md">
+          <p className="mb-space-xs text-label-sm text-outline">缺失证据</p>
+          <ul className="list-disc space-y-1 pl-space-lg text-body-sm text-on-surface-variant">
+            {assessment.missingEvidence.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {assessment.model && (
+        <p className="text-label-sm text-outline">
+          模型 {assessment.model}
+          {assessment.createdAt ? ` · ${fmtRel(assessment.createdAt * 1000)}` : ''}
+        </p>
+      )}
+    </section>
+  )
+}
+
 /** 部署详情（真实接口）：状态、审批、事件与取消/回滚。 */
 export function DeploymentDetailPage() {
   const { user } = useSession()
@@ -420,6 +491,7 @@ export function DeploymentDetailPage() {
 
         <div className="min-w-0 space-y-space-lg">
           <DeploymentArtifactCard deployment={deployment} />
+          <DeploymentAIAssessmentCard deployment={deployment} />
           <section className="bg-surface-container rounded-lg border border-surface-container-highest p-space-xl self-start">
             <div className="flex items-center justify-between mb-space-md">
               <h2 className="text-headline-md font-semibold">事件</h2>

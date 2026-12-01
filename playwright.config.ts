@@ -72,6 +72,9 @@ export default defineConfig({
         // secrets readable for this run only, matching the disposable E2E
         // database. The secrets E2E spec needs it for create/rotate.
         AEGIS_SECRET_KEY: randomBytes(32).toString('base64'),
+        // The server has no sandbox default; the disposable E2E stack exercises
+        // the developer path, so it opts into none explicitly.
+        AEGIS_BUILD_SANDBOX: 'none',
         AEGIS_BOOTSTRAP_USERNAME: 'e2e-admin',
         AEGIS_BOOTSTRAP_PASSWORD: 'E2e-admin-password-2026',
         // Batch G2: the bootstrap administrator is a platform administrator so

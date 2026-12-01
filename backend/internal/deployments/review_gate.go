@@ -21,7 +21,7 @@ const scanVerdictPassed = "passed"
 // and the gate stays testable with a fake. A nil gate keeps the policy gate
 // disabled, which is exactly the behavior of a project without a policy row.
 type PolicyGate interface {
-	DeploymentGate(ctx context.Context, tx *sql.Tx, projectID string) (requireReview bool, requiredScanVerdict, latestScanVerdict string, err error)
+	DeploymentGate(ctx context.Context, tx *sql.Tx, projectID string) (requireReview bool, requiredScanVerdict, latestScanVerdict, aiMode string, err error)
 }
 
 // requiresReview reports whether the target environment is gated on an
@@ -40,29 +40,33 @@ func (s *Service) requiresReview(environment string) bool {
 //
 // The boolean result reports whether a project policy contributed a requirement,
 // so the caller can append policy=<projectId> to the deployment audit detail.
-func (s *Service) applyDeploymentGates(ctx context.Context, tx *sql.Tx, projectID, environment, reviewID string) (bool, error) {
+func (s *Service) applyDeploymentGates(ctx context.Context, tx *sql.Tx, projectID, environment, reviewID string) (bool, string, string, error) {
 	requireReview := s.requiresReview(environment)
 	policyApplied := false
 	requiredScanVerdict := ""
 	latestScanVerdict := ""
+	aiMode := "off"
 	if s.policyGate != nil {
-		policyRequireReview, required, latest, err := s.policyGate.DeploymentGate(ctx, tx, projectID)
+		policyRequireReview, required, latest, mode, err := s.policyGate.DeploymentGate(ctx, tx, projectID)
 		if err != nil {
-			return false, err
+			return false, "", "", err
 		}
 		requireReview = requireReview || policyRequireReview
 		requiredScanVerdict, latestScanVerdict = required, latest
-		policyApplied = policyRequireReview || required == scanVerdictPassed
+		if mode != "" {
+			aiMode = mode
+		}
+		policyApplied = policyRequireReview || required == scanVerdictPassed || aiMode != "off"
 	}
 	if err := s.requireApprovedReview(ctx, tx, projectID, environment, reviewID, requireReview); err != nil {
-		return policyApplied, err
+		return policyApplied, aiMode, latestScanVerdict, err
 	}
 	if requiredScanVerdict == scanVerdictPassed && latestScanVerdict != scanVerdictPassed {
 		// The message names the failing gate so the shared error mapping and the
 		// server log stay diagnosable without echoing any scan content.
-		return policyApplied, fmt.Errorf("%w: scan gate: latest scan verdict must be passed", ErrValidation)
+		return policyApplied, aiMode, latestScanVerdict, fmt.Errorf("%w: scan gate: latest scan verdict must be passed", ErrValidation)
 	}
-	return policyApplied, nil
+	return policyApplied, aiMode, latestScanVerdict, nil
 }
 
 // requireApprovedReview applies the deployment review gate inside the caller's

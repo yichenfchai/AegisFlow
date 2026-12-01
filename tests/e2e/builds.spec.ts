@@ -137,9 +137,18 @@ test('构建失败：非零退出码记录为失败并带退出码说明', async
   await login(page)
   const name = `e2e-fail-${Date.now()}`
   const projectId = await createProjectWithCommand(page, name, failingCommand)
-  await openLatestBuild(page, projectId)
+  const buildId = await openLatestBuild(page, projectId)
 
   await expect(page.getByTestId('build-status')).toHaveText('失败', { timeout: 20_000 })
   // 失败日志来自真实进程退出码，不是伪造的演示文案。
   await expect(page.getByText('build failed: exit status 3', { exact: true })).toBeVisible({ timeout: 20_000 })
+
+  // AI 诊断入口只在失败/取消/中断的构建上出现；provider 未配置时面板展示空态，
+  // 不会伪造诊断结果。深链复用同一详情页并自动展开面板。
+  await page.getByRole('button', { name: 'AI 诊断' }).click()
+  const panel = page.getByRole('region', { name: 'AI 诊断' })
+  await expect(panel).toBeVisible()
+  await expect(panel.getByText(/还没有诊断/)).toBeVisible()
+  await page.goto(`/builds/${buildId}/diagnosis`)
+  await expect(page.getByRole('region', { name: 'AI 诊断' })).toBeVisible()
 })

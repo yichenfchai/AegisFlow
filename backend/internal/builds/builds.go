@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yichenfchai/AegisFlow/backend/internal/ai"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/projects"
 )
@@ -84,6 +85,10 @@ type Build struct {
 	// small. Builds created before schema v22 have no stage rows and therefore
 	// omit the field as well; their command field is the whole build.
 	Stages []BuildStage `json:"stages,omitempty"`
+	// AIDiagnosis is the cached, validated model output for this build. It is
+	// filled only on the detail read (and after a diagnosis is generated);
+	// list pages omit it. Nil means no diagnosis has been requested.
+	AIDiagnosis *ai.Diagnosis `json:"aiDiagnosis,omitempty"`
 }
 
 // BuildStage is one immutable command snapshot of a build (name and command are
@@ -130,6 +135,9 @@ type Service struct {
 	maxEvents  int
 	leaseRetry time.Duration
 	sandbox    Sandbox
+	// aiClient is the optional OpenAI-compatible provider. Nil disables the
+	// diagnosis feature; the HTTP layer then answers 503.
+	aiClient *ai.Client
 	// workers is how many build executions this replica runs concurrently while
 	// it holds the deployment-wide worker lease (AEGIS_BUILD_WORKERS, default
 	// 1). The lease still allows only one replica to execute builds at a time:
@@ -614,6 +622,9 @@ func (s *Service) Get(ctx context.Context, actor auth.Actor, id string) (*Build,
 	}
 	if len(stages) > 0 {
 		build.Stages = stages
+	}
+	if err = s.attachDiagnosis(ctx, build); err != nil {
+		return nil, err
 	}
 	return build, nil
 }

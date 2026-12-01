@@ -65,9 +65,10 @@ x-api: &api
     AEGIS_TLS_CA_FILE: ${AEGIS_TLS_CA_FILE:-}
     AEGIS_TLS_INSECURE_SKIP_VERIFY: ${AEGIS_TLS_INSECURE_SKIP_VERIFY:-false}
     AEGIS_TLS_MIN_VERSION: ${AEGIS_TLS_MIN_VERSION:-1.2}
-    # Build execution. none is for local acceptance only (runs as the service
-    # account); container needs the host Docker socket, see the override snippet.
-    AEGIS_BUILD_SANDBOX: ${AEGIS_BUILD_SANDBOX:-none}
+    # Build execution. The server has no sandbox default: this variable is
+    # required. none is for local acceptance only (runs as the service account);
+    # container needs the host Docker socket, see the override snippet.
+    AEGIS_BUILD_SANDBOX: ${AEGIS_BUILD_SANDBOX:?Set AEGIS_BUILD_SANDBOX to container, user or none}
     AEGIS_BUILD_IMAGE: ${AEGIS_BUILD_IMAGE:-alpine:3.20}
     AEGIS_BUILD_CPU: ${AEGIS_BUILD_CPU:-2}
     AEGIS_BUILD_MEMORY: ${AEGIS_BUILD_MEMORY:-2g}

@@ -224,7 +224,7 @@ $psql = 'D:\AegisFlow-tools\pgsql\pgsql\bin\psql.exe'   # 或 PATH/安装位置�
 
 升级到 v19 后，第三条查询应返回 14 行，且可用 psql 复核 14 张表的 `tenant_id` 全部非空并回填到默认租户（例如 `SELECT count(*) FROM projects WHERE tenant_id IS NULL` 应为 0）。恢复 v18 备份（回滚）后同样用本节 psql 基线检查，`verify-schema` 会 `[SKIP]`/exit 2，属预期。
 
-## 负载生成与性能基准（批次 G4）
+## 负载生成与性能基准
 
 这两节面向“上线前用接近生产规模的数据演练容量/RTO/查询延迟”。脚本只操作**一次性演练库**：`generate-load.ps1` 写入合成业务数据，`benchmark.ps1` 只读目标库（`ANALYZE` 与可选 API 登录会写统计/会话/审计），并在测量完成后自行清理 dump、导出目录与恢复库。
 

@@ -92,8 +92,8 @@ var Migrations = [][]string{{
 	// Project visibility and membership (permissions design P1). Existing
 	// projects stay public; the creator becomes the first maintainer so an
 	// owner keeps access when the default visibility changes later. user_id is
-	// a denormalized actor snapshot like created_by and the audit actor — not
-	// a foreign key — so membership does not depend on auth row lifecycle
+	// a denormalized actor snapshot like created_by and the audit actor 鈥?not
+	// a foreign key 鈥?so membership does not depend on auth row lifecycle
 	// (accounts are disabled, never deleted) and the service validates the
 	// user explicitly on insert.
 	`ALTER TABLE projects ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private'))`,
@@ -108,10 +108,10 @@ var Migrations = [][]string{{
 	`INSERT INTO project_members(project_id,user_id,role,created_by,created_at)
 	 SELECT id, created_by, 'maintainer', created_by, created_at FROM projects WHERE created_by <> ''`,
 }, {
-	// Repository snapshot for the controlled executor (P3 ④c): each build keeps
+	// Repository snapshot for the controlled executor (P3 鈶): each build keeps
 	// the repoUrl it was triggered with, so editing a project later does not
 	// rewrite what a historical build says it cloned. Empty means "no
-	// repository": the command runs in an empty workspace, the pre-④c behaviour.
+	// repository": the command runs in an empty workspace, the pre-鈶 behaviour.
 	`ALTER TABLE builds ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
 }, {
 	// Deployment targets (P4 first slice): admin-only HTTP endpoints that P4
@@ -139,7 +139,7 @@ var Migrations = [][]string{{
 	`CREATE UNIQUE INDEX deployment_targets_name_lower_idx ON deployment_targets(lower(name))`,
 	`CREATE INDEX deployment_targets_status_name_idx ON deployment_targets(status, lower(name))`,
 }, {
-	// Deployment tasks (P4.2, design §2): deployments are new rows per attempt,
+	// Deployment tasks (P4.2, design 搂2): deployments are new rows per attempt,
 	// never mutated history, and snapshot the target name/endpoint/environment
 	// at trigger time so a later target rename or edit stays explainable.
 	// deployment_number is a per-project monotonic sequence allocated from
@@ -722,7 +722,7 @@ var Migrations = [][]string{{
 	`ALTER TABLE project_repo_credentials ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
 	`UPDATE project_repo_credentials c SET repo_url = p.repo_url FROM projects p WHERE p.id = c.project_id`,
 }, {
-	// Per-project/branch build cache (batch 2, "构建缓存"). project_cache_paths is
+	// Per-project/branch build cache (batch 2, "鏋勫缓缂撳瓨"). project_cache_paths is
 	// the project-level ordered glob list (0-10 relative patterns) that the worker
 	// restores before the first stage and saves after a successful build. The
 	// cache itself is deliberately not a database object: it lives only as
@@ -744,8 +744,8 @@ var Migrations = [][]string{{
 	// of scope; this batch stores an ssh_key credential (an unencrypted OpenSSH
 	// or PEM private key plus the known_hosts file that pins the server host
 	// key) in the same write-only row. The sealed payload keeps the exact
-	// existing layout — AES-256-GCM, [12-byte nonce][ciphertext+tag], AAD
-	// aegisflow:repo_credential:<project_id> — but an ssh_key row seals a small
+	// existing layout 鈥?AES-256-GCM, [12-byte nonce][ciphertext+tag], AAD
+	// aegisflow:repo_credential:<project_id> 鈥?but an ssh_key row seals a small
 	// JSON document {"private_key":...,"known_hosts":...} instead of the raw
 	// token; no column changes are needed, so the migration only relaxes the
 	// kind CHECK. The v21 CHECK was created inline, so PostgreSQL named it
@@ -756,6 +756,17 @@ var Migrations = [][]string{{
 	// it, so this is a rolling-upgrade-safe additive migration.
 	`ALTER TABLE project_repo_credentials DROP CONSTRAINT IF EXISTS project_repo_credentials_kind_check`,
 	`ALTER TABLE project_repo_credentials ADD CONSTRAINT project_repo_credentials_kind_check CHECK(kind IN ('https_token','ssh_key'))`,
+}, {
+	// AI supervision and assistance (optional, provider disabled by default).
+	// The diagnosis/assessment payloads are the validated model output, stored
+	// next to the row they describe so the advice is auditable and reloadable
+	// without a second table. ai_mode is the per-project policy: off (default),
+	// advisory (show the assessment, never block) or gate (block high risk).
+	// All three additions are nullable/defaulted and safe for a rolling
+	// upgrade; existing rows keep the previous behavior.
+	`ALTER TABLE builds ADD COLUMN ai_diagnosis JSONB`,
+	`ALTER TABLE deployments ADD COLUMN ai_assessment JSONB`,
+	`ALTER TABLE project_policies ADD COLUMN ai_mode TEXT NOT NULL DEFAULT 'off' CHECK (ai_mode IN ('off','advisory','gate'))`,
 }, {
 	// Host management (phase 1): hosts, one-time enrollment tokens and agent
 	// commands. Agents authenticate with a per-host bearer token whose SHA-256

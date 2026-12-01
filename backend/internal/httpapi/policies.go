@@ -13,7 +13,7 @@ import (
 func (s *Server) policyError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, policies.ErrValidation):
-		s.fail(c, 400, "validation_failed", "requiredScanVerdict must be none or passed, and the project id must be valid")
+		s.fail(c, 400, "validation_failed", "requiredScanVerdict must be none or passed, aiMode must be off, advisory or gate, and the project id must be valid")
 	case errors.Is(err, policies.ErrForbidden):
 		s.fail(c, 403, "forbidden", "only a project maintainer or a global admin can update the automation policy")
 	case errors.Is(err, policies.ErrNotFound):
@@ -53,6 +53,9 @@ func (s *Server) putProjectPolicy(c *gin.Context) {
 	var input struct {
 		RequireReview       *bool   `json:"requireReview"`
 		RequiredScanVerdict *string `json:"requiredScanVerdict"`
+		// AIMode is optional for backward compatibility: an omitted value keeps
+		// the previous behavior (off). New clients always send it.
+		AIMode *string `json:"aiMode"`
 	}
 	if !s.decode(c, &input) {
 		return
@@ -61,9 +64,14 @@ func (s *Server) putProjectPolicy(c *gin.Context) {
 		s.fail(c, 400, "invalid_request", "requireReview and requiredScanVerdict are required")
 		return
 	}
+	aiMode := policies.AIModeOff
+	if input.AIMode != nil {
+		aiMode = *input.AIMode
+	}
 	policy, err := s.policies.Upsert(c.Request.Context(), actorFrom(c), c.Param("id"), policies.Input{
 		RequireReview:       *input.RequireReview,
 		RequiredScanVerdict: *input.RequiredScanVerdict,
+		AIMode:              aiMode,
 	})
 	if err != nil {
 		s.policyError(c, err)

@@ -39,8 +39,14 @@ func setup(t *testing.T) {
 	for _, key := range []string{"AEGIS_HTTP_ADDR", "AEGIS_DATABASE_PATH", "AEGIS_BOOTSTRAP_USERNAME", "AEGIS_BOOTSTRAP_PASSWORD", "AEGIS_ACCESS_TTL", "AEGIS_REFRESH_TTL", "AEGIS_ALLOWED_ORIGINS", "AEGIS_COOKIE_SECURE", "AEGIS_BUILD_WORKERS", "AEGIS_BUILD_SANDBOX", "AEGIS_BUILD_IMAGE", "AEGIS_BUILD_CPU", "AEGIS_BUILD_MEMORY", "AEGIS_BUILD_PIDS", "AEGIS_BUILD_USER", "AEGIS_BUILD_DISK", "AEGIS_BUILD_CLONE", "AEGIS_BUILD_ALLOW_LOCAL_REPO", "AEGIS_ARTIFACT_DIR", "AEGIS_ARTIFACT_STORAGE", "AEGIS_ARTIFACT_S3_ENDPOINT", "AEGIS_ARTIFACT_S3_BUCKET", "AEGIS_ARTIFACT_S3_ACCESS_KEY", "AEGIS_ARTIFACT_S3_SECRET_KEY", "AEGIS_ARTIFACT_S3_REGION", "AEGIS_ARTIFACT_S3_PATH_STYLE", "AEGIS_ARTIFACT_S3_PREFIX", "AEGIS_ARTIFACT_S3_INSECURE_SKIP_VERIFY", "AEGIS_ARTIFACT_MAX_BYTES", "AEGIS_ARTIFACT_MAX_FILES", "AEGIS_ARTIFACT_RETENTION_DAYS", "AEGIS_ARTIFACT_DOWNLOAD_SECRET", "AEGIS_PUBLIC_BASE_URL", "AEGIS_ARTIFACT_DOWNLOAD_TTL", "AEGIS_BUILD_CACHE_DIR", "AEGIS_BUILD_CACHE_MAX_BYTES", "AEGIS_BUILD_CACHE_MAX_FILES", "AEGIS_AUDIT_RETENTION", "AEGIS_METRICS_ADDR", "AEGIS_SECRET_KEY", "AEGIS_SECRET_KEY_PREVIOUS", "AEGIS_DEPLOY_CHECK_TIMEOUT", "AEGIS_DEPLOY_TIMEOUT", "AEGIS_DEPLOY_HEALTH_ATTEMPTS", "AEGIS_DEPLOY_HEALTH_INTERVAL", "AEGIS_APPROVAL_TTL", "AEGIS_APPROVAL_WEBHOOK_URL", "AEGIS_APPROVAL_WEBHOOK_SECRET", "AEGIS_APPROVAL_WEBHOOK_TIMEOUT", "AEGIS_REVIEW_WEBHOOK_SECRET", "AEGIS_INGEST_WEBHOOK_SECRET", "AEGIS_DEFAULT_TENANT_SLUG", "AEGIS_TENANT_BASE_DOMAIN", "AEGIS_TLS_CA_FILE", "AEGIS_TLS_INSECURE_SKIP_VERIFY", "AEGIS_TLS_MIN_VERSION", "AEGIS_OIDC_ISSUER", "AEGIS_OIDC_CLIENT_ID", "AEGIS_OIDC_CLIENT_SECRET", "AEGIS_OIDC_REDIRECT_URL", "AEGIS_OIDC_SCOPES", "AEGIS_OIDC_AUTO_PROVISION", "AEGIS_OIDC_LABEL", "AEGIS_OIDC_DISCOVERY_TIMEOUT", "AEGIS_LDAP_URL", "AEGIS_LDAP_STARTTLS", "AEGIS_LDAP_BIND_DN", "AEGIS_LDAP_BIND_PASSWORD", "AEGIS_LDAP_BASE_DN", "AEGIS_LDAP_USER_FILTER", "AEGIS_LDAP_USERNAME_ATTRIBUTE", "AEGIS_LDAP_EMAIL_ATTRIBUTE", "AEGIS_LDAP_DISPLAY_NAME_ATTRIBUTE", "AEGIS_LDAP_GROUP_ATTRIBUTE", "AEGIS_LDAP_ADMIN_GROUPS", "AEGIS_LDAP_VIEWER_GROUPS", "AEGIS_LDAP_SYNC_ROLES", "AEGIS_LDAP_AUTO_PROVISION", "AEGIS_LDAP_LABEL", "AEGIS_LDAP_TIMEOUT", "AEGIS_SAML_ENABLED", "AEGIS_SAML_IDP_METADATA_URL", "AEGIS_SAML_IDP_METADATA_FILE", "AEGIS_SAML_ENTITY_ID", "AEGIS_SAML_ACS_PATH", "AEGIS_SAML_TENANT_SLUG", "AEGIS_SAML_EMAIL_ATTRIBUTE", "AEGIS_SAML_SP_CERT_FILE", "AEGIS_SAML_SP_KEY_FILE"} {
 		t.Setenv(key, "")
 	}
+	for _, key := range []string{"AEGIS_AI_BASE_URL", "AEGIS_AI_MODEL", "AEGIS_AI_API_KEY", "AEGIS_AI_TIMEOUT", "AEGIS_AI_MAX_INPUT_BYTES"} {
+		t.Setenv(key, "")
+	}
 	unsetEnv(t, "AEGIS_DEPLOY_APPROVAL_ENVIRONMENTS")
 	t.Setenv("AEGIS_DEPLOY_REQUIRE_REVIEW_ENVIRONMENTS", "")
+	// The sandbox mode has no default: tests opt into the developer mode
+	// explicitly, exactly like every deployment now must.
+	t.Setenv("AEGIS_BUILD_SANDBOX", "none")
 	t.Setenv("AEGIS_JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("AEGIS_BOOTSTRAP_PLATFORM_ADMIN", "")
 	t.Setenv("AEGIS_DATABASE_URL", "postgres://test:test@localhost:5432/aegis_test?sslmode=disable")
@@ -134,7 +140,7 @@ func TestBuildSandboxConfig(t *testing.T) {
 		want    BuildSandbox
 		invalid bool
 	}{
-		{"", BuildSandboxNone, false},
+		{"", "", true}, // no implicit developer fallback
 		{"none", BuildSandboxNone, false},
 		{"user", "", true}, // AEGIS_BUILD_USER is required, covered below
 		{"container", BuildSandboxContainer, false},
@@ -152,6 +158,54 @@ func TestBuildSandboxConfig(t *testing.T) {
 				if c.BuildImage != "alpine:3.20" || c.BuildCPU != "2" || c.BuildMemory != "2g" || c.BuildPids != 512 {
 					t.Fatalf("container defaults = image %q cpu %q memory %q pids %d", c.BuildImage, c.BuildCPU, c.BuildMemory, c.BuildPids)
 				}
+			}
+		})
+	}
+}
+
+// TestBuildSandboxRequiresExplicitMode pins the security default: a deployment
+// that never chose a sandbox must not start rather than silently running
+// tenant-supplied commands with the service identity.
+func TestBuildSandboxRequiresExplicitMode(t *testing.T) {
+	setup(t)
+	unsetEnv(t, "AEGIS_BUILD_SANDBOX")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AEGIS_BUILD_SANDBOX") {
+		t.Fatalf("unset AEGIS_BUILD_SANDBOX accepted: err=%v", err)
+	}
+}
+
+func TestAIConfig(t *testing.T) {
+	setup(t)
+	if c, err := Load(); err != nil || c.AI.Enabled() {
+		t.Fatalf("default AI config = %+v, err=%v", c.AI, err)
+	}
+
+	setup(t)
+	t.Setenv("AEGIS_AI_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("AEGIS_AI_MODEL", "test-model")
+	c, err := Load()
+	if err != nil || !c.AI.Enabled() || c.AI.Model != "test-model" || c.AI.Timeout != 30*time.Second || c.AI.MaxInputBytes != 65536 {
+		t.Fatalf("AI config = %+v, err=%v", c.AI, err)
+	}
+
+	setup(t)
+	t.Setenv("AEGIS_AI_BASE_URL", "http://127.0.0.1:11434/v1")
+	t.Setenv("AEGIS_AI_MODEL", "llama3")
+	if c, err := Load(); err != nil || !c.AI.Enabled() {
+		t.Fatalf("loopback AI config = %+v, err=%v", c.AI, err)
+	}
+
+	for _, tc := range []struct{ name, base, model string }{
+		{"plain http off loopback", "http://api.example.com/v1", "test-model"},
+		{"missing model", "https://api.example.com/v1", ""},
+		{"model without base", "", "test-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t)
+			t.Setenv("AEGIS_AI_BASE_URL", tc.base)
+			t.Setenv("AEGIS_AI_MODEL", tc.model)
+			if _, err := Load(); err == nil {
+				t.Fatal("expected validation error")
 			}
 		})
 	}
