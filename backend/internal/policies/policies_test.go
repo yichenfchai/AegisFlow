@@ -105,7 +105,7 @@ func TestPolicyDefaultsAndVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get default policy: %v", err)
 	}
-	want := Policy{ProjectID: public.ID, RequireReview: false, RequiredScanVerdict: RequiredScanVerdictNone}
+	want := Policy{ProjectID: public.ID, RequireReview: false, RequiredScanVerdict: RequiredScanVerdictNone, AIMode: AIModeOff}
 	if policy != want {
 		t.Fatalf("default policy = %+v, want %+v", policy, want)
 	}
@@ -185,7 +185,7 @@ func TestUpsertAuthorizationAuditAndDefaults(t *testing.T) {
 		}
 	}
 	detail := policyAuditDetail(t, db, project.ID)
-	wantDetail := "projectId=" + project.ID + " requireReview=true requiredScanVerdict=passed"
+	wantDetail := "projectId=" + project.ID + " requireReview=true requiredScanVerdict=passed aiMode=off"
 	if detail != wantDetail {
 		t.Fatalf("audit detail = %q, want %q", detail, wantDetail)
 	}
