@@ -20,22 +20,27 @@ type fakePolicyGate struct {
 	requireReview       bool
 	requiredScanVerdict string
 	latestScanVerdict   string
+	aiMode              string
 	err                 error
 	// projectIDs records the project argument of every call so a test can prove
 	// the gate is read for the deployment's own project.
 	projectIDs []string
 }
 
-func (f *fakePolicyGate) DeploymentGate(_ context.Context, _ *sql.Tx, projectID string) (bool, string, string, error) {
+func (f *fakePolicyGate) DeploymentGate(_ context.Context, _ *sql.Tx, projectID string) (bool, string, string, string, error) {
 	f.projectIDs = append(f.projectIDs, projectID)
 	if f.err != nil {
-		return false, "", "", f.err
+		return false, "", "", "", f.err
 	}
 	required := f.requiredScanVerdict
 	if required == "" {
 		required = "none"
 	}
-	return f.requireReview, required, f.latestScanVerdict, nil
+	mode := f.aiMode
+	if mode == "" {
+		mode = "off"
+	}
+	return f.requireReview, required, f.latestScanVerdict, mode, nil
 }
 
 // policyGateService builds a service with an explicit gate and no environment

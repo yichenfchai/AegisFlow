@@ -154,7 +154,7 @@ func TestProjectPolicyHTTP(t *testing.T) {
 	if err := db.QueryRow(`SELECT detail FROM auth_audit WHERE action='policy.update' AND object_type='policy' AND object_id=$1`, projectID).Scan(&detail); err != nil {
 		t.Fatal(err)
 	}
-	wantDetail := fmt.Sprintf("projectId=%s requireReview=true requiredScanVerdict=passed", projectID)
+	wantDetail := fmt.Sprintf("projectId=%s requireReview=true requiredScanVerdict=passed aiMode=off", projectID)
 	if detail != wantDetail {
 		t.Fatalf("audit detail = %q, want %q", detail, wantDetail)
 	}

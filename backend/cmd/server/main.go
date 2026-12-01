@@ -434,7 +434,7 @@ func run(logger *slog.Logger) error {
 		// deployment carries an artifact snapshot. The pipeline returns ok=false
 		// while the feature is unconfigured, so the payload stays metadata-only.
 		ArtifactLinks: pipeline,
-	})
+	}).WithAI(aiClient)
 	// Metrics are opt-in and live on their own listener: the public API origin
 	// must not expose deployment-wide counters, and scraping needs no session.
 	var monitoring *metrics.Registry

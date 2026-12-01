@@ -1594,6 +1594,13 @@ func (s *Server) deploymentError(c *gin.Context, err error) {
 		s.fail(c, 404, "not_found", "resource not found")
 	case errors.Is(err, deployments.ErrForbidden):
 		s.fail(c, 403, "forbidden", "the caller may see this project but not deploy to it")
+	case errors.Is(err, deployments.ErrAIGateBlocked):
+		// The model's reasons are advisory text, not secrets: the gate error
+		// already limits them to three short lines.
+		s.fail(c, 400, "ai_gate_blocked", err.Error())
+	case errors.Is(err, deployments.ErrAIUnavailable):
+		s.logger.ErrorContext(c.Request.Context(), "ai deployment assessment failed", "requestId", requestID(c), "error", err)
+		s.fail(c, 503, "ai_unavailable", "AI risk assessment is unavailable")
 	default:
 		s.logger.ErrorContext(c.Request.Context(), "deployment request failed", "requestId", requestID(c), "error", err)
 		s.fail(c, 500, "internal_error", "internal server error")

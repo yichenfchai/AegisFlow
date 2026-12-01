@@ -172,6 +172,12 @@ test('项目策略审查门禁：requireReview=true 时部署必须关联已批�
   await expect(page.getByText(/自动化策略已保存/)).toBeVisible()
   await expect(page.getByText('要求', { exact: true })).toBeVisible()
 
+  // AI 模式是策略的一部分：advisory 不改变部署行为，但必须能保存。
+  await expect(page.getByLabel('AI 部署评估')).toBeVisible()
+  await page.getByLabel('AI 部署评估').selectOption('advisory')
+  await page.getByRole('button', { name: '保存策略' }).click()
+  await expect(page.getByText(/自动化策略已保存/)).toBeVisible()
+
   const targetId = await createStagingTarget(page, `policy-review-target-${suffix}`)
 
   // 部署表单出现中文策略提示；未关联审查创建会得到后端 400 → 中文错误。

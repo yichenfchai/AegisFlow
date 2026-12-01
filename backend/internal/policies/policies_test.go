@@ -81,7 +81,7 @@ func deploymentGate(t *testing.T, s *Service, projectID string) (bool, string, s
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	requireReview, required, latest, err := s.DeploymentGate(context.Background(), tx, projectID)
+	requireReview, required, latest, _, err := s.DeploymentGate(context.Background(), tx, projectID)
 	if err != nil {
 		t.Fatalf("deployment gate: %v", err)
 	}
