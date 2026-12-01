@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams } from 'react-router'
 import { Button, PageHeader } from '@/components/ui/DataTable'
 import { StatusBadge } from '@/components/ui/Badge'
 import { LogViewer } from '@/components/domain/LogViewer'
+import { BuildDiagnosisPanel } from './BuildDiagnosisPanel'
 import {
   buildsAPI,
   BUILD_STATUS_TEXT,
@@ -436,7 +437,7 @@ function useBuildStream(buildID: string, onBuild: (build: Build) => void) {
 }
 
 /** 构建详情（真实接口）：状态、命令快照、触发信息与游标累积的日志流。 */
-export function BuildDetailPage() {
+export function BuildDetailPage({ diagnosisOpen = false }: { diagnosisOpen?: boolean }) {
   const { id = '' } = useParams<{ id: string }>()
   const { user } = useSession()
   const canWrite = user?.role === 'admin' || user?.role === 'member'
@@ -445,6 +446,8 @@ export function BuildDetailPage() {
   const [actionError, setActionError] = useState('')
   const [cancelling, setCancelling] = useState(false)
   const [retrying, setRetrying] = useState(false)
+  const [highlightSeq, setHighlightSeq] = useState<number | undefined>(undefined)
+  const [diagnosisVisible, setDiagnosisVisible] = useState(diagnosisOpen)
 
   const { data: build, isLoading, error } = useQuery({
     queryKey: ['build', id],
@@ -467,6 +470,7 @@ export function BuildDetailPage() {
   })
 
   const terminal = build ? isTerminal(build.status) : false
+  const canDiagnose = build?.status === 'failed' || build?.status === 'cancelled' || build?.status === 'interrupted'
   // 产物行在 succeeded 之前写入，所以状态一到终态即可读取；构建列表/详情的
   // 轮询与 SSE 状态帧会触发该查询。失败/取消的构建不请求（服务端本来就为空）。
   const artifacts = useQuery({
@@ -610,7 +614,37 @@ export function BuildDetailPage() {
         </div>
 
         <div className="space-y-space-sm">
-          <LogViewer lines={lines} running={!terminal} live={live} title={build.command} maxHeight={560} />
+          {canDiagnose && (
+            <div className="flex items-center justify-between gap-space-md">
+              <span className="text-body-sm text-outline">模型会读取阶段和脱敏后的日志尾部，只给建议。</span>
+              <button
+                type="button"
+                className="shrink-0 text-label-md text-primary hover:underline"
+                onClick={() => setDiagnosisVisible((visible) => !visible)}
+              >
+                {diagnosisVisible ? '收起 AI 诊断' : 'AI 诊断'}
+              </button>
+            </div>
+          )}
+          {canDiagnose && diagnosisVisible && build && (
+            <BuildDiagnosisPanel
+              buildId={build.id}
+              onAnchor={(seq) => {
+                setHighlightSeq(seq)
+                document
+                  .getElementById(`log-line-${seq}`)
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              }}
+            />
+          )}
+          <LogViewer
+            lines={lines}
+            running={!terminal}
+            live={live}
+            title={build.command}
+            maxHeight={560}
+            highlightSeq={highlightSeq}
+          />
           {logError && (
             <p role="alert" className="text-body-sm text-error">
               {logError}

@@ -756,6 +756,17 @@ var Migrations = [][]string{{
 	// it, so this is a rolling-upgrade-safe additive migration.
 	`ALTER TABLE project_repo_credentials DROP CONSTRAINT IF EXISTS project_repo_credentials_kind_check`,
 	`ALTER TABLE project_repo_credentials ADD CONSTRAINT project_repo_credentials_kind_check CHECK(kind IN ('https_token','ssh_key'))`,
+}, {
+	// AI supervision and assistance (optional, provider disabled by default).
+	// The diagnosis/assessment payloads are the validated model output, stored
+	// next to the row they describe so the advice is auditable and reloadable
+	// without a second table. ai_mode is the per-project policy: off (default),
+	// advisory (show the assessment, never block) or gate (block high risk).
+	// All three additions are nullable/defaulted and safe for a rolling
+	// upgrade; existing rows keep the previous behavior.
+	`ALTER TABLE builds ADD COLUMN ai_diagnosis JSONB`,
+	`ALTER TABLE deployments ADD COLUMN ai_assessment JSONB`,
+	`ALTER TABLE project_policies ADD COLUMN ai_mode TEXT NOT NULL DEFAULT 'off' CHECK (ai_mode IN ('off','advisory','gate'))`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

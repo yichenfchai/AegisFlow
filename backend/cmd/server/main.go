@@ -15,6 +15,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
+	"github.com/yichenfchai/AegisFlow/backend/internal/ai"
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
 	"github.com/yichenfchai/AegisFlow/backend/internal/builds"
 	"github.com/yichenfchai/AegisFlow/backend/internal/config"
@@ -288,6 +289,20 @@ func run(logger *slog.Logger) error {
 	// AEGIS_SECRET_KEY seals them; without it Set/Clear answer 503 while
 	// metadata reads stay available.
 	repoCredentials := repoauth.New(db, registry, repoauth.Options{SecretKey: cfg.SecretKey})
+	// The AI provider is optional. A nil client leaves every diagnosis route
+	// closed (503) and is the default for deployments that set no AEGIS_AI_*.
+	aiClient := ai.New(ai.Config{
+		BaseURL:       cfg.AI.BaseURL,
+		APIKey:        cfg.AI.APIKey,
+		Model:         cfg.AI.Model,
+		Timeout:       cfg.AI.Timeout,
+		MaxInputBytes: cfg.AI.MaxInputBytes,
+	}, cfg.TLS.ClientConfig)
+	if aiClient == nil {
+		logger.Info("ai provider disabled", "reason", "AEGIS_AI_BASE_URL is not set")
+	} else {
+		logger.Info("ai provider enabled", "model", cfg.AI.Model)
+	}
 	pipeline := builds.New(db, registry).WithSandbox(builds.Sandbox{
 		Mode:   builds.SandboxMode(cfg.BuildSandbox),
 		Image:  cfg.BuildImage,
@@ -302,7 +317,8 @@ func run(logger *slog.Logger) error {
 		// no URL in deploy payloads and the public endpoint answers 503.
 		WithArtifactDistribution(cfg.ArtifactDownloadSecret, cfg.PublicBaseURL, cfg.ArtifactDownloadTTL).
 		// An unset AEGIS_BUILD_CACHE_DIR keeps restore and save disabled.
-		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles)
+		WithBuildCache(cfg.BuildCacheDir, cfg.BuildCacheMaxBytes, cfg.BuildCacheMaxFiles).
+		WithAI(aiClient)
 	// Artifact storage backend: the local directory keeps the pre-S3 behavior and
 	// its unset directory disables collection/download; the s3 backend streams to
 	// the configured bucket and needs no local directory. Both share the same
