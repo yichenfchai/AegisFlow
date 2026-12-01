@@ -20,7 +20,7 @@
 
 ## [1.0.0] - 2026-11-30
 
-首个正式发布版本，汇总当前 main 上已交付的能力。产物与校验方式见 [RELEASING.md](RELEASING.md)，
+首个正式发布版本，汇总 1.0.0 包含的能力。产物与校验方式见 [RELEASING.md](RELEASING.md)，
 部署与升级见 [deploy/README.md](deploy/README.md)。
 
 ### Added
