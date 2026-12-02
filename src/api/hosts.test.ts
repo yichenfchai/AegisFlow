@@ -48,4 +48,26 @@ describe('hostsAPI', () => {
       body: JSON.stringify({ ttlSeconds: 3600 }),
     })
   })
+
+  it('queues a typed command on the encoded host id', async () => {
+    const command = {
+      id: 'cmd-1',
+      kind: 'service.restart',
+      payload: { name: 'nginx.service' },
+      status: 'pending',
+      createdAt: 1_790_000_000,
+      startedAt: 0,
+      finishedAt: 0,
+      expiresAt: 1_790_000_300,
+    }
+    apiRequestMock.mockResolvedValueOnce(command)
+    await hostsAPI.queueCommand('host/1', {
+      kind: 'service.restart',
+      payload: { name: 'nginx.service' },
+    })
+    expect(apiRequestMock).toHaveBeenCalledWith('/hosts/host%2F1/commands', {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'service.restart', payload: { name: 'nginx.service' } }),
+    })
+  })
 })

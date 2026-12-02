@@ -5,6 +5,7 @@ import { StatusBadge } from '@/components/ui/Badge'
 import { errorText } from '@/api/errors'
 import { fmtRel } from '@/api/format'
 import { hostsAPI, type HostCommand } from '@/api/hosts'
+import { HostActions } from './HostActions'
 
 function metricText(metrics: Record<string, unknown>): { label: string; value: string }[] {
   const labels: Record<string, string> = {
@@ -100,13 +101,14 @@ export function HostDetailPage() {
           <div className="mt-space-xs text-body-md">{data.lastSeenAt ? fmtRel(data.lastSeenAt * 1000) : '—'}</div>
         </div>
       </div>
+      <HostActions hostId={id} online={data.online} />
       <h2 className="mb-space-md text-headline-md font-semibold">命令记录</h2>
       {commands.error ? (
         <p role="alert" className="py-space-lg text-body-md text-error">
           {errorText(commands.error, '加载命令记录失败')}
         </p>
       ) : (
-        <DataTable columns={columns} rows={commands.data?.items ?? []} empty="还没有命令；服务与容器操作将在下一阶段接入。" />
+        <DataTable columns={columns} rows={commands.data?.items ?? []} empty="还没有命令；在上方选择进程、服务或容器并刷新列表。" />
       )}
       <Link to="/hosts" className="mt-space-lg inline-block text-body-sm text-primary hover:underline">
         返回主机列表

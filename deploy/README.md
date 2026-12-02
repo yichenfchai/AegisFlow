@@ -244,6 +244,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ops/import-tenan
 
 2026-11-29 在 1.52 GB 数据集上实测：全库备份约 40s，恢复约 23s，`ANALYZE` 与代表性查询见内部报告。该数字只验证流程，不代表生产 RTO；GB 级以上部署应按接近生产的数据量重新演练，并预留 `workers × AEGIS_BUILD_DISK` 的临时空间和产物/缓存容量。
 
+## 主机 Agent
+
+主机 Agent 使用一次性注册令牌出站注册，之后每 15 秒心跳并领取管理员白名单命令（systemd/Windows 服务、进程、Docker 容器）。Linux 用 systemd unit，Windows 用 LocalSystem 服务；安装、升级、卸载与权限边界见 [主机 Agent 安装](agent/README.md)。Agent 不开放入站端口，也不提供远程终端或文件管理。
+
 ## 测试与 CI
 
 后端真实集成测试需要 `AEGIS_TEST_DATABASE_URL` 与 `AEGIS_TEST_REDIS_URL`，在 `backend` 目录运行 `go test ./...`；E2E 需要 `AEGIS_E2E_DATABASE_URL` 与 `AEGIS_E2E_REDIS_URL`，详见 [backend/README.md](../backend/README.md)「验证」。

@@ -41,6 +41,7 @@ export const NAV_GROUPS: NavGroup[] = [
     title: '运行与治理',
     items: [
       { label: '主机', to: '/hosts', icon: 'dns', adminOnly: true },
+      { label: 'Kubernetes', to: '/k8s', icon: 'grid_view', adminOnly: true },
       { label: '部署目标', to: '/deploy-targets', icon: 'dns', adminOnly: true },
       { label: '攻击防御', to: '/defense', icon: 'security', adminOnly: true },
       { label: '自动化审计', to: '/audit', icon: 'policy' },

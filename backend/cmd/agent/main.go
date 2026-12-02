@@ -147,11 +147,21 @@ func main() {
 		}
 		return
 	}
+	if handled, serviceErr := runAsServiceIfNeeded(client, cfg, interval); handled {
+		if serviceErr != nil {
+			log.Fatal(serviceErr)
+		}
+		return
+	}
+	runAgent(ctx, client, cfg, interval)
+}
+
+func runAgent(ctx context.Context, client *http.Client, cfg config, interval time.Duration) {
 	log.Printf("agent started; server=%s host=%s interval=%s", cfg.ServerURL, cfg.HostID, interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if err = heartbeat(ctx, client, cfg, &interval); err != nil && ctx.Err() == nil {
+		if err := heartbeat(ctx, client, cfg, &interval); err != nil && ctx.Err() == nil {
 			log.Printf("heartbeat failed: %v", err)
 		}
 		select {
