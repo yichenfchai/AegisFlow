@@ -121,6 +121,30 @@ provider 只收到构建元数据和已脱敏的日志尾部，不收到构建�
 
 策略写接口的 `aiMode` 可选（旧客户端省略时为 `off`），取值只能是 `off`/`advisory`/`gate`。
 
+## 主机管理（Phase 1 + Phase 2 命令通道）
+
+主机管理第一阶段交付「可注册、可心跳、只读可见」的最小闭环；第二阶段增加管理员下发白名单动作、Agent 执行并回报结果。
+
+- **模型**：schema v29 新增 `hosts`、`host_enrollment_tokens`、`host_agents`、`host_commands`。主机按租户隔离；`hosts.metrics` / `hosts.inventory` 是 Agent 上报的有界 JSON 快照（分别 ≤64 KiB / 128 KiB，只存对象，不含凭据）。
+- **注册**：管理员 `POST /api/v1/hosts/enrollment-tokens` 生成一次性令牌（默认 1h，可选 60–86400s），只返回一次；Agent 用 `POST /api/v1/agent/enroll` 换取每主机 Bearer token，平台只存 SHA-256 哈希。令牌重放返回 401。
+- **心跳**：`POST /api/v1/agent/heartbeat` 使用 Agent Bearer token，上报 Agent 版本、指标与清单，并领取待执行命令。90 秒内收到心跳视为在线。
+- **命令通道**：管理员 `POST /api/v1/hosts/{id}/commands` 下发白名单动作；`GET /api/v1/hosts/{id}/commands` 查看状态与结果。服务端和 Agent 双重校验同一份 `internal/hostcommand` 类型化 payload，不接受 shell 字符串、未知字段或选项注入；命令默认 5 分钟过期。
+- **已支持动作**：`service.list/start/stop/restart`、`process.list/kill`、`container.list/start/stop/restart/logs`。Linux 服务走 `systemctl` 固定参数；Windows 服务走 SCM API（需要 LocalSystem/管理员权限）；进程 kill 拒绝 PID 1/0 与 Agent 自身；Docker 通过固定参数的 `docker` CLI 执行（主机需安装 docker CLI）。
+- **管理端**：`GET /api/v1/hosts`、`GET /api/v1/hosts/{id}`、`GET /api/v1/hosts/{id}/commands` 仅管理员可读；前端 `/hosts` 展示在线状态、系统/Agent 版本、CPU/内存与最后心跳，并可生成注册命令。
+- **Agent**：`backend/cmd/agent` 同时支持 Linux/Windows 构建。Agent 只主动出站连接，不开放入站端口、不提供远程 shell；配置中只保存服务地址、主机 ID 与 Agent token，文件权限 0600。Linux 采集 CPU/内存/磁盘/负载/进程数，Windows 采集内存/磁盘，CPU 采集在后续阶段补齐。
+- **已知边界**：Docker 依赖主机安装 CLI（后续切换到 Engine API）；Windows 服务控制需要管理员权限；主机详情页提供进程/服务/容器列表与受控动作（扩缩容不适用于主机容器）；systemd unit / Windows Service 安装脚本见 [deploy/agent](../deploy/agent/README.md)。
+
+## Kubernetes 管理（Phase 3）
+
+Phase 3 增加显式注册的 Kubernetes 集群管理，不引入 client-go，直接使用集群 REST API：
+
+- **模型**：schema v30 的 `k8s_clusters` 保存 API Server、名称、状态和检查结果；Bearer token 与可选 CA bundle 用 AES-256-GCM 加密（AAD 绑定集群 id），任何读取接口都不返回凭据。写入需要 `AEGIS_SECRET_KEY`，未配置时写入返回 503。
+- **注册**：管理员 `POST /api/v1/k8s/clusters`，API Server 必须是 https；仅回环地址允许 http 开发集群。创建前会调用 `GET /version` 验证连接与凭据，成功后记录 `lastCheckOk`。
+- **只读**：`GET /api/v1/k8s/clusters`、集群详情、`/check`、namespace、Deployment/StatefulSet/DaemonSet、Pod 列表。Pod 日志通过 `GET .../pods/{pod}/logs?tailLines=10..1000` 读取，最多保留 64 KiB。
+- **受控动作**：Deployment/StatefulSet 扩缩容（`replicas` 0–1000）、Deployment/StatefulSet/DaemonSet 滚动重启（仅 patch `kubectl.kubernetes.io/restartedAt` 注解）。**没有**任意 manifest apply、kubectl、exec 或文件操作。
+- **授权与审计**：所有 K8s 路由仅管理员可用；集群创建/删除/检查、扩缩容、重启、日志读取写 `auth_audit`，detail 只记录集群/namespace/workload/pod 名称与参数，不记录 token、CA 或日志正文。
+- **已知边界**：前端 `/k8s` 集群列表与详情页已接入（注册、检查、namespace/工作负载/Pod 列表、扩缩容、滚动重启、Pod 日志）；集群 CA 轮换需要删除后重新注册；UPSTREAM 403/不可达分别映射为 502 `k8s_forbidden` / `k8s_unavailable`。
+
 ## 架构
 
 - `cmd/server`：配置、连接池、迁移、HTTP 服务与 worker 生命周期。

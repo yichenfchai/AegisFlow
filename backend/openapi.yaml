@@ -1952,6 +1952,703 @@ paths:
                   requestId: { $ref: '#/components/schemas/RequestID' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts:
+    get:
+      tags: [Hosts]
+      operationId: listHosts
+      summary: List managed hosts (admin only)
+      description: |
+        Hosts are tenant-scoped and ordered newest first. online is computed from
+        the last heartbeat (90 seconds). metrics and inventory are bounded JSON
+        snapshots reported by the agent and never contain credentials.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Host list
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Host' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/enrollment-tokens:
+    post:
+      tags: [Hosts]
+      operationId: createHostEnrollmentToken
+      summary: Mint a one-time host enrollment token (admin only)
+      description: |
+        The token is returned once and expires after ttlSeconds (default 3600,
+        60–86400). The agent exchanges it for a per-host Bearer token at
+        POST /api/v1/agent/enroll; replaying an enrollment token returns 401.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostEnrollmentTokenInput' }
+      responses:
+        '201':
+          description: Enrollment token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostEnrollmentToken' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/{hostId}:
+    get:
+      tags: [Hosts]
+      operationId: getHost
+      summary: Read a managed host (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: hostId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Host detail
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/Host' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/hosts/{hostId}/commands:
+    get:
+      tags: [Hosts]
+      operationId: listHostCommands
+      summary: List commands queued for a host (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: hostId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Command history, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/HostCommand' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Hosts]
+      operationId: queueHostCommand
+      summary: Queue an allowlisted command for a host (admin only)
+      description: |
+        Only the closed kind allowlist is accepted. The payload is typed per
+        kind (service name, pid, container id/name, log tail); shell strings and
+        unknown fields are rejected. The agent re-validates the payload before
+        executing it and reports the result through the agent result route.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: hostId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostCommandInput' }
+      responses:
+        '202':
+          description: Command queued
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostCommand' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/enroll:
+    post:
+      tags: [Agent]
+      operationId: enrollHost
+      summary: Exchange a one-time enrollment token for a host agent token
+      description: |
+        The one-time enrollment token is the credential (no user session). The
+        response contains the per-host agent token exactly once; only its SHA-256
+        hash is stored. Replaying the same enrollment token returns 401.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostEnrollInput' }
+      responses:
+        '201':
+          description: Host enrolled
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostEnrollResult' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/heartbeat:
+    post:
+      tags: [Agent]
+      operationId: hostHeartbeat
+      summary: Agent heartbeat with metrics and inventory
+      description: |
+        The Bearer token is the per-host agent token issued by enrollment, not a
+        user session. The response also carries pending commands, which move to
+        running on this call and must be completed through the result route.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostHeartbeatInput' }
+      responses:
+        '200':
+          description: Heartbeat accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/HostHeartbeatResult' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/agent/commands/{commandId}/result:
+    post:
+      tags: [Agent]
+      operationId: completeHostCommand
+      summary: Report a host command result
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: commandId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostCommandResultInput' }
+      responses:
+        '200':
+          description: Result recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status: { type: string, enum: [ok] }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters:
+    get:
+      tags: [Kubernetes]
+      operationId: listK8sClusters
+      summary: List registered Kubernetes clusters (admin only)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Cluster list
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/K8sCluster' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Kubernetes]
+      operationId: createK8sCluster
+      summary: Register a Kubernetes cluster (admin only)
+      description: |
+        The API server must be https (plain http is accepted only for loopback
+        development clusters). The Bearer token and optional CA bundle are
+        validated by calling GET /version, sealed with AES-256-GCM bound to the
+        row id and never returned. AEGIS_SECRET_KEY is required; without it the
+        route answers 503.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K8sClusterInput' }
+      responses:
+        '201':
+          description: Cluster registered
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/K8sCluster' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}:
+    get:
+      tags: [Kubernetes]
+      operationId: getK8sCluster
+      summary: Read a registered cluster (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Cluster
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data: { $ref: '#/components/schemas/K8sCluster' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Kubernetes]
+      operationId: deleteK8sCluster
+      summary: Delete a registered cluster (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status: { type: string, enum: [deleted] }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/check:
+    post:
+      tags: [Kubernetes]
+      operationId: checkK8sCluster
+      summary: Probe a cluster's /version endpoint (admin only)
+      description: The check result is stored on the cluster row and audited. An unreachable cluster returns 200 with reachable=false and the recorded error, so the UI can display the last check.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Check result
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [cluster, reachable]
+                    properties:
+                      cluster: { $ref: '#/components/schemas/K8sCluster' }
+                      reachable: { type: boolean }
+                      error: { type: string }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces:
+    get:
+      tags: [Kubernetes]
+      operationId: listK8sNamespaces
+      summary: List namespaces (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Namespaces
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/K8sNamespace' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces/{namespace}/workloads:
+    get:
+      tags: [Kubernetes]
+      operationId: listK8sWorkloads
+      summary: List Deployments, StatefulSets or DaemonSets (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+        - name: kind
+          in: query
+          required: true
+          schema: { type: string, enum: [deployment, statefulset, daemonset] }
+      responses:
+        '200':
+          description: Workloads
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/K8sWorkload' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces/{namespace}/pods:
+    get:
+      tags: [Kubernetes]
+      operationId: listK8sPods
+      summary: List Pods in a namespace (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+      responses:
+        '200':
+          description: Pods
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/K8sPod' }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces/{namespace}/workloads/{kind}/{name}/restart:
+    post:
+      tags: [Kubernetes]
+      operationId: restartK8sWorkload
+      summary: Trigger a rolling restart (admin only)
+      description: Patches only the pod-template restartedAt annotation; no arbitrary manifest is accepted.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+        - name: kind
+          in: path
+          required: true
+          schema: { type: string, enum: [deployment, statefulset, daemonset] }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+      responses:
+        '200':
+          description: Restart requested
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status: { type: string, enum: [restarted] }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces/{namespace}/workloads/{kind}/{name}/scale:
+    post:
+      tags: [Kubernetes]
+      operationId: scaleK8sWorkload
+      summary: Scale a Deployment or StatefulSet (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+        - name: kind
+          in: path
+          required: true
+          schema: { type: string, enum: [deployment, statefulset] }
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K8sScaleInput' }
+      responses:
+        '200':
+          description: Scale requested
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [status]
+                    properties:
+                      status: { type: string, enum: [scaled] }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/k8s/clusters/{clusterId}/namespaces/{namespace}/pods/{pod}/logs:
+    get:
+      tags: [Kubernetes]
+      operationId: getK8sPodLogs
+      summary: Read bounded Pod logs (admin only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: clusterId
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: namespace
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+        - name: pod
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 253 }
+        - name: container
+          in: query
+          required: false
+          schema: { type: string, maxLength: 253 }
+        - name: tailLines
+          in: query
+          required: false
+          schema: { type: integer, minimum: 10, maximum: 1000, default: 200 }
+      responses:
+        '200':
+          description: Log tail
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, requestId]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [pod, logs]
+                    properties:
+                      pod: { type: string }
+                      logs: { type: string }
+                  requestId: { $ref: '#/components/schemas/RequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/deployment-targets:
     get:
       tags: [DeploymentTargets]
@@ -4703,6 +5400,175 @@ components:
         name: { type: string }
         environment: { type: string, enum: [development, staging, production] }
         endpoint: { type: string }
+    K8sCluster:
+      type: object
+      additionalProperties: false
+      required: [id, name, apiServer, status, lastCheckAt, lastCheckOk, lastCheckDetail, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, maxLength: 253 }
+        apiServer: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        lastCheckAt: { type: integer, format: int64 }
+        lastCheckOk: { type: boolean }
+        lastCheckDetail: { type: string }
+        createdAt: { type: integer, format: int64 }
+        updatedAt: { type: integer, format: int64 }
+    K8sClusterInput:
+      type: object
+      additionalProperties: false
+      required: [name, apiServer, token]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 253 }
+        apiServer: { type: string, description: https origin; loopback http is allowed for development }
+        token: { type: string, maxLength: 4096, description: Bearer token for the cluster API; write-only }
+        caPem: { type: string, maxLength: 49152, description: Optional PEM CA bundle }
+    K8sNamespace:
+      type: object
+      additionalProperties: false
+      required: [name, status]
+      properties:
+        name: { type: string }
+        status: { type: string }
+    K8sWorkload:
+      type: object
+      additionalProperties: false
+      required: [kind, namespace, name, desiredReplicas, readyReplicas, available, images]
+      properties:
+        kind: { type: string, enum: [deployment, statefulset, daemonset] }
+        namespace: { type: string }
+        name: { type: string }
+        desiredReplicas: { type: integer, minimum: 0 }
+        readyReplicas: { type: integer, minimum: 0 }
+        available: { type: boolean }
+        images: { type: array, items: { type: string } }
+    K8sPod:
+      type: object
+      additionalProperties: false
+      required: [name, namespace, phase, node, ready, restarts]
+      properties:
+        name: { type: string }
+        namespace: { type: string }
+        phase: { type: string }
+        node: { type: string }
+        ready: { type: boolean }
+        restarts: { type: integer, minimum: 0 }
+    K8sScaleInput:
+      type: object
+      additionalProperties: false
+      required: [replicas]
+      properties:
+        replicas: { type: integer, minimum: 0, maximum: 1000 }
+    Host:
+      type: object
+      additionalProperties: false
+      required: [id, name, hostname, os, arch, agentVersion, address, online, lastSeenAt, metrics, inventory, createdAt, updatedAt]
+      properties:
+        id: { type: string }
+        name: { type: string, maxLength: 128 }
+        hostname: { type: string, maxLength: 255 }
+        os: { type: string, maxLength: 64 }
+        arch: { type: string, maxLength: 64 }
+        agentVersion: { type: string, maxLength: 64 }
+        address: { type: string, maxLength: 128 }
+        online: { type: boolean, description: True when the last heartbeat is within 90 seconds }
+        lastSeenAt: { type: integer, format: int64, description: Unix seconds; 0 before the first heartbeat }
+        metrics: { type: object, additionalProperties: true, description: Bounded agent-reported snapshot; never credentials }
+        inventory: { type: object, additionalProperties: true, description: Bounded agent-reported inventory snapshot; never credentials }
+        createdAt: { type: integer, format: int64 }
+        updatedAt: { type: integer, format: int64 }
+    HostEnrollmentTokenInput:
+      type: object
+      additionalProperties: false
+      properties:
+        ttlSeconds:
+          type: integer
+          format: int64
+          minimum: 60
+          maximum: 86400
+          default: 3600
+          description: Lifetime of the one-time enrollment token
+    HostEnrollmentToken:
+      type: object
+      additionalProperties: false
+      required: [id, token, expiresAt]
+      properties:
+        id: { type: string }
+        token: { type: string, description: Plaintext enrollment token, returned exactly once }
+        expiresAt: { type: integer, format: int64, description: Unix seconds }
+    HostEnrollInput:
+      type: object
+      additionalProperties: false
+      required: [token, name]
+      properties:
+        token: { type: string, minLength: 20, maxLength: 200 }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        hostname: { type: string, maxLength: 255 }
+        os: { type: string, maxLength: 64 }
+        arch: { type: string, maxLength: 64 }
+        agentVersion: { type: string, maxLength: 64 }
+        address: { type: string, maxLength: 128 }
+    HostEnrollResult:
+      type: object
+      additionalProperties: false
+      required: [hostId, agentToken, heartbeatIntervalSeconds]
+      properties:
+        hostId: { type: string }
+        agentToken: { type: string, description: Per-host Bearer token, returned exactly once }
+        heartbeatIntervalSeconds: { type: integer, minimum: 1 }
+    HostHeartbeatInput:
+      type: object
+      additionalProperties: false
+      required: [agentVersion]
+      properties:
+        agentVersion: { type: string, maxLength: 64 }
+        metrics: { type: object, additionalProperties: true, maxProperties: 256 }
+        inventory: { type: object, additionalProperties: true, maxProperties: 512 }
+    HostHeartbeatResult:
+      type: object
+      additionalProperties: false
+      required: [commands]
+      properties:
+        commands:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/HostCommand' }
+    HostCommand:
+      type: object
+      additionalProperties: false
+      required: [id, kind, payload, status, createdAt, startedAt, finishedAt, expiresAt]
+      properties:
+        id: { type: string }
+        kind: { type: string, description: Allowlisted action kind; unknown kinds are rejected by the agent }
+        payload: { type: object, additionalProperties: true }
+        status: { type: string, enum: [pending, running, succeeded, failed, expired] }
+        result: { type: object, additionalProperties: true }
+        error: { type: string, maxLength: 500 }
+        createdAt: { type: integer, format: int64 }
+        startedAt: { type: integer, format: int64 }
+        finishedAt: { type: integer, format: int64 }
+        expiresAt: { type: integer, format: int64 }
+    HostCommandInput:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [service.list, service.start, service.stop, service.restart, process.list, process.kill, container.list, container.start, container.stop, container.restart, container.logs]
+        payload:
+          type: object
+          additionalProperties: true
+          description: Typed per kind; shell strings and unknown fields are rejected
+        ttlSeconds: { type: integer, format: int64, minimum: 60, maximum: 1800, default: 300 }
+    HostCommandResultInput:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [succeeded, failed] }
+        result: { type: object, additionalProperties: true }
+        error: { type: string, maxLength: 500 }
     DeploymentTarget:
       type: object
       additionalProperties: false
@@ -5225,8 +6091,8 @@ components:
         createdAt: { type: integer, format: int64, description: Unix seconds }
         actorId: { type: string, description: Empty for system rows }
         actorUsername: { type: string }
-        action: { type: string, enum: [auth.login, user.create, user.password_change, user.password_reset, user.disable, user.enable, user.role_change, session.revoke, session.revoke_all, project.create, project.update, project.archive, project.unarchive, project.member_add, project.member_update, project.member_remove, project.repo_credential.set, project.repo_credential.clear, build.trigger, build.cancel, build.retry, build.diagnose, deployment_target.create, deployment_target.update, deployment_target.remove, deployment_target.check, deployment.create, deployment.cancel, deployment.rollback, approval.request, approval.approve, approval.reject, approval.expire, review.request, review.approve, review.reject, review.cancel, security_event.ack, knowledge.create, knowledge.update, knowledge.delete, secret.create, secret.update, secret.delete, policy.update] }
-        objectType: { type: string, enum: [user, session, project, build, deployment_target, deployment, approval, review, security_event, knowledge_doc, secret, policy] }
+        action: { type: string, enum: [auth.login, user.create, user.password_change, user.password_reset, user.disable, user.enable, user.role_change, session.revoke, session.revoke_all, project.create, project.update, project.archive, project.unarchive, project.member_add, project.member_update, project.member_remove, project.repo_credential.set, project.repo_credential.clear, build.trigger, build.cancel, build.retry, build.diagnose, deployment_target.create, deployment_target.update, deployment_target.remove, deployment_target.check, deployment.create, deployment.cancel, deployment.rollback, approval.request, approval.approve, approval.reject, approval.expire, review.request, review.approve, review.reject, review.cancel, security_event.ack, knowledge.create, knowledge.update, knowledge.delete, secret.create, secret.update, secret.delete, policy.update, host.enrollment_token.create, host.enroll, host.command.queue, host.command.complete, k8s.cluster.create, k8s.cluster.delete, k8s.cluster.check, k8s.workload.scale, k8s.workload.restart, k8s.pod.logs] }
+        objectType: { type: string, enum: [user, session, project, build, deployment_target, deployment, approval, review, security_event, knowledge_doc, secret, policy, host, host_enrollment_token, host_command, k8s_cluster, k8s_workload, k8s_pod] }
         objectId: { type: string }
         result: { type: string, enum: [success, failure] }
         detail: { type: string, description: Safe context such as role transitions or revoked counts; never secrets }
@@ -5317,6 +6183,16 @@ components:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     InternalError:
       description: Internal error; error.code is internal_error, no sensitive implementation details
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    ServiceUnavailable:
+      description: A required dependency is not configured; error.code is k8s_not_configured or dependencies_unavailable
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    BadGateway:
+      description: The upstream Kubernetes API is unavailable or rejected the service credential; error.code is k8s_unavailable or k8s_forbidden
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }

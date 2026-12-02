@@ -89,6 +89,16 @@ SSO 登录复用与密码登录相同的 session/refresh/审计路径；审计 d
 - 过期会话与 refresh 历史每小时清理一次，启动时先执行一次。
 - 密码登录失败只进结构化日志，不进审计表；限流拒绝同样只记日志。
 
+## 主机 Agent 身份（Phase 1）
+
+主机 Agent 不是用户会话，不能调用任何 `/api/v1` 用户接口：
+
+- 注册：`POST /api/v1/agent/enroll` 由一次性注册令牌授权；令牌由管理员通过 `POST /api/v1/hosts/enrollment-tokens` 生成，只显示一次，默认 1 小时过期，使用后立即失效。
+- 心跳与命令结果：`/api/v1/agent/heartbeat`、`/api/v1/agent/commands/{id}/result` 只接受 `Authorization: Bearer <agent token>`；agent token 每主机独立，服务端只保存 SHA-256 哈希。
+- Agent 身份固定绑定自己的主机和租户，不能读写其他主机；主机列表、详情、注册令牌与命令记录仅管理员可用。
+- Agent 只出站连接，不开放入站端口；Phase 1 不接受任意 shell，未知命令动作会被拒绝并回报失败。
+- 注册、主机纳管与命令完成写入 `auth_audit`，detail 只包含主机名/命令 kind/状态，不包含令牌、指标原文或命令输出。
+
 ## 开发与验收
 
 - 登录与鉴权始终调用真实后端，不提供 mock JWT、演示账号或 JSON refresh 通道。

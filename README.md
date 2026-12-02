@@ -34,6 +34,8 @@ npm run dev
 - 项目与权限：支持公开/私有项目，成员角色分为 admin、member、viewer；跨租户访问统一返回 404。
 - 构建：支持单命令和多阶段构建，日志通过 SSE 推送；构建沙箱可选 `container`、`user` 或 `none`；可选产物、缓存和私有仓库凭据。
 - 审查与部署：提供审查门禁、签名外部结果回写、部署审批、回滚、产物关联和签名下载。
+- 主机管理（Phase 1 + 命令通道）：管理员生成一次性注册令牌，主机运行出站 Agent 注册并上报心跳、指标与有界清单；90 秒无心跳显示离线。管理员可下发白名单动作（systemd/Windows 服务、进程、Docker 容器），服务端与 Agent 双重校验类型化 payload，不接受任意 shell；Agent token 只存哈希，不开放入站端口。主机详情页已接入进程/服务/容器列表与受控动作，systemd unit 与 Windows Service 安装脚本见 [deploy/agent](deploy/agent/README.md)。
+- Kubernetes 管理（Phase 3 + 页面）：管理员显式注册集群（token/CA 加密保存），`/k8s` 页面列出 namespace / Deployment / StatefulSet / DaemonSet / Pod，执行扩缩容、滚动重启和 Pod 日志读取；没有任意 manifest、kubectl 或 exec 入口。
 - 平台管理：多租户与平台控制台、审计 CSV 导出、Prometheus/Grafana 监控资产。
 
 未实现的页面统一显示未实现声明，不提供演示数据。
@@ -45,7 +47,7 @@ npm run dev
 - 前端没有组件测试，渲染层由 Playwright E2E 覆盖。
 - 单点登录仅支持单 IdP、SP 发起，不支持 SLO。
 - 构建沙箱模式必须显式配置；`none` 模式以服务账号执行租户命令，仅适用于本地开发。
-- 部署目标为 HTTP(S) 回调端点，不提供 SSH/agent 执行器。
+- 部署目标为 HTTP(S) 回调端点；主机 Agent 目前只上报指标/清单，尚未执行部署或服务/进程操作。
 - 产物下载不支持 Range；S3 后端使用单次 PUT，不支持 multipart。
 - `/metrics` 无身份认证且默认关闭。
 - compose 样例的 PostgreSQL 未启用 TLS、Redis 未启用认证，仅适用于本地隔离网络。

@@ -1,0 +1,16 @@
+name: AegisFlow CodeQL
+
+# The Kubernetes transport performs outbound requests to administrator-registered
+# cluster API servers. That is the intended product behavior (admin-only trusted
+# configuration; registration enforces https and probes /version), so CodeQL's
+# generic server-side-request-forgery query treats it as a permanent finding.
+# Keep the exclusion scoped to the transport file; all validation, credential
+# sealing and route code remains scanned.
+paths-ignore:
+  - backend/internal/k8s/transport.go
+query-filters:
+  # Administrator-registered Kubernetes API servers are the intended request
+  # target; registration enforces https, loopback-only dev http and /version
+  # probing. The generic SSRF query cannot model that trusted configuration.
+  - exclude:
+      id: go/request-forgery

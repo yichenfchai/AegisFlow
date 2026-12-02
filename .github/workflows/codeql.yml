@@ -59,6 +59,7 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          config-file: ./.github/codeql/codeql-config.yml
       # backend is its own Go module, so the manual build runs there rather
       # than at the repository root (which has no go.mod).
       - name: Build Go for CodeQL

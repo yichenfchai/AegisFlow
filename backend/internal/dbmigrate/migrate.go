@@ -92,8 +92,8 @@ var Migrations = [][]string{{
 	// Project visibility and membership (permissions design P1). Existing
 	// projects stay public; the creator becomes the first maintainer so an
 	// owner keeps access when the default visibility changes later. user_id is
-	// a denormalized actor snapshot like created_by and the audit actor — not
-	// a foreign key — so membership does not depend on auth row lifecycle
+	// a denormalized actor snapshot like created_by and the audit actor 鈥?not
+	// a foreign key 鈥?so membership does not depend on auth row lifecycle
 	// (accounts are disabled, never deleted) and the service validates the
 	// user explicitly on insert.
 	`ALTER TABLE projects ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public','private'))`,
@@ -108,10 +108,10 @@ var Migrations = [][]string{{
 	`INSERT INTO project_members(project_id,user_id,role,created_by,created_at)
 	 SELECT id, created_by, 'maintainer', created_by, created_at FROM projects WHERE created_by <> ''`,
 }, {
-	// Repository snapshot for the controlled executor (P3 ④c): each build keeps
+	// Repository snapshot for the controlled executor (P3 鈶): each build keeps
 	// the repoUrl it was triggered with, so editing a project later does not
 	// rewrite what a historical build says it cloned. Empty means "no
-	// repository": the command runs in an empty workspace, the pre-④c behaviour.
+	// repository": the command runs in an empty workspace, the pre-鈶 behaviour.
 	`ALTER TABLE builds ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
 }, {
 	// Deployment targets (P4 first slice): admin-only HTTP endpoints that P4
@@ -139,7 +139,7 @@ var Migrations = [][]string{{
 	`CREATE UNIQUE INDEX deployment_targets_name_lower_idx ON deployment_targets(lower(name))`,
 	`CREATE INDEX deployment_targets_status_name_idx ON deployment_targets(status, lower(name))`,
 }, {
-	// Deployment tasks (P4.2, design §2): deployments are new rows per attempt,
+	// Deployment tasks (P4.2, design 搂2): deployments are new rows per attempt,
 	// never mutated history, and snapshot the target name/endpoint/environment
 	// at trigger time so a later target rename or edit stays explainable.
 	// deployment_number is a per-project monotonic sequence allocated from
@@ -722,7 +722,7 @@ var Migrations = [][]string{{
 	`ALTER TABLE project_repo_credentials ADD COLUMN repo_url TEXT NOT NULL DEFAULT ''`,
 	`UPDATE project_repo_credentials c SET repo_url = p.repo_url FROM projects p WHERE p.id = c.project_id`,
 }, {
-	// Per-project/branch build cache (batch 2, "构建缓存"). project_cache_paths is
+	// Per-project/branch build cache (batch 2, "鏋勫缓缂撳瓨"). project_cache_paths is
 	// the project-level ordered glob list (0-10 relative patterns) that the worker
 	// restores before the first stage and saves after a successful build. The
 	// cache itself is deliberately not a database object: it lives only as
@@ -744,8 +744,8 @@ var Migrations = [][]string{{
 	// of scope; this batch stores an ssh_key credential (an unencrypted OpenSSH
 	// or PEM private key plus the known_hosts file that pins the server host
 	// key) in the same write-only row. The sealed payload keeps the exact
-	// existing layout — AES-256-GCM, [12-byte nonce][ciphertext+tag], AAD
-	// aegisflow:repo_credential:<project_id> — but an ssh_key row seals a small
+	// existing layout 鈥?AES-256-GCM, [12-byte nonce][ciphertext+tag], AAD
+	// aegisflow:repo_credential:<project_id> 鈥?but an ssh_key row seals a small
 	// JSON document {"private_key":...,"known_hosts":...} instead of the raw
 	// token; no column changes are needed, so the migration only relaxes the
 	// kind CHECK. The v21 CHECK was created inline, so PostgreSQL named it
@@ -767,6 +767,78 @@ var Migrations = [][]string{{
 	`ALTER TABLE builds ADD COLUMN ai_diagnosis JSONB`,
 	`ALTER TABLE deployments ADD COLUMN ai_assessment JSONB`,
 	`ALTER TABLE project_policies ADD COLUMN ai_mode TEXT NOT NULL DEFAULT 'off' CHECK (ai_mode IN ('off','advisory','gate'))`,
+}, {
+	// Host management (phase 1): hosts, one-time enrollment tokens and agent
+	// commands. Agents authenticate with a per-host bearer token whose SHA-256
+	// hash is stored here; the plaintext token is returned only once at
+	// enrollment. Metrics and inventory are bounded JSON snapshots, never
+	// credentials or command output.
+	`CREATE TABLE hosts (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+	 name TEXT NOT NULL,
+	 hostname TEXT NOT NULL DEFAULT '',
+	 os TEXT NOT NULL DEFAULT '',
+	 arch TEXT NOT NULL DEFAULT '',
+	 agent_version TEXT NOT NULL DEFAULT '',
+	 address TEXT NOT NULL DEFAULT '',
+	 metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 inventory JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 last_seen_at BIGINT NOT NULL DEFAULT 0,
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 updated_at BIGINT NOT NULL)`,
+	`CREATE INDEX hosts_tenant_created_idx ON hosts(tenant_id, created_at, id)`,
+	`CREATE TABLE host_enrollment_tokens (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	 token_hash TEXT NOT NULL UNIQUE,
+	 expires_at BIGINT NOT NULL,
+	 used_at BIGINT NOT NULL DEFAULT 0,
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL)`,
+	`CREATE INDEX host_enrollment_tenant_idx ON host_enrollment_tokens(tenant_id, created_at, id)`,
+	`CREATE TABLE host_agents (
+	 host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+	 token_hash TEXT NOT NULL UNIQUE,
+	 created_at BIGINT NOT NULL,
+	 last_used_at BIGINT NOT NULL DEFAULT 0)`,
+	`CREATE TABLE host_commands (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+	 host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+	 kind TEXT NOT NULL,
+	 payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+	 status TEXT NOT NULL CHECK(status IN ('pending','running','succeeded','failed','expired')),
+	 result JSONB,
+	 error TEXT NOT NULL DEFAULT '',
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 started_at BIGINT NOT NULL DEFAULT 0,
+	 finished_at BIGINT NOT NULL DEFAULT 0,
+	 expires_at BIGINT NOT NULL)`,
+	`CREATE INDEX host_commands_host_status_idx ON host_commands(host_id, status, created_at, id)`,
+	`CREATE INDEX host_commands_tenant_created_idx ON host_commands(tenant_id, created_at, id)`,
+}, {
+	// Kubernetes clusters (phase 3). The API server credential (Bearer token and
+	// optional CA bundle) is sealed with AES-256-GCM and bound to the row id;
+	// no plaintext credential is stored or returned. Operations are explicit
+	// REST calls (list/restart/scale/logs), never arbitrary manifests.
+	`CREATE TABLE k8s_clusters (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+	 name TEXT NOT NULL,
+	 api_server TEXT NOT NULL,
+	 credential_cipher BYTEA NOT NULL,
+	 status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')),
+	 last_check_at BIGINT NOT NULL DEFAULT 0,
+	 last_check_ok INTEGER NOT NULL DEFAULT 0 CHECK(last_check_ok IN (0,1)),
+	 last_check_detail TEXT NOT NULL DEFAULT '',
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 updated_at BIGINT NOT NULL)`,
+	`CREATE UNIQUE INDEX k8s_clusters_tenant_name_idx ON k8s_clusters(tenant_id, lower(name))`,
+	`CREATE INDEX k8s_clusters_tenant_created_idx ON k8s_clusters(tenant_id, created_at, id)`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped
