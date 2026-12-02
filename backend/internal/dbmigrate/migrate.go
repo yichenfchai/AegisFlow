@@ -819,6 +819,26 @@ var Migrations = [][]string{{
 	 expires_at BIGINT NOT NULL)`,
 	`CREATE INDEX host_commands_host_status_idx ON host_commands(host_id, status, created_at, id)`,
 	`CREATE INDEX host_commands_tenant_created_idx ON host_commands(tenant_id, created_at, id)`,
+}, {
+	// Kubernetes clusters (phase 3). The API server credential (Bearer token and
+	// optional CA bundle) is sealed with AES-256-GCM and bound to the row id;
+	// no plaintext credential is stored or returned. Operations are explicit
+	// REST calls (list/restart/scale/logs), never arbitrary manifests.
+	`CREATE TABLE k8s_clusters (
+	 id TEXT PRIMARY KEY,
+	 tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+	 name TEXT NOT NULL,
+	 api_server TEXT NOT NULL,
+	 credential_cipher BYTEA NOT NULL,
+	 status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','disabled')),
+	 last_check_at BIGINT NOT NULL DEFAULT 0,
+	 last_check_ok INTEGER NOT NULL DEFAULT 0 CHECK(last_check_ok IN (0,1)),
+	 last_check_detail TEXT NOT NULL DEFAULT '',
+	 created_by TEXT NOT NULL,
+	 created_at BIGINT NOT NULL,
+	 updated_at BIGINT NOT NULL)`,
+	`CREATE UNIQUE INDEX k8s_clusters_tenant_name_idx ON k8s_clusters(tenant_id, lower(name))`,
+	`CREATE INDEX k8s_clusters_tenant_created_idx ON k8s_clusters(tenant_id, created_at, id)`,
 }}
 
 // Apply brings the schema to the latest version under a transaction-scoped

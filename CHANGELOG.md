@@ -10,6 +10,7 @@
 
 - 待发布变更记录在此节；发布 PR 必须把本节内容移入新的 `## [X.Y.Z]` 版本节后再打 tag。
 - **主机管理 Phase 1 + 命令通道**：新增 Agent 模式的主机纳管（schema v29）：一次性注册令牌、每主机 Bearer token（仅存哈希）、心跳与指标/清单上报、90 秒在线判定、管理员只读主机列表/详情/命令记录，以及 Linux/Windows Agent。Phase 2 增加管理员下发白名单命令（systemd/Windows 服务启停与重启、进程列表与 kill、Docker 容器列表/启停/重启/日志），服务端与 Agent 双重校验类型化 payload，不接受任意 shell；Docker 依赖主机 docker CLI，Windows 服务控制需要管理员权限。`/hosts` 管理页先支持注册与只读查看，动作面板在 Phase 4 整合。
+- **Kubernetes 管理 Phase 3**：schema v30 新增 `k8s_clusters`，集群 token/CA 以 AES-256-GCM 加密保存，仅管理员可注册/检查/删除；支持 namespace、Deployment/StatefulSet/DaemonSet、Pod 列表，Deployment/StatefulSet 扩缩容，工作负载滚动重启和 Pod 日志（≤64 KiB）。没有任意 manifest、kubectl 或 exec；K8s 前端页面在 Phase 4。
 - **可选 AI 构建诊断与部署风险评估**：配置 OpenAI 兼容 provider（本地模型或云 API）后，失败、取消或中断的构建可生成原因、建议与日志锚点；项目策略新增 `aiMode`（off/advisory/gate），advisory 展示部署风险评估，gate 拦截高风险部署并在模型不可用时 fail-closed。默认关闭；只发送构建/部署元数据与已脱敏日志尾部，不发送命令/环境变量/凭据；诊断只做建议，不改变构建状态。
 
 ### Changed

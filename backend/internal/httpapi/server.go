@@ -22,6 +22,7 @@ import (
 	"github.com/yichenfchai/AegisFlow/backend/internal/builds"
 	"github.com/yichenfchai/AegisFlow/backend/internal/deployments"
 	"github.com/yichenfchai/AegisFlow/backend/internal/hosts"
+	"github.com/yichenfchai/AegisFlow/backend/internal/k8s"
 	"github.com/yichenfchai/AegisFlow/backend/internal/knowledge"
 	"github.com/yichenfchai/AegisFlow/backend/internal/metrics"
 	"github.com/yichenfchai/AegisFlow/backend/internal/oidc"
@@ -71,6 +72,9 @@ type Server struct {
 	// creation and command history are admin-only; agent routes authenticate
 	// with a per-host bearer token instead of a user session.
 	hosts *hosts.Service
+	// k8s is the explicitly registered Kubernetes cluster service. Every
+	// operation is admin-only and uses a sealed cluster credential.
+	k8s *k8s.Service
 	// secrets is the admin-only write-only secret store; values are never
 	// returned by any handler.
 	secrets *secrets.Service
@@ -167,6 +171,9 @@ type Options struct {
 	// Hosts enables the admin host inventory and the agent enrollment,
 	// heartbeat and command-result routes; nil fails closed with 503.
 	Hosts *hosts.Service
+	// K8s enables the admin Kubernetes cluster and workload routes; nil fails
+	// closed with 503.
+	K8s *k8s.Service
 	// Secrets enables the admin-only secret-store routes; nil fails closed with
 	// 503. A non-nil store without an encryption key still serves metadata and
 	// answers 503 secrets_not_configured on create/rotate.
@@ -241,7 +248,7 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 		defaultTenantID = tenants.DefaultID
 	}
 	s := &Server{auth: service, projects: opts.Projects, builds: opts.Builds, deployments: opts.Deployments, reviews: opts.Reviews,
-		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, hosts: opts.Hosts, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
+		scans: opts.Scans, securityEvents: opts.SecurityEvents, knowledge: opts.Knowledge, hosts: opts.Hosts, k8s: opts.K8s, secrets: opts.Secrets, repoCredentials: opts.RepoCredentials, policies: opts.Policies,
 		platform: opts.Platform,
 		oidc:     opts.OIDC,
 		saml:     opts.SAML,
@@ -391,6 +398,21 @@ func New(service *auth.Service, logger *slog.Logger, ready func(context.Context)
 	agentRoutes.POST("/enroll", s.enrollHost)
 	agentRoutes.POST("/heartbeat", s.agentAuthenticate(), s.heartbeatHost)
 	agentRoutes.POST("/commands/:id/result", s.agentAuthenticate(), s.completeHostCommand)
+	// Kubernetes clusters are admin-managed trusted configuration. Operations
+	// are explicit REST calls against the registered API server: list, restart,
+	// scale and bounded pod logs; there is no manifest apply or exec route.
+	k8sRoutes := api.Group("/k8s/clusters", s.authenticate(), s.requireAdmin())
+	k8sRoutes.GET("", s.listK8sClusters)
+	k8sRoutes.POST("", s.createK8sCluster)
+	k8sRoutes.GET("/:id", s.getK8sCluster)
+	k8sRoutes.DELETE("/:id", s.deleteK8sCluster)
+	k8sRoutes.POST("/:id/check", s.checkK8sCluster)
+	k8sRoutes.GET("/:id/namespaces", s.listK8sNamespaces)
+	k8sRoutes.GET("/:id/namespaces/:namespace/workloads", s.listK8sWorkloads)
+	k8sRoutes.GET("/:id/namespaces/:namespace/pods", s.listK8sPods)
+	k8sRoutes.POST("/:id/namespaces/:namespace/workloads/:kind/:name/restart", s.restartK8sWorkload)
+	k8sRoutes.POST("/:id/namespaces/:namespace/workloads/:kind/:name/scale", s.scaleK8sWorkload)
+	k8sRoutes.GET("/:id/namespaces/:namespace/pods/:pod/logs", s.k8sPodLogs)
 	// Deployment targets and approvals are global administrative objects; the
 	// deploy tasks below them are authorized per project by the service.
 	// Deployment targets are admin-managed, but the active target options are
