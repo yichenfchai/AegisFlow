@@ -580,6 +580,9 @@ func (s *Service) request(ctx context.Context, actor auth.Actor, id, method, pat
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
+	// lgtm[go/request-forgery] The API server origin is an administrator-
+	// registered trusted endpoint; registration requires https (loopback http
+	// only in development) and a successful /version probe before it is stored.
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, trimText(err.Error(), 300))
@@ -615,6 +618,9 @@ func (s *Service) ping(ctx context.Context, apiServer, token, caPEM string) erro
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
+	// lgtm[go/request-forgery] The API server origin is an administrator-
+	// registered trusted endpoint; registration requires https (loopback http
+	// only in development) and a successful /version probe before it is stored.
 	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, trimText(err.Error(), 300))
