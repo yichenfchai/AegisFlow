@@ -261,11 +261,9 @@ func heartbeat(ctx context.Context, client *http.Client, cfg config, interval *t
 		return err
 	}
 	for _, command := range response.Data.Commands {
-		// Phase 1 has no executable action types. Reporting the command as
-		// failed is deliberate: silently pretending success would make the
-		// control plane believe an action happened.
+		result := executeCommand(ctx, command)
 		_ = postJSON(client, cfg.ServerURL+"/api/v1/agent/commands/"+url.PathEscape(command.ID)+"/result",
-			cfg.AgentToken, commandResult{Status: "failed", Error: "command kind not supported by this agent build"}, nil)
+			cfg.AgentToken, result, nil)
 	}
 	return nil
 }

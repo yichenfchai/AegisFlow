@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yichenfchai/AegisFlow/backend/internal/auth"
+	"github.com/yichenfchai/AegisFlow/backend/internal/hostcommand"
 )
 
 var (
@@ -27,6 +28,7 @@ const (
 	// the enrollment handshake. Command completion is audited separately.
 	ActionEnrollmentTokenCreate = "host.enrollment_token.create"
 	ActionHostEnroll            = "host.enroll"
+	ActionHostCommandQueue      = "host.command.queue"
 	ActionHostCommandComplete   = "host.command.complete"
 
 	// DefaultOnlineWindow is how long after the last heartbeat a host is shown
@@ -473,6 +475,65 @@ func (s *Service) GetHost(ctx context.Context, actor auth.Actor, hostID string) 
 		return Host{}, ErrNotFound
 	}
 	return host, err
+}
+
+// QueueCommand validates a typed allowlisted action and queues it for the next
+// heartbeat. The agent re-validates the payload before executing it.
+func (s *Service) QueueCommand(ctx context.Context, actor auth.Actor, hostID, kind string, payload json.RawMessage, ttl time.Duration) (Command, error) {
+	if actor.ID == "" || actor.TenantID == "" {
+		return Command{}, ErrUnauthorized
+	}
+	normalized, err := hostcommand.Normalize(kind, payload)
+	if err != nil {
+		return Command{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if strings.TrimSpace(hostID) == "" || len(hostID) > 128 {
+		return Command{}, fmt.Errorf("%w: host id is invalid", ErrValidation)
+	}
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	if ttl < time.Minute || ttl > 30*time.Minute {
+		return Command{}, fmt.Errorf("%w: ttl must be between 1m and 30m", ErrValidation)
+	}
+	commandID, err := newID()
+	if err != nil {
+		return Command{}, err
+	}
+	now := s.nowUnix()
+	command := Command{
+		ID:        commandID,
+		Kind:      kind,
+		Payload:   normalized,
+		Status:    "pending",
+		CreatedAt: now,
+		ExpiresAt: s.now().Add(ttl).Unix(),
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Command{}, err
+	}
+	defer tx.Rollback()
+	var exists int
+	if err = tx.QueryRowContext(ctx, `SELECT 1 FROM hosts WHERE id=$1 AND tenant_id=$2`, hostID, actor.TenantID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return Command{}, ErrNotFound
+	}
+	if err != nil {
+		return Command{}, err
+	}
+	if _, err = tx.ExecContext(ctx,
+		`INSERT INTO host_commands(id,tenant_id,host_id,kind,payload,status,result,error,created_by,created_at,started_at,finished_at,expires_at)
+		 VALUES($1,$2,$3,$4,$5,'pending',NULL,'',$6,$7,0,0,$8)`,
+		commandID, actor.TenantID, hostID, kind, normalized, actor.ID, now, command.ExpiresAt); err != nil {
+		return Command{}, err
+	}
+	if err = writeAudit(ctx, tx, actor, ActionHostCommandQueue, "host_command", commandID, "success", "kind="+kind+" host="+hostID); err != nil {
+		return Command{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Command{}, err
+	}
+	return command, nil
 }
 
 func (s *Service) ListCommands(ctx context.Context, actor auth.Actor, hostID string) ([]Command, error) {

@@ -140,13 +140,67 @@ func TestHostEnrollmentHeartbeatAndRBAC(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("list commands = %d %s", w.Code, w.Body.String())
 	}
+	if w = request(h, "POST", "/api/v1/hosts/"+enrolled.Data.HostID+"/commands", `{"kind":"service.restart","payload":{"name":"nginx.service"}}`, memberToken); w.Code != 403 {
+		t.Fatalf("member queue command = %d", w.Code)
+	}
+	if w = request(h, "POST", "/api/v1/hosts/"+enrolled.Data.HostID+"/commands", `{"kind":"shell.exec","payload":{}}`, adminToken); w.Code != 400 {
+		t.Fatalf("unknown command kind = %d %s", w.Code, w.Body.String())
+	}
+	w = request(h, "POST", "/api/v1/hosts/"+enrolled.Data.HostID+"/commands", `{"kind":"service.restart","payload":{"name":"nginx.service"}}`, adminToken)
+	if w.Code != 202 {
+		t.Fatalf("queue command = %d %s", w.Code, w.Body.String())
+	}
+	var queued struct {
+		Data hosts.Command `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued.Data.ID == "" || queued.Data.Kind != "service.restart" || queued.Data.Status != "pending" {
+		t.Fatalf("queued command = %+v", queued.Data)
+	}
+	w = request(h, "POST", "/api/v1/agent/heartbeat", heartbeat, enrolled.Data.AgentToken)
+	if w.Code != 200 {
+		t.Fatalf("heartbeat after queue = %d %s", w.Code, w.Body.String())
+	}
+	var delivered struct {
+		Data hosts.HeartbeatResult `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &delivered); err != nil {
+		t.Fatal(err)
+	}
+	if len(delivered.Data.Commands) != 1 || delivered.Data.Commands[0].ID != queued.Data.ID || delivered.Data.Commands[0].Status != "running" {
+		t.Fatalf("delivered commands = %+v", delivered.Data.Commands)
+	}
+	w = request(h, "POST", "/api/v1/agent/commands/"+queued.Data.ID+"/result", `{"status":"succeeded","result":{"ok":true}}`, enrolled.Data.AgentToken)
+	if w.Code != 200 {
+		t.Fatalf("command result = %d %s", w.Code, w.Body.String())
+	}
+	if w = request(h, "POST", "/api/v1/agent/commands/"+queued.Data.ID+"/result", `{"status":"succeeded"}`, enrolled.Data.AgentToken); w.Code != 404 {
+		t.Fatalf("replayed command result = %d", w.Code)
+	}
+	w = request(h, "GET", "/api/v1/hosts/"+enrolled.Data.HostID+"/commands", "", adminToken)
+	if w.Code != 200 {
+		t.Fatalf("list commands after completion = %d", w.Code)
+	}
+	var history struct {
+		Data struct {
+			Items []hosts.Command `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Data.Items) != 1 || history.Data.Items[0].Status != "succeeded" {
+		t.Fatalf("command history = %+v", history.Data.Items)
+	}
 
 	// Audit rows are written in the same transaction as enrollment.
 	var auditCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_audit WHERE action IN ($1,$2)`, hosts.ActionEnrollmentTokenCreate, hosts.ActionHostEnroll).Scan(&auditCount); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_audit WHERE action IN ($1,$2,$3,$4)`, hosts.ActionEnrollmentTokenCreate, hosts.ActionHostEnroll, hosts.ActionHostCommandQueue, hosts.ActionHostCommandComplete).Scan(&auditCount); err != nil {
 		t.Fatal(err)
 	}
-	if auditCount < 2 {
-		t.Fatalf("audit rows = %d, want at least 2", auditCount)
+	if auditCount < 4 {
+		t.Fatalf("audit rows = %d, want at least 4", auditCount)
 	}
 }

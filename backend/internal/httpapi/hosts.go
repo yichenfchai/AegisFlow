@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -63,6 +64,28 @@ func (s *Server) getHost(c *gin.Context) {
 		return
 	}
 	s.respond(c, 200, host)
+}
+
+func (s *Server) queueHostCommand(c *gin.Context) {
+	if s.hosts == nil {
+		s.fail(c, 503, "dependencies_unavailable", "dependencies unavailable")
+		return
+	}
+	var input struct {
+		Kind       string          `json:"kind"`
+		Payload    json.RawMessage `json:"payload"`
+		TTLSeconds int64           `json:"ttlSeconds"`
+	}
+	if !s.decodeWithLimit(c, &input, 40<<10, "40 KiB") {
+		return
+	}
+	ttl := time.Duration(input.TTLSeconds) * time.Second
+	command, err := s.hosts.QueueCommand(c.Request.Context(), actorFrom(c), c.Param("id"), input.Kind, input.Payload, ttl)
+	if err != nil {
+		s.hostError(c, err)
+		return
+	}
+	s.respond(c, 202, command)
 }
 
 func (s *Server) listHostCommands(c *gin.Context) {

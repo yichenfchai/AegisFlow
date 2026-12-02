@@ -121,16 +121,18 @@ provider 只收到构建元数据和已脱敏的日志尾部，不收到构建�
 
 策略写接口的 `aiMode` 可选（旧客户端省略时为 `off`），取值只能是 `off`/`advisory`/`gate`。
 
-## 主机管理（Phase 1）
+## 主机管理（Phase 1 + Phase 2 命令通道）
 
-主机管理的第一阶段交付「可注册、可心跳、只读可见」的最小闭环，为后续 systemd/Windows 服务、进程、Docker 与 K8s 动作提供身份和命令通道。
+主机管理第一阶段交付「可注册、可心跳、只读可见」的最小闭环；第二阶段增加管理员下发白名单动作、Agent 执行并回报结果。
 
 - **模型**：schema v29 新增 `hosts`、`host_enrollment_tokens`、`host_agents`、`host_commands`。主机按租户隔离；`hosts.metrics` / `hosts.inventory` 是 Agent 上报的有界 JSON 快照（分别 ≤64 KiB / 128 KiB，只存对象，不含凭据）。
 - **注册**：管理员 `POST /api/v1/hosts/enrollment-tokens` 生成一次性令牌（默认 1h，可选 60–86400s），只返回一次；Agent 用 `POST /api/v1/agent/enroll` 换取每主机 Bearer token，平台只存 SHA-256 哈希。令牌重放返回 401。
-- **心跳**：`POST /api/v1/agent/heartbeat` 使用 Agent Bearer token，上报 Agent 版本、指标与清单，并领取待执行命令（当前阶段命令执行器为空，未知动作会以失败结果回报，不会假成功）。90 秒内收到心跳视为在线。
+- **心跳**：`POST /api/v1/agent/heartbeat` 使用 Agent Bearer token，上报 Agent 版本、指标与清单，并领取待执行命令。90 秒内收到心跳视为在线。
+- **命令通道**：管理员 `POST /api/v1/hosts/{id}/commands` 下发白名单动作；`GET /api/v1/hosts/{id}/commands` 查看状态与结果。服务端和 Agent 双重校验同一份 `internal/hostcommand` 类型化 payload，不接受 shell 字符串、未知字段或选项注入；命令默认 5 分钟过期。
+- **已支持动作**：`service.list/start/stop/restart`、`process.list/kill`、`container.list/start/stop/restart/logs`。Linux 服务走 `systemctl` 固定参数；Windows 服务走 SCM API（需要 LocalSystem/管理员权限）；进程 kill 拒绝 PID 1/0 与 Agent 自身；Docker 通过固定参数的 `docker` CLI 执行（主机需安装 docker CLI）。
 - **管理端**：`GET /api/v1/hosts`、`GET /api/v1/hosts/{id}`、`GET /api/v1/hosts/{id}/commands` 仅管理员可读；前端 `/hosts` 展示在线状态、系统/Agent 版本、CPU/内存与最后心跳，并可生成注册命令。
 - **Agent**：`backend/cmd/agent` 同时支持 Linux/Windows 构建。Agent 只主动出站连接，不开放入站端口、不提供远程 shell；配置中只保存服务地址、主机 ID 与 Agent token，文件权限 0600。Linux 采集 CPU/内存/磁盘/负载/进程数，Windows 采集内存/磁盘，CPU 采集在后续阶段补齐。
-- **已知边界**：Phase 1 没有 systemd/Windows 服务的启停、进程 kill、Docker 或 K8s 操作；这些动作在命令白名单和审计完成前不会开放。Agent 目前以命令行方式运行，systemd unit / Windows Service 安装包在 Phase 4 提供。
+- **已知边界**：Docker 依赖主机安装 CLI（后续切换到 Engine API）；Windows 服务控制需要管理员权限；K8s 工作负载动作在 Phase 3；主机详情页的动作面板在 Phase 4 整合；Agent 目前以命令行方式运行，systemd unit / Windows Service 安装包在 Phase 4 提供。
 
 ## 架构
 
